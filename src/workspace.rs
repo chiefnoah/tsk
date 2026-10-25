@@ -1077,11 +1077,13 @@ impl Workspace {
         let queue_prune = prune_orphan_queue_entries(&repo, "gc-orphan-queue")?;
         for name in queue::list_names(&repo)? {
             let q = queue::read(&repo, &name)?;
-            if name != queue::DEFAULT_QUEUE && q.index.is_empty() && q.inbox.is_empty() {
-                if let Ok(mut r) = repo.find_reference(&queue::refname(&name)) {
-                    r.delete()?;
-                    queues_pruned += 1;
-                }
+            if name != queue::DEFAULT_QUEUE
+                && q.index.is_empty()
+                && q.inbox.is_empty()
+                && let Ok(mut r) = repo.find_reference(&queue::refname(&name))
+            {
+                r.delete()?;
+                queues_pruned += 1;
             }
         }
 

@@ -217,8 +217,10 @@ fn render_queue_log(ws: &Workspace, name: &str, page: usize) -> Result<String> {
         ws,
         &format!("Queue {name} Log"),
         &format!("Queue {} Log", h(name)),
-        &format!("/queues/{}", h(name)),
-        &format!("Queue {}", h(name)),
+        (
+            &format!("/queues/{}", h(name)),
+            &format!("Queue {}", h(name)),
+        ),
         &format!("/queues/{}/log", h(name)),
         ws.log_queue(name)?,
         page,
@@ -260,8 +262,8 @@ fn render_namespace(ws: &Workspace, name: &str, page_num: usize) -> Result<Strin
     for (human, stable) in page_slice.items {
         rows.push_str(&table_row([
             format!("{}-{} ", h(name), human),
-            task_anchor(&stable, h(&title_for(&repo, &stable)?)),
-            render_task_commit(&repo, &stable),
+            task_anchor(stable, h(&title_for(&repo, stable)?)),
+            render_task_commit(&repo, stable),
         ]));
     }
     if rows.is_empty() {
@@ -288,8 +290,10 @@ fn render_namespace_log(ws: &Workspace, name: &str, page: usize) -> Result<Strin
         ws,
         &format!("Namespace {name} Log"),
         &format!("Namespace {} Log", h(name)),
-        &format!("/namespaces/{}", h(name)),
-        &format!("Namespace {}", h(name)),
+        (
+            &format!("/namespaces/{}", h(name)),
+            &format!("Namespace {}", h(name)),
+        ),
         &format!("/namespaces/{}/log", h(name)),
         ws.log_namespace(name)?,
         page,
@@ -361,7 +365,7 @@ fn render_property(ws: &Workspace, key: &str, page_num: usize) -> Result<String>
             });
         }
     }
-    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    entries.sort_by_key(|entry| entry.id);
 
     let page_slice = paginate(&entries, page_num);
     let mut items = String::new();
@@ -444,8 +448,7 @@ fn render_task_log(ws: &Workspace, stable: &str, page: usize) -> Result<String> 
         ws,
         &format!("{title} Log"),
         &format!("Task Log: {}", h(&title)),
-        &format!("/tasks/{}", h(&stable.0)),
-        &title,
+        (&format!("/tasks/{}", h(&stable.0)), &title),
         &format!("/tasks/{}/log", h(&stable.0)),
         ws.log_ref(&stable.refname())?,
         page,
@@ -553,7 +556,7 @@ fn render_commit_diff(repo: &Repository, commit: &git2::Commit<'_>) -> Result<St
             let (hunk, line_count) = patch.hunk(hunk_index)?;
             out.push_str(&format!(
                 "<tr class=\"diff-hunk\"><td colspan=\"3\"><code>{}</code></td></tr>",
-                h(&String::from_utf8_lossy(hunk.header()).trim_end())
+                h(String::from_utf8_lossy(hunk.header()).trim_end())
             ));
             for line_index in 0..line_count {
                 let line = patch.line_in_hunk(hunk_index, line_index)?;
@@ -585,8 +588,7 @@ fn render_log_page(
     ws: &Workspace,
     title: &str,
     heading: &str,
-    back_href: &str,
-    back_label: &str,
+    (back_href, back_label): (&str, &str),
     page_href: &str,
     commits: Vec<LogCommit>,
     page_num: usize,
@@ -1222,6 +1224,39 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+fn write_redirect(stream: &mut TcpStream, location: &str, head: bool) -> Result<()> {
+    let body = format!("redirecting to {location}\n");
+    let response = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        location,
+        if head { 0 } else { body.len() }
+    );
+    stream.write_all(response.as_bytes())?;
+    if !head {
+        stream.write_all(body.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+    head: bool,
+) -> Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        if head { 0 } else { body.len() }
+    );
+    stream.write_all(response.as_bytes())?;
+    if !head {
+        stream.write_all(body.as_bytes())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1826,37 +1861,4 @@ if idx == 0 {
             "second log page should link back to first page: {second}"
         );
     }
-}
-
-fn write_redirect(stream: &mut TcpStream, location: &str, head: bool) -> Result<()> {
-    let body = format!("redirecting to {location}\n");
-    let response = format!(
-        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        location,
-        if head { 0 } else { body.len() }
-    );
-    stream.write_all(response.as_bytes())?;
-    if !head {
-        stream.write_all(body.as_bytes())?;
-    }
-    Ok(())
-}
-
-fn write_response(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    content_type: &str,
-    body: &str,
-    head: bool,
-) -> Result<()> {
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        if head { 0 } else { body.len() }
-    );
-    stream.write_all(response.as_bytes())?;
-    if !head {
-        stream.write_all(body.as_bytes())?;
-    }
-    Ok(())
 }

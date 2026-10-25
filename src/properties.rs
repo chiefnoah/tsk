@@ -140,7 +140,7 @@ pub fn find(repo: &Repository, key: &str, value: Option<&str>) -> Result<Vec<Sta
     let entries = read(repo, key)?;
     Ok(entries
         .into_iter()
-        .filter(|(_, vs)| value.map_or(true, |target| vs.iter().any(|v| v == target)))
+        .filter(|(_, vs)| value.is_none_or(|target| vs.iter().any(|v| v == target)))
         .map(|(s, _)| s)
         .collect())
 }

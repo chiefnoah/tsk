@@ -3,7 +3,7 @@ use crate::{Cli, parse_id};
 use clap::{CommandFactory, Parser};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, transport::stdio};
@@ -82,8 +82,8 @@ impl TskServer {
 }
 
 impl ServerHandler for TskServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> InitializeResult {
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("tsk", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Use these tools to query and modify tasks. Arguments match the corresponding tsk CLI command."

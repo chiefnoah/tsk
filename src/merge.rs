@@ -190,14 +190,16 @@ fn merge_strategy_inner(
     let their_tree = remote_commit.tree()?;
     let mut idx = repo.merge_trees(&base_tree, &our_tree, &their_tree, None)?;
     if idx.has_conflicts() {
-        let resolution = write_conflict_resolution_tree(
+        let resolution = resolve_conflict_tree(
             repo,
             &base_tree,
             &our_tree,
             &their_tree,
             &mut idx,
-            local_commit.time().seconds(),
-            remote_commit.time().seconds(),
+            (
+                local_commit.time().seconds(),
+                remote_commit.time().seconds(),
+            ),
             &mut edit_conflict,
         )?;
         let Some(tree_oid) = resolution.tree_oid else {
@@ -335,14 +337,13 @@ struct ConflictResolution {
     property_logs: Vec<String>,
 }
 
-fn write_conflict_resolution_tree(
+fn resolve_conflict_tree(
     repo: &Repository,
     base_tree: &Tree<'_>,
     our_tree: &Tree<'_>,
     their_tree: &Tree<'_>,
     idx: &mut git2::Index,
-    local_time: i64,
-    remote_time: i64,
+    (local_time, remote_time): (i64, i64),
     edit_conflict: &mut impl FnMut(String) -> Result<Option<String>>,
 ) -> Result<ConflictResolution> {
     let mut tb = repo.treebuilder(None)?;

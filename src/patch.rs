@@ -381,12 +381,11 @@ fn parse_entry(chunk: &str) -> Result<Entry> {
             stable = v.to_string();
         } else if let Some(_v) = trimmed.strip_prefix("X-Tsk-Parent: ") {
             // Informational only; we use the previous imported commit as parent.
-        } else if let Some(v) = trimmed.strip_prefix("X-Tsk-Namespace: ") {
-            if let Some((ns, h)) = v.rsplit_once('-')
-                && let Ok(human) = h.parse::<u32>()
-            {
-                ns_bind = Some((ns.to_string(), human));
-            }
+        } else if let Some(v) = trimmed.strip_prefix("X-Tsk-Namespace: ")
+            && let Some((ns, h)) = v.rsplit_once('-')
+            && let Ok(human) = h.parse::<u32>()
+        {
+            ns_bind = Some((ns.to_string(), human));
         }
     }
     if stable.is_empty() {
