@@ -21,6 +21,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const HOOKS_REF: &str = "refs/tsk/hooks";
 pub const TRUST_FILE: &str = "trusted-hooks";
+pub const HOOK_HELP: &str = "\
+Hook names:
+  Index hooks (run before queue-index operations):
+    index/push
+    index/append
+    index/drop
+    index/abandon
+    index/reopen
+    index/prioritize
+    index/deprioritize
+    index/swap
+    index/rot
+    index/tor
+
+  Property hooks (run before `tsk prop add|set|unset` on <key>):
+    prop/<key>   (any valid property name, e.g. prop/review)";
 
 const INDEX_DIR: &str = "index";
 const PROP_DIR: &str = "prop";

@@ -333,6 +333,7 @@ enum Commands {
         action: RemoteAction,
     },
     /// Manage workspace hooks (`index/<op>` and `prop/<key>`).
+    #[command(after_help = hooks::HOOK_HELP)]
     Hook {
         #[command(subcommand)]
         action: HookAction,
