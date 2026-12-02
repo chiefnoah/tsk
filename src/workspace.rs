@@ -7,7 +7,8 @@
 
 use crate::errors::{Error, Result};
 use crate::hooks::{
-    self, HookEntry, HookId, HookPolicy, IndexContext, IndexOp, PropContext, PropOp,
+    self, HookEntry, HookId, HookPhase, HookPolicy, IndexContext, IndexOp, PropContext, PropOp,
+    RefSnapshot,
 };
 use crate::object::{self, StableId, Task as TaskObj};
 use crate::patch;
@@ -764,28 +765,43 @@ impl Workspace {
         Ok(())
     }
 
+    fn with_pre_rollback<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let repo = self.repo()?;
+        let snapshot = RefSnapshot::capture(&repo)?;
+        match f() {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                let _ = snapshot.restore(&repo);
+                Err(err)
+            }
+        }
+    }
+
     fn run_index_hook(&self, ctx: IndexContext) -> Result<()> {
         let repo = self.repo()?;
         let spec = hooks::build_index_spec(&self.git_dir, &ctx);
         hooks::run(&repo, &self.path, self.hook_policy, &spec)
     }
 
-    fn run_prop_hook(
+    fn run_prop_hook_fields(
         &self,
+        phase: HookPhase,
         op: PropOp,
         key: &str,
-        task: &Task,
+        task_id: &str,
+        stable_id: &StableId,
         old_values: Vec<String>,
         new_values: Vec<String>,
     ) -> Result<()> {
         let repo = self.repo()?;
         let ctx = PropContext {
+            phase,
             op,
             key: key.to_string(),
             queue: self.queue()?,
             namespace: self.namespace()?,
-            task_id: task.id.to_string(),
-            stable_id: task.stable.clone(),
+            task_id: task_id.to_string(),
+            stable_id: stable_id.clone(),
             old_values,
             new_values,
         };
@@ -807,16 +823,42 @@ impl Workspace {
         value: &str,
     ) -> Result<()> {
         Self::ensure_user_property_mutable(key)?;
-        let mut task = self.task(identifier)?;
-        let old_values = task.attributes.get(key).cloned().unwrap_or_default();
+        let initial = self.task(identifier)?;
+        let id = initial.id;
+        let stable = initial.stable.clone();
+        let old_values = initial.attributes.get(key).cloned().unwrap_or_default();
         let mut new_values = old_values.clone();
         if !new_values.iter().any(|v| v == value) {
             new_values.push(value.to_string());
         }
-        self.run_prop_hook(PropOp::Add, key, &task, old_values, new_values.clone())?;
-        task.attributes.insert(key.to_string(), new_values);
+        self.with_pre_rollback(|| {
+            self.run_prop_hook_fields(
+                HookPhase::Pre,
+                PropOp::Add,
+                key,
+                &id.to_string(),
+                &stable,
+                old_values.clone(),
+                new_values.clone(),
+            )
+        })?;
+        // Reload so edits made by pre/prop/<key> via child `tsk` calls persist.
+        let mut task = self.task(TaskIdentifier::Id(id))?;
+        let entry = task.attributes.entry(key.to_string()).or_default();
+        if !entry.iter().any(|v| v == value) {
+            entry.push(value.to_string());
+        }
+        let final_values = entry.clone();
         self.save_task(&task)?;
-        Ok(())
+        self.run_prop_hook_fields(
+            HookPhase::Post,
+            PropOp::Add,
+            key,
+            &id.to_string(),
+            &stable,
+            old_values,
+            final_values,
+        )
     }
 
     /// Replace the entire value list for a property.
@@ -827,16 +869,37 @@ impl Workspace {
         values: Vec<String>,
     ) -> Result<()> {
         Self::ensure_user_property_mutable(key)?;
-        let mut task = self.task(identifier)?;
-        let old_values = task.attributes.get(key).cloned().unwrap_or_default();
-        self.run_prop_hook(PropOp::Set, key, &task, old_values, values.clone())?;
+        let initial = self.task(identifier)?;
+        let id = initial.id;
+        let stable = initial.stable.clone();
+        let old_values = initial.attributes.get(key).cloned().unwrap_or_default();
+        self.with_pre_rollback(|| {
+            self.run_prop_hook_fields(
+                HookPhase::Pre,
+                PropOp::Set,
+                key,
+                &id.to_string(),
+                &stable,
+                old_values.clone(),
+                values.clone(),
+            )
+        })?;
+        let mut task = self.task(TaskIdentifier::Id(id))?;
         if values.is_empty() {
             task.attributes.remove(key);
         } else {
-            task.attributes.insert(key.to_string(), values);
+            task.attributes.insert(key.to_string(), values.clone());
         }
         self.save_task(&task)?;
-        Ok(())
+        self.run_prop_hook_fields(
+            HookPhase::Post,
+            PropOp::Set,
+            key,
+            &id.to_string(),
+            &stable,
+            old_values,
+            values,
+        )
     }
 
     /// Remove a single value from a property, or the whole property if
@@ -848,8 +911,10 @@ impl Workspace {
         value: Option<&str>,
     ) -> Result<()> {
         Self::ensure_user_property_mutable(key)?;
-        let mut task = self.task(identifier)?;
-        let old_values = task.attributes.get(key).cloned().unwrap_or_default();
+        let initial = self.task(identifier)?;
+        let id = initial.id;
+        let stable = initial.stable.clone();
+        let old_values = initial.attributes.get(key).cloned().unwrap_or_default();
         let new_values = match value {
             None => Vec::new(),
             Some(v) => old_values
@@ -858,14 +923,50 @@ impl Workspace {
                 .cloned()
                 .collect(),
         };
-        self.run_prop_hook(PropOp::Unset, key, &task, old_values, new_values.clone())?;
-        if new_values.is_empty() {
-            task.attributes.remove(key);
-        } else {
-            task.attributes.insert(key.to_string(), new_values);
-        }
+        self.with_pre_rollback(|| {
+            self.run_prop_hook_fields(
+                HookPhase::Pre,
+                PropOp::Unset,
+                key,
+                &id.to_string(),
+                &stable,
+                old_values.clone(),
+                new_values.clone(),
+            )
+        })?;
+        let mut task = self.task(TaskIdentifier::Id(id))?;
+        let final_values = match value {
+            None => {
+                task.attributes.remove(key);
+                Vec::new()
+            }
+            Some(v) => {
+                let remaining: Vec<String> = task
+                    .attributes
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|x| x != v)
+                    .collect();
+                if remaining.is_empty() {
+                    task.attributes.remove(key);
+                } else {
+                    task.attributes.insert(key.to_string(), remaining.clone());
+                }
+                remaining
+            }
+        };
         self.save_task(&task)?;
-        Ok(())
+        self.run_prop_hook_fields(
+            HookPhase::Post,
+            PropOp::Unset,
+            key,
+            &id.to_string(),
+            &stable,
+            old_values,
+            final_values,
+        )
     }
 
     pub fn property_keys(&self) -> Result<Vec<String>> {
@@ -896,68 +997,111 @@ impl Workspace {
         Ok(out)
     }
 
-    /// Create a new task and place it on the active queue. Runs `index/push`
-    /// or `index/append` before creating the task object so a rejecting hook
-    /// leaves no commits or namespace bindings behind.
+    /// Create a new task and place it on the active queue. Runs `pre/index/<op>`
+    /// before creating the task (rolling back `refs/tsk/*` on failure) and runs
+    /// `post/index/<op>` after the task is committed and queued.
     pub fn create_and_queue(&self, title: String, body: String, end: QueueEnd) -> Result<Task> {
         let op = match end {
             QueueEnd::Top => IndexOp::Push,
             QueueEnd::Bottom => IndexOp::Append,
         };
-        let raw_text = if body.is_empty() {
-            title.clone()
+        let content = if body.is_empty() {
+            title.trim().to_string()
         } else {
-            format!("{title}\n\n{body}")
+            format!("{}\n\n{}", title.trim(), body.trim())
         };
-        self.run_index_hook(IndexContext {
-            op,
-            queue: self.queue()?,
-            namespace: self.namespace()?,
-            task_id: None,
-            stable_id: None,
-            title: Some(title.clone()),
-            stdin: raw_text,
+        let repo = self.repo()?;
+        let stable = StableId(repo.blob(content.as_bytes())?.to_string());
+        let active_ns = self.namespace()?;
+        let queue_name = self.queue()?;
+        let existing_id =
+            namespace::human_for(&repo, &active_ns, &stable)?.map(|h| Id(h).to_string());
+
+        self.with_pre_rollback(|| {
+            self.run_index_hook(IndexContext {
+                phase: HookPhase::Pre,
+                op,
+                queue: queue_name.clone(),
+                namespace: active_ns.clone(),
+                task_id: existing_id.clone(),
+                stable_id: Some(stable.clone()),
+                title: Some(title.clone()),
+                stdin: content.clone(),
+            })
         })?;
-        let task = self.new_task(title, body)?;
+
+        let task = self.new_task(title.clone(), body)?;
         let msg = self.queue_task_message(op.as_str(), task.id, &task.stable)?;
         match end {
             QueueEnd::Top => {
-                queue::push_top(&self.repo()?, &self.queue()?, task.stable.clone(), &msg)?
+                queue::push_top(&self.repo()?, &queue_name, task.stable.clone(), &msg)?
             }
             QueueEnd::Bottom => {
-                queue::push_bottom(&self.repo()?, &self.queue()?, task.stable.clone(), &msg)?
+                queue::push_bottom(&self.repo()?, &queue_name, task.stable.clone(), &msg)?
             }
         }
+
+        self.run_index_hook(IndexContext {
+            phase: HookPhase::Post,
+            op,
+            queue: queue_name,
+            namespace: active_ns,
+            task_id: Some(task.id.to_string()),
+            stable_id: Some(task.stable.clone()),
+            title: Some(title),
+            stdin: content,
+        })?;
         Ok(task)
     }
 
     pub fn push_task(&self, task: Task) -> Result<()> {
-        self.run_index_hook(IndexContext {
-            op: IndexOp::Push,
-            queue: self.queue()?,
-            namespace: self.namespace()?,
-            task_id: Some(task.id.to_string()),
-            stable_id: Some(task.stable.clone()),
-            title: Some(task.title.clone()),
-            stdin: task.to_string(),
-        })?;
-        let msg = self.queue_task_message("push", task.id, &task.stable)?;
-        queue::push_top(&self.repo()?, &self.queue()?, task.stable, &msg)
+        self.queue_existing_task(task, QueueEnd::Top)
     }
 
     #[allow(dead_code)] // kept for direct library callers with an existing Task
     pub fn append_task(&self, task: Task) -> Result<()> {
-        self.run_index_hook(IndexContext {
-            op: IndexOp::Append,
-            queue: self.queue()?,
-            namespace: self.namespace()?,
-            task_id: Some(task.id.to_string()),
-            stable_id: Some(task.stable.clone()),
-            title: Some(task.title.clone()),
-            stdin: task.to_string(),
+        self.queue_existing_task(task, QueueEnd::Bottom)
+    }
+
+    fn queue_existing_task(&self, task: Task, end: QueueEnd) -> Result<()> {
+        let op = match end {
+            QueueEnd::Top => IndexOp::Push,
+            QueueEnd::Bottom => IndexOp::Append,
+        };
+        let id = task.id;
+        let stable = task.stable.clone();
+        let queue_name = self.queue()?;
+        let active_ns = self.namespace()?;
+        self.with_pre_rollback(|| {
+            self.run_index_hook(IndexContext {
+                phase: HookPhase::Pre,
+                op,
+                queue: queue_name.clone(),
+                namespace: active_ns.clone(),
+                task_id: Some(id.to_string()),
+                stable_id: Some(stable.clone()),
+                title: Some(task.title.clone()),
+                stdin: task.to_string(),
+            })
         })?;
-        let msg = self.queue_task_message("append", task.id, &task.stable)?;
-        queue::push_bottom(&self.repo()?, &self.queue()?, task.stable, &msg)
+        let msg = self.queue_task_message(op.as_str(), id, &stable)?;
+        match end {
+            QueueEnd::Top => queue::push_top(&self.repo()?, &queue_name, stable.clone(), &msg)?,
+            QueueEnd::Bottom => {
+                queue::push_bottom(&self.repo()?, &queue_name, stable.clone(), &msg)?
+            }
+        }
+        let reloaded = self.task(TaskIdentifier::Id(id))?;
+        self.run_index_hook(IndexContext {
+            phase: HookPhase::Post,
+            op,
+            queue: queue_name,
+            namespace: active_ns,
+            task_id: Some(id.to_string()),
+            stable_id: Some(stable),
+            title: Some(reloaded.title.clone()),
+            stdin: reloaded.to_string(),
+        })
     }
 
     pub fn read_stack(&self) -> Result<Vec<StackEntry>> {
@@ -1294,24 +1438,42 @@ impl Workspace {
     /// the top of the active queue; callers can opt out when they only want
     /// to update lifecycle state.
     pub fn reopen(&self, identifier: TaskIdentifier, queue_task: bool) -> Result<Id> {
-        let mut task = self.task(identifier)?;
-        self.run_index_hook(IndexContext {
-            op: IndexOp::Reopen,
-            queue: self.queue()?,
-            namespace: self.namespace()?,
-            task_id: Some(task.id.to_string()),
-            stable_id: Some(task.stable.clone()),
-            title: Some(task.title.clone()),
-            stdin: String::new(),
+        let initial = self.task(identifier)?;
+        let id = initial.id;
+        let stable = initial.stable.clone();
+        let queue_name = self.queue()?;
+        let active_ns = self.namespace()?;
+        self.with_pre_rollback(|| {
+            self.run_index_hook(IndexContext {
+                phase: HookPhase::Pre,
+                op: IndexOp::Reopen,
+                queue: queue_name.clone(),
+                namespace: active_ns.clone(),
+                task_id: Some(id.to_string()),
+                stable_id: Some(stable.clone()),
+                title: Some(initial.title.clone()),
+                stdin: String::new(),
+            })
         })?;
+        let mut task = self.task(TaskIdentifier::Id(id))?;
         task.attributes
             .insert(STATUS_KEY.into(), vec![STATUS_OPEN.into()]);
         self.save_task(&task)?;
         if queue_task {
-            let msg = self.queue_task_message("reopen", task.id, &task.stable)?;
-            queue::push_top(&self.repo()?, &self.queue()?, task.stable, &msg)?;
+            let msg = self.queue_task_message("reopen", id, &stable)?;
+            queue::push_top(&self.repo()?, &queue_name, stable.clone(), &msg)?;
         }
-        Ok(task.id)
+        self.run_index_hook(IndexContext {
+            phase: HookPhase::Post,
+            op: IndexOp::Reopen,
+            queue: queue_name,
+            namespace: active_ns,
+            task_id: Some(id.to_string()),
+            stable_id: Some(stable),
+            title: Some(task.title),
+            stdin: String::new(),
+        })?;
+        Ok(id)
     }
 
     fn resolve_active_queue_member(&self, identifier: TaskIdentifier) -> Result<(Id, StableId)> {
@@ -1342,19 +1504,26 @@ impl Workspace {
         closed_on: Option<String>,
     ) -> Result<Option<Id>> {
         let (id, stable) = self.resolve_active_queue_member(identifier)?;
-        let mut task = self.task(TaskIdentifier::Id(id))?;
-        self.run_index_hook(IndexContext {
-            op: IndexOp::Drop,
-            queue: self.queue()?,
-            namespace: self.namespace()?,
-            task_id: Some(id.to_string()),
-            stable_id: Some(stable.clone()),
-            title: Some(task.title.clone()),
-            stdin: String::new(),
+        let initial = self.task(TaskIdentifier::Id(id))?;
+        let queue_name = self.queue()?;
+        let active_ns = self.namespace()?;
+        self.with_pre_rollback(|| {
+            self.run_index_hook(IndexContext {
+                phase: HookPhase::Pre,
+                op: IndexOp::Drop,
+                queue: queue_name.clone(),
+                namespace: active_ns.clone(),
+                task_id: Some(id.to_string()),
+                stable_id: Some(stable.clone()),
+                title: Some(initial.title.clone()),
+                stdin: String::new(),
+            })
         })?;
+        // Reload so property edits made by pre/index/drop via child `tsk` calls persist.
+        let mut task = self.task(TaskIdentifier::Id(id))?;
         let repo = self.repo()?;
         let msg = self.queue_task_message("drop", id, &stable)?;
-        queue::remove(&repo, &self.queue()?, &stable, &msg)?;
+        queue::remove(&repo, &queue_name, &stable, &msg)?;
         // Flip status=done in the task's tree + index.
         task.attributes
             .insert(STATUS_KEY.into(), vec![STATUS_DONE.into()]);
@@ -1362,6 +1531,16 @@ impl Workspace {
             task.attributes.insert(CLOSED_ON_KEY.into(), vec![commit]);
         }
         self.save_task(&task)?;
+        self.run_index_hook(IndexContext {
+            phase: HookPhase::Post,
+            op: IndexOp::Drop,
+            queue: queue_name,
+            namespace: active_ns,
+            task_id: Some(id.to_string()),
+            stable_id: Some(stable),
+            title: Some(task.title),
+            stdin: String::new(),
+        })?;
         Ok(Some(id))
     }
 
@@ -1369,18 +1548,34 @@ impl Workspace {
     /// status or task properties.
     pub fn abandon(&self, identifier: TaskIdentifier) -> Result<Id> {
         let (id, stable) = self.resolve_active_queue_member(identifier)?;
-        let title = Self::title_for(&self.repo()?, &stable)?;
-        self.run_index_hook(IndexContext {
-            op: IndexOp::Abandon,
-            queue: self.queue()?,
-            namespace: self.namespace()?,
-            task_id: Some(id.to_string()),
-            stable_id: Some(stable.clone()),
-            title: Some(title),
-            stdin: String::new(),
+        let initial = self.task(TaskIdentifier::Id(id))?;
+        let queue_name = self.queue()?;
+        let active_ns = self.namespace()?;
+        self.with_pre_rollback(|| {
+            self.run_index_hook(IndexContext {
+                phase: HookPhase::Pre,
+                op: IndexOp::Abandon,
+                queue: queue_name.clone(),
+                namespace: active_ns.clone(),
+                task_id: Some(id.to_string()),
+                stable_id: Some(stable.clone()),
+                title: Some(initial.title.clone()),
+                stdin: String::new(),
+            })
         })?;
         let msg = self.queue_task_message("abandon", id, &stable)?;
-        queue::remove(&self.repo()?, &self.queue()?, &stable, &msg)?;
+        queue::remove(&self.repo()?, &queue_name, &stable, &msg)?;
+        let reloaded = self.task(TaskIdentifier::Id(id))?;
+        self.run_index_hook(IndexContext {
+            phase: HookPhase::Post,
+            op: IndexOp::Abandon,
+            queue: queue_name,
+            namespace: active_ns,
+            task_id: Some(id.to_string()),
+            stable_id: Some(stable),
+            title: Some(reloaded.title),
+            stdin: String::new(),
+        })?;
         Ok(id)
     }
 
@@ -1405,15 +1600,19 @@ impl Workspace {
     pub fn swap_top(&self) -> Result<()> {
         let repo = self.repo()?;
         let queue_name = self.queue()?;
+        let active_ns = self.namespace()?;
         let stdin = self.queue_index_stdin(&repo, &queue_name)?;
-        self.run_index_hook(IndexContext {
-            op: IndexOp::Swap,
-            queue: queue_name,
-            namespace: self.namespace()?,
-            task_id: None,
-            stable_id: None,
-            title: None,
-            stdin,
+        self.with_pre_rollback(|| {
+            self.run_index_hook(IndexContext {
+                phase: HookPhase::Pre,
+                op: IndexOp::Swap,
+                queue: queue_name.clone(),
+                namespace: active_ns.clone(),
+                task_id: None,
+                stable_id: None,
+                title: None,
+                stdin,
+            })
         })?;
         self.mutate_index(
             |idx| {
@@ -1422,26 +1621,41 @@ impl Workspace {
                 }
             },
             "swap",
-        )
+        )?;
+        let post_stdin = self.queue_index_stdin(&self.repo()?, &queue_name)?;
+        self.run_index_hook(IndexContext {
+            phase: HookPhase::Post,
+            op: IndexOp::Swap,
+            queue: queue_name,
+            namespace: active_ns,
+            task_id: None,
+            stable_id: None,
+            title: None,
+            stdin: post_stdin,
+        })
     }
 
     fn rotate_top3(&self, third_to_top: bool) -> Result<()> {
         let repo = self.repo()?;
         let queue_name = self.queue()?;
+        let active_ns = self.namespace()?;
         let stdin = self.queue_index_stdin(&repo, &queue_name)?;
         let op = if third_to_top {
             IndexOp::Rot
         } else {
             IndexOp::Tor
         };
-        self.run_index_hook(IndexContext {
-            op,
-            queue: queue_name,
-            namespace: self.namespace()?,
-            task_id: None,
-            stable_id: None,
-            title: None,
-            stdin,
+        self.with_pre_rollback(|| {
+            self.run_index_hook(IndexContext {
+                phase: HookPhase::Pre,
+                op,
+                queue: queue_name.clone(),
+                namespace: active_ns.clone(),
+                task_id: None,
+                stable_id: None,
+                title: None,
+                stdin,
+            })
         })?;
         self.mutate_index(
             |idx| {
@@ -1456,7 +1670,18 @@ impl Workspace {
                 }
             },
             "rotate",
-        )
+        )?;
+        let post_stdin = self.queue_index_stdin(&self.repo()?, &queue_name)?;
+        self.run_index_hook(IndexContext {
+            phase: HookPhase::Post,
+            op,
+            queue: queue_name,
+            namespace: active_ns,
+            task_id: None,
+            stable_id: None,
+            title: None,
+            stdin: post_stdin,
+        })
     }
 
     pub fn rot(&self) -> Result<()> {
@@ -1474,28 +1699,44 @@ impl Workspace {
         } else {
             IndexOp::Deprioritize
         };
-        let title = Self::title_for(&self.repo()?, &stable)?;
-        self.run_index_hook(IndexContext {
-            op,
-            queue: self.queue()?,
-            namespace: self.namespace()?,
-            task_id: Some(id.to_string()),
-            stable_id: Some(stable.clone()),
-            title: Some(title),
-            stdin: String::new(),
+        let initial = self.task(TaskIdentifier::Id(id))?;
+        let queue_name = self.queue()?;
+        let active_ns = self.namespace()?;
+        self.with_pre_rollback(|| {
+            self.run_index_hook(IndexContext {
+                phase: HookPhase::Pre,
+                op,
+                queue: queue_name.clone(),
+                namespace: active_ns.clone(),
+                task_id: Some(id.to_string()),
+                stable_id: Some(stable.clone()),
+                title: Some(initial.title.clone()),
+                stdin: String::new(),
+            })
         })?;
         let msg = self.queue_task_message(op.as_str(), id, &stable)?;
         self.mutate_index(
             |idx| {
                 idx.retain(|s| s != &stable);
                 if to_front {
-                    idx.insert(0, stable);
+                    idx.insert(0, stable.clone());
                 } else {
-                    idx.push(stable);
+                    idx.push(stable.clone());
                 }
             },
             &msg,
-        )
+        )?;
+        let reloaded = self.task(TaskIdentifier::Id(id))?;
+        self.run_index_hook(IndexContext {
+            phase: HookPhase::Post,
+            op,
+            queue: queue_name,
+            namespace: active_ns,
+            task_id: Some(id.to_string()),
+            stable_id: Some(stable),
+            title: Some(reloaded.title),
+            stdin: String::new(),
+        })
     }
 
     pub fn prioritize(&self, identifier: TaskIdentifier) -> Result<()> {

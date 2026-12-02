@@ -1,8 +1,10 @@
 //! Workspace hooks stored in `refs/tsk/hooks`.
 //!
 //! Tree layout:
-//!   index/<op>  → executable script run before index-modifying operations
-//!   prop/<key>  → executable script run before property mutations on `<key>`
+//!   pre/index/<op>   → executable script run before index-modifying operations
+//!   post/index/<op>  → executable script run after index-modifying operations
+//!   pre/prop/<key>   → executable script run before property mutations on `<key>`
+//!   post/prop/<key>  → executable script run after property mutations on `<key>`
 //!
 //! Hooks sync with `refs/tsk/*`, so execution requires local approval in
 //! `<git-dir>/tsk/trusted-hooks`. Local create and edit commands auto-trust
@@ -23,23 +25,30 @@ pub const HOOKS_REF: &str = "refs/tsk/hooks";
 pub const TRUST_FILE: &str = "trusted-hooks";
 pub const HOOK_HELP: &str = "\
 Hook names:
-  Index hooks (run before queue-index operations):
-    index/push
-    index/append
-    index/drop
-    index/abandon
-    index/reopen
-    index/prioritize
-    index/deprioritize
-    index/swap
-    index/rot
-    index/tor
+  Format: <pre|post>/index/<op> or <pre|post>/prop/<key>
 
-  Property hooks (run before `tsk prop add|set|unset` on <key>):
-    prop/<key>   (any valid property name, e.g. prop/review)";
+  Index hooks (run before or after queue-index operations):
+    <pre|post>/index/push
+    <pre|post>/index/append
+    <pre|post>/index/drop
+    <pre|post>/index/abandon
+    <pre|post>/index/reopen
+    <pre|post>/index/prioritize
+    <pre|post>/index/deprioritize
+    <pre|post>/index/swap
+    <pre|post>/index/rot
+    <pre|post>/index/tor
 
+  Property hooks (run before or after `tsk prop add|set|unset` on <key>):
+    <pre|post>/prop/<key>   (any valid property name, e.g. pre/prop/review)";
+
+const PRE_DIR: &str = "pre";
+const POST_DIR: &str = "post";
 const INDEX_DIR: &str = "index";
 const PROP_DIR: &str = "prop";
+const TSK_REF_GLOB: &str = "refs/tsk/*";
+const HOOK_DEPTH_ENV: &str = "TSK_HOOK_DEPTH";
+const MAX_HOOK_DEPTH: usize = 8;
 const EXEC_MODE: i32 = 0o100755;
 const TREE_MODE: i32 = 0o040000;
 const SHORT_OID_LEN: usize = 12;
@@ -65,6 +74,37 @@ impl fmt::Display for TrustState {
             Self::Trusted => f.write_str("trusted"),
             Self::Untrusted => f.write_str("untrusted"),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum HookPhase {
+    Pre,
+    Post,
+}
+
+impl HookPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pre => PRE_DIR,
+            Self::Post => POST_DIR,
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            PRE_DIR => Ok(Self::Pre),
+            POST_DIR => Ok(Self::Post),
+            _ => Err(Error::Parse(format!(
+                "Unknown hook phase '{s}'. Expected 'pre' or 'post'"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for HookPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -151,42 +191,69 @@ impl PropOp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub enum HookId {
+pub enum HookTarget {
     Index(IndexOp),
     Prop(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct HookId {
+    pub phase: HookPhase,
+    pub target: HookTarget,
+}
+
 impl HookId {
-    /// Parse a hook identifier of the form `index/<op>` or `prop/<key>`.
+    pub fn index(phase: HookPhase, op: IndexOp) -> Self {
+        Self {
+            phase,
+            target: HookTarget::Index(op),
+        }
+    }
+
+    pub fn prop(phase: HookPhase, key: impl Into<String>) -> Self {
+        Self {
+            phase,
+            target: HookTarget::Prop(key.into()),
+        }
+    }
+
+    /// Parse a hook identifier of the form `<pre|post>/index/<op>` or `<pre|post>/prop/<key>`.
     pub fn parse(raw: &str) -> Result<Self> {
-        let Some((kind, name)) = raw.split_once('/') else {
+        let Some((phase_str, rest)) = raw.split_once('/') else {
             return Err(Error::Parse(format!(
-                "Invalid hook '{raw}'. Expected 'index/<op>' or 'prop/<key>'"
+                "Invalid hook '{raw}'. Expected '<pre|post>/index/<op>' or '<pre|post>/prop/<key>'"
             )));
         };
-        match kind {
-            INDEX_DIR => Ok(Self::Index(IndexOp::parse(name)?)),
+        let phase = HookPhase::parse(phase_str)?;
+        let Some((kind, name)) = rest.split_once('/') else {
+            return Err(Error::Parse(format!(
+                "Invalid hook '{raw}'. Expected '<pre|post>/index/<op>' or '<pre|post>/prop/<key>'"
+            )));
+        };
+        let target = match kind {
+            INDEX_DIR => HookTarget::Index(IndexOp::parse(name)?),
             PROP_DIR => {
                 validate_prop_name(name)?;
-                Ok(Self::Prop(name.to_string()))
+                HookTarget::Prop(name.to_string())
             }
-            _ => Err(Error::Parse(format!(
-                "Unknown hook category '{kind}'. Expected 'index' or 'prop'"
-            ))),
-        }
+            _ => {
+                return Err(Error::Parse(format!(
+                    "Unknown hook category '{kind}'. Expected 'index' or 'prop'"
+                )));
+            }
+        };
+        Ok(Self { phase, target })
     }
 
     pub fn path(&self) -> String {
-        match self {
-            Self::Index(op) => format!("{INDEX_DIR}/{}", op.as_str()),
-            Self::Prop(key) => format!("{PROP_DIR}/{key}"),
-        }
+        let (phase, kind, name) = self.parts();
+        format!("{phase}/{kind}/{name}")
     }
 
-    pub fn dir_and_name(&self) -> (&'static str, &str) {
-        match self {
-            Self::Index(op) => (INDEX_DIR, op.as_str()),
-            Self::Prop(key) => (PROP_DIR, key.as_str()),
+    pub fn parts(&self) -> (&'static str, &'static str, &str) {
+        match &self.target {
+            HookTarget::Index(op) => (self.phase.as_str(), INDEX_DIR, op.as_str()),
+            HookTarget::Prop(key) => (self.phase.as_str(), PROP_DIR, key.as_str()),
         }
     }
 }
@@ -213,6 +280,53 @@ fn validate_prop_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Snapshot of all `refs/tsk/*` OIDs used to roll back partial mutations when a
+/// pre-operation hook fails after running child `tsk` commands.
+pub struct RefSnapshot {
+    refs: BTreeMap<String, Oid>,
+}
+
+impl RefSnapshot {
+    pub fn capture(repo: &Repository) -> Result<Self> {
+        let mut refs = BTreeMap::new();
+        for r in repo.references_glob(TSK_REF_GLOB)? {
+            let r = r?;
+            if let (Ok(name), Some(oid)) = (r.name(), r.target()) {
+                refs.insert(name.to_string(), oid);
+            }
+        }
+        Ok(Self { refs })
+    }
+
+    pub fn restore(&self, repo: &Repository) -> Result<()> {
+        let mut current = Vec::new();
+        for r in repo.references_glob(TSK_REF_GLOB)? {
+            let r = r?;
+            if let Ok(name) = r.name() {
+                current.push(name.to_string());
+            }
+        }
+        for name in current {
+            if !self.refs.contains_key(&name)
+                && let Ok(mut r) = repo.find_reference(&name)
+            {
+                r.delete()?;
+            }
+        }
+        for (name, oid) in &self.refs {
+            let unchanged = repo
+                .find_reference(name)
+                .ok()
+                .and_then(|r| r.target())
+                .is_some_and(|cur| cur == *oid);
+            if !unchanged {
+                repo.reference(name, *oid, true, "hook-rollback")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HookEntry {
     pub id: HookId,
@@ -222,6 +336,7 @@ pub struct HookEntry {
 
 #[derive(Clone, Debug)]
 pub struct IndexContext {
+    pub phase: HookPhase,
     pub op: IndexOp,
     pub queue: String,
     pub namespace: String,
@@ -233,6 +348,7 @@ pub struct IndexContext {
 
 #[derive(Clone, Debug)]
 pub struct PropContext {
+    pub phase: HookPhase,
     pub op: PropOp,
     pub key: String,
     pub queue: String,
@@ -254,7 +370,7 @@ pub struct HookSpec {
 }
 
 pub fn build_index_spec(git_dir: &Path, ctx: &IndexContext) -> HookSpec {
-    let hook_id = HookId::Index(ctx.op);
+    let hook_id = HookId::index(ctx.phase, ctx.op);
     let task_id = ctx.task_id.clone().unwrap_or_default();
     let stable_id = ctx
         .stable_id
@@ -290,7 +406,7 @@ pub fn build_index_spec(git_dir: &Path, ctx: &IndexContext) -> HookSpec {
 }
 
 pub fn build_prop_spec(git_dir: &Path, ctx: &PropContext) -> HookSpec {
-    let hook_id = HookId::Prop(ctx.key.clone());
+    let hook_id = HookId::prop(ctx.phase, ctx.key.clone());
     let args = vec![
         ctx.key.clone(),
         ctx.op.as_str().to_string(),
@@ -348,9 +464,13 @@ fn base_env(
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("TSK_HOOK".into(), hook_id.path());
+    env.insert("TSK_HOOK_PHASE".into(), hook_id.phase.as_str().to_string());
     env.insert("TSK_ROOT".into(), git_dir.to_string_lossy().into_owned());
     env.insert("TSK_NAMESPACE".into(), namespace.to_string());
     env.insert("TSK_QUEUE".into(), queue.to_string());
+    if let Ok(exe) = std::env::current_exe() {
+        env.insert("TSK_BIN".into(), exe.to_string_lossy().into_owned());
+    }
     env
 }
 
@@ -430,24 +550,40 @@ pub fn read_all(repo: &Repository) -> Result<BTreeMap<HookId, (Oid, Vec<u8>)>> {
         return Ok(out);
     };
     let tree = repo.find_commit(target)?.tree()?;
-    read_dir(repo, &tree, INDEX_DIR, &mut out)?;
-    read_dir(repo, &tree, PROP_DIR, &mut out)?;
+    read_phase_dir(repo, &tree, PRE_DIR, &mut out)?;
+    read_phase_dir(repo, &tree, POST_DIR, &mut out)?;
     Ok(out)
 }
 
-fn read_dir(
+fn read_phase_dir(
     repo: &Repository,
     root: &git2::Tree<'_>,
-    dir: &str,
+    phase: &str,
     out: &mut BTreeMap<HookId, (Oid, Vec<u8>)>,
 ) -> Result<()> {
-    let Some(entry) = root.get_name(dir) else {
+    let Some(entry) = root.get_name(phase) else {
+        return Ok(());
+    };
+    let phase_tree = entry.to_object(repo)?.peel_to_tree()?;
+    read_kind_dir(repo, &phase_tree, phase, INDEX_DIR, out)?;
+    read_kind_dir(repo, &phase_tree, phase, PROP_DIR, out)?;
+    Ok(())
+}
+
+fn read_kind_dir(
+    repo: &Repository,
+    phase_tree: &git2::Tree<'_>,
+    phase: &str,
+    kind: &str,
+    out: &mut BTreeMap<HookId, (Oid, Vec<u8>)>,
+) -> Result<()> {
+    let Some(entry) = phase_tree.get_name(kind) else {
         return Ok(());
     };
     let subtree = entry.to_object(repo)?.peel_to_tree()?;
     for item in subtree.iter() {
         let Ok(name) = item.name() else { continue };
-        let Ok(id) = HookId::parse(&format!("{dir}/{name}")) else {
+        let Ok(id) = HookId::parse(&format!("{phase}/{kind}/{name}")) else {
             continue;
         };
         let blob = item.to_object(repo)?.peel_to_blob()?;
@@ -477,11 +613,15 @@ pub fn read(repo: &Repository, id: &HookId) -> Result<Option<(Oid, Vec<u8>)>> {
         return Ok(None);
     };
     let tree = repo.find_commit(target)?.tree()?;
-    let (dir, name) = id.dir_and_name();
-    let Some(dir_entry) = tree.get_name(dir) else {
+    let (phase, kind, name) = id.parts();
+    let Some(phase_entry) = tree.get_name(phase) else {
         return Ok(None);
     };
-    let subtree = dir_entry.to_object(repo)?.peel_to_tree()?;
+    let phase_tree = phase_entry.to_object(repo)?.peel_to_tree()?;
+    let Some(kind_entry) = phase_tree.get_name(kind) else {
+        return Ok(None);
+    };
+    let subtree = kind_entry.to_object(repo)?.peel_to_tree()?;
     let Some(item) = subtree.get_name(name) else {
         return Ok(None);
     };
@@ -511,19 +651,28 @@ fn commit_tree(
     entries: &BTreeMap<HookId, (Oid, Vec<u8>)>,
     message: &str,
 ) -> Result<()> {
-    let mut index_items: Vec<(&str, Oid)> = Vec::new();
-    let mut prop_items: Vec<(&str, Oid)> = Vec::new();
-
-    for (id, (oid, _)) in entries {
-        match id {
-            HookId::Index(op) => index_items.push((op.as_str(), *oid)),
-            HookId::Prop(key) => prop_items.push((key.as_str(), *oid)),
-        }
-    }
-
     let mut root_tb = repo.treebuilder(None)?;
-    insert_subdir(repo, &mut root_tb, INDEX_DIR, &index_items)?;
-    insert_subdir(repo, &mut root_tb, PROP_DIR, &prop_items)?;
+    for phase in [HookPhase::Pre, HookPhase::Post] {
+        let mut index_items: Vec<(&str, Oid)> = Vec::new();
+        let mut prop_items: Vec<(&str, Oid)> = Vec::new();
+        for (id, (oid, _)) in entries {
+            if id.phase != phase {
+                continue;
+            }
+            match &id.target {
+                HookTarget::Index(op) => index_items.push((op.as_str(), *oid)),
+                HookTarget::Prop(key) => prop_items.push((key.as_str(), *oid)),
+            }
+        }
+        if index_items.is_empty() && prop_items.is_empty() {
+            continue;
+        }
+        let mut phase_tb = repo.treebuilder(None)?;
+        insert_subdir(repo, &mut phase_tb, INDEX_DIR, &index_items)?;
+        insert_subdir(repo, &mut phase_tb, PROP_DIR, &prop_items)?;
+        let phase_oid = phase_tb.write()?;
+        root_tb.insert(phase.as_str(), phase_oid, TREE_MODE)?;
+    }
     let tree_oid = root_tb.write()?;
 
     let parent = repo
@@ -553,7 +702,7 @@ fn commit_tree(
 
 fn insert_subdir(
     repo: &Repository,
-    root: &mut git2::TreeBuilder<'_>,
+    parent: &mut git2::TreeBuilder<'_>,
     dir: &str,
     items: &[(&str, Oid)],
 ) -> Result<()> {
@@ -565,14 +714,21 @@ fn insert_subdir(
         tb.insert(*name, *oid, EXEC_MODE)?;
     }
     let sub_oid = tb.write()?;
-    root.insert(dir, sub_oid, TREE_MODE)?;
+    parent.insert(dir, sub_oid, TREE_MODE)?;
     Ok(())
+}
+
+fn current_hook_depth() -> usize {
+    std::env::var(HOOK_DEPTH_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
 }
 
 /// Execute a hook if it exists and policy allows it.
 ///
 /// Unapproved hooks fail closed so pulled scripts never run without local
-/// consent. Non-zero exit codes print the hook's stderr and abort the caller.
+/// consent. Non-zero exit codes print the hook's stderr and return an error.
 pub fn run(repo: &Repository, state_dir: &Path, policy: HookPolicy, spec: &HookSpec) -> Result<()> {
     if policy == HookPolicy::Skip {
         return Ok(());
@@ -580,6 +736,15 @@ pub fn run(repo: &Repository, state_dir: &Path, policy: HookPolicy, spec: &HookS
     let Some((oid, script)) = read(repo, &spec.hook_id)? else {
         return Ok(());
     };
+
+    let depth = current_hook_depth();
+    if depth >= MAX_HOOK_DEPTH {
+        return Err(Error::Parse(format!(
+            "Hook recursion depth limit ({MAX_HOOK_DEPTH}) exceeded while running '{}'. \
+             Pass `--no-hooks` to break the cycle.",
+            spec.hook_id
+        )));
+    }
 
     let trust = read_trust(state_dir)?;
     if trust_state(&trust, &spec.hook_id, oid) == TrustState::Untrusted {
@@ -599,6 +764,7 @@ pub fn run(repo: &Repository, state_dir: &Path, policy: HookPolicy, spec: &HookS
     let mut cmd = Command::new(&script_path);
     cmd.args(&spec.args)
         .envs(&spec.env)
+        .env(HOOK_DEPTH_ENV, (depth + 1).to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -633,6 +799,7 @@ pub fn run(repo: &Repository, state_dir: &Path, policy: HookPolicy, spec: &HookS
             spec.hook_id
         )));
     }
+
     Ok(())
 }
 
@@ -663,7 +830,7 @@ impl TempHookDir {
     }
 
     fn write_script(&self, id: &HookId, script: &[u8]) -> Result<PathBuf> {
-        let (_, name) = id.dir_and_name();
+        let (_, _, name) = id.parts();
         let file_path = self.path.join(name);
 
         let mut opts = OpenOptions::new();
@@ -688,21 +855,28 @@ impl Drop for TempHookDir {
 }
 
 pub fn default_template(id: &HookId) -> String {
-    match id {
-        HookId::Index(op) => format!(
+    match (&id.phase, &id.target) {
+        (HookPhase::Pre, HookTarget::Index(op)) => format!(
             "#!/bin/sh\n\
-             # tsk index hook: index/{op}\n\
+             # tsk pre-index hook: pre/index/{op}\n\
              # Args: $1=op $2=queue $3=task_id $4=stable_id\n\
-             # Env:  TSK_HOOK TSK_ROOT TSK_NAMESPACE TSK_QUEUE TSK_OP TSK_TASK_ID TSK_STABLE_ID TSK_TITLE\n\
-             # Exit 0 to allow; exit non-zero to cancel.\n\n"
+             # Env:  TSK_HOOK TSK_HOOK_PHASE TSK_HOOK_DEPTH TSK_BIN TSK_ROOT TSK_NAMESPACE TSK_QUEUE TSK_OP TSK_TASK_ID TSK_STABLE_ID TSK_TITLE\n\
+             # Exit 0 to allow; exit non-zero to cancel and roll back.\n\n"
         ),
-        HookId::Prop(key) => format!(
+        (HookPhase::Post, HookTarget::Index(op)) => format!(
             "#!/bin/sh\n\
-             # tsk property hook: prop/{key}\n\
+             # tsk post-index hook: post/index/{op}\n\
+             # Args: $1=op $2=queue $3=task_id $4=stable_id\n\
+             # Env:  TSK_HOOK TSK_HOOK_PHASE TSK_HOOK_DEPTH TSK_BIN TSK_ROOT TSK_NAMESPACE TSK_QUEUE TSK_OP TSK_TASK_ID TSK_STABLE_ID TSK_TITLE\n\
+             # Runs after commit. Mutating `tsk` commands may be invoked via \"$TSK_BIN\".\n\n"
+        ),
+        (phase, HookTarget::Prop(key)) => format!(
+            "#!/bin/sh\n\
+             # tsk property hook: {phase}/prop/{key}\n\
              # Args: $1=key $2=action $3=task_id $4=stable_id\n\
-             # Env:  TSK_PROP_KEY TSK_PROP_ACTION TSK_PROP_OLD TSK_PROP_NEW TSK_PROP_OLD_COUNT TSK_PROP_NEW_COUNT\n\
+             # Env:  TSK_HOOK_PHASE TSK_HOOK_DEPTH TSK_BIN TSK_PROP_KEY TSK_PROP_ACTION TSK_PROP_OLD TSK_PROP_NEW TSK_PROP_OLD_COUNT TSK_PROP_NEW_COUNT\n\
              # Stdin: 'old: <val>' lines followed by 'new: <val>' lines.\n\
-             # Exit 0 to allow; exit non-zero to cancel.\n\n"
+             # Exit 0 to allow; exit non-zero to fail.\n\n"
         ),
     }
 }
@@ -722,26 +896,35 @@ mod test {
     #[test]
     fn parse_valid_and_invalid_hook_ids() {
         assert_eq!(
-            HookId::parse("index/drop").unwrap(),
-            HookId::Index(IndexOp::Drop)
+            HookId::parse("pre/index/drop").unwrap(),
+            HookId::index(HookPhase::Pre, IndexOp::Drop)
         );
         assert_eq!(
-            HookId::parse("prop/review").unwrap(),
-            HookId::Prop("review".into())
+            HookId::parse("post/index/push").unwrap(),
+            HookId::index(HookPhase::Post, IndexOp::Push)
         );
-        assert!(HookId::parse("index/unknown").is_err());
-        assert!(HookId::parse("other/drop").is_err());
-        assert!(HookId::parse("drop").is_err());
-        assert!(HookId::parse("prop/").is_err());
-        assert!(HookId::parse("prop/a/b").is_err());
-        assert!(HookId::parse("prop/..").is_err());
+        assert_eq!(
+            HookId::parse("pre/prop/review").unwrap(),
+            HookId::prop(HookPhase::Pre, "review")
+        );
+        assert_eq!(
+            HookId::parse("post/prop/pre-release").unwrap(),
+            HookId::prop(HookPhase::Post, "pre-release")
+        );
+        assert!(HookId::parse("index/drop").is_err());
+        assert!(HookId::parse("mid/index/drop").is_err());
+        assert!(HookId::parse("pre/index/unknown").is_err());
+        assert!(HookId::parse("pre/other/drop").is_err());
+        assert!(HookId::parse("pre/prop/").is_err());
+        assert!(HookId::parse("pre/prop/a/b").is_err());
+        assert!(HookId::parse("pre/prop/..").is_err());
     }
 
     #[test]
     fn trust_round_trip() {
         let mut map = BTreeMap::new();
-        map.insert("index/drop".into(), "abc123".into());
-        map.insert("prop/review".into(), "def456".into());
+        map.insert("pre/index/drop".into(), "abc123".into());
+        map.insert("post/prop/review".into(), "def456".into());
         let encoded = encode_trust(&map);
         assert_eq!(parse_trust(&encoded), map);
     }
@@ -753,9 +936,9 @@ mod test {
         let state_dir = dir.path().join("state");
         fs::create_dir_all(&state_dir).unwrap();
 
-        let id = HookId::parse("prop/review").unwrap();
+        let id = HookId::parse("pre/prop/review").unwrap();
         let script = b"#!/bin/sh\nexit 0\n";
-        let oid = write(&repo, &id, script, "create prop/review").unwrap();
+        let oid = write(&repo, &id, script, "create pre/prop/review").unwrap();
 
         let (read_oid, bytes) = read(&repo, &id).unwrap().unwrap();
         assert_eq!(read_oid, oid);
@@ -769,7 +952,7 @@ mod test {
         let listed = list(&repo, &state_dir).unwrap();
         assert_eq!(listed[0].trust, TrustState::Trusted);
 
-        assert!(delete(&repo, &id, "delete prop/review").unwrap());
+        assert!(delete(&repo, &id, "delete pre/prop/review").unwrap());
         assert!(read(&repo, &id).unwrap().is_none());
         assert!(!delete(&repo, &id, "delete again").unwrap());
     }
@@ -777,6 +960,7 @@ mod test {
     #[test]
     fn build_prop_spec_sets_args_env_and_stdin() {
         let ctx = PropContext {
+            phase: HookPhase::Pre,
             op: PropOp::Set,
             key: "review".into(),
             queue: "tsk".into(),
@@ -788,6 +972,7 @@ mod test {
         };
         let spec = build_prop_spec(Path::new("/repo/.git"), &ctx);
         assert_eq!(spec.args, vec!["review", "set", "tsk-4", "deadbeef"]);
+        assert_eq!(spec.env.get("TSK_HOOK_PHASE").unwrap(), "pre");
         assert_eq!(spec.env.get("TSK_PROP_OLD").unwrap(), "requested");
         assert_eq!(spec.env.get("TSK_PROP_NEW").unwrap(), "submitted");
         assert_eq!(spec.env.get("TSK_PROP_OLD_COUNT").unwrap(), "1");
@@ -805,10 +990,11 @@ mod test {
         let state_dir = dir.path().join("state");
         fs::create_dir_all(&state_dir).unwrap();
 
-        let id = HookId::Index(IndexOp::Swap);
+        let id = HookId::index(HookPhase::Pre, IndexOp::Swap);
         let oid = write(&repo, &id, b"#!/bin/sh\nexit 0\n", "add swap").unwrap();
 
         let ctx = IndexContext {
+            phase: HookPhase::Pre,
             op: IndexOp::Swap,
             queue: "tsk".into(),
             namespace: "tsk".into(),

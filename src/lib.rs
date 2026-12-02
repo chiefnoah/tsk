@@ -332,7 +332,7 @@ enum Commands {
         #[command(subcommand)]
         action: RemoteAction,
     },
-    /// Manage workspace hooks (`index/<op>` and `prop/<key>`).
+    /// Manage workspace hooks (`<pre|post>/index/<op>` and `<pre|post>/prop/<key>`).
     #[command(after_help = hooks::HOOK_HELP)]
     Hook {
         #[command(subcommand)]
@@ -495,14 +495,14 @@ pub(crate) enum RemoteAction {
 pub(crate) enum HookAction {
     /// List hooks in `refs/tsk/hooks` and their local trust status.
     List,
-    /// Print the script contents of a hook (`index/<op>` or `prop/<key>`).
+    /// Print the script contents of a hook (`<pre|post>/index/<op>` or `<pre|post>/prop/<key>`).
     Show {
-        /// Hook path (`index/<op>` or `prop/<key>`).
+        /// Hook path (`<pre|post>/index/<op>` or `<pre|post>/prop/<key>`).
         hook: String,
     },
     /// Create a new hook script and trust it locally.
     Create {
-        /// Hook path (`index/<op>` or `prop/<key>`).
+        /// Hook path (`<pre|post>/index/<op>` or `<pre|post>/prop/<key>`).
         hook: String,
         /// Read script from a file path, or `-` for stdin. Omit to open `$EDITOR`.
         #[arg(short = 'f', long = "file", value_name = "PATH")]
@@ -510,7 +510,7 @@ pub(crate) enum HookAction {
     },
     /// Edit an existing hook script and trust the updated revision locally.
     Edit {
-        /// Hook path (`index/<op>` or `prop/<key>`).
+        /// Hook path (`<pre|post>/index/<op>` or `<pre|post>/prop/<key>`).
         hook: String,
         /// Replace script from a file path, or `-` for stdin. Omit to open `$EDITOR`.
         #[arg(short = 'f', long = "file", value_name = "PATH")]
@@ -518,17 +518,17 @@ pub(crate) enum HookAction {
     },
     /// Delete a hook script from `refs/tsk/hooks` and remove its local trust entry.
     Delete {
-        /// Hook path (`index/<op>` or `prop/<key>`).
+        /// Hook path (`<pre|post>/index/<op>` or `<pre|post>/prop/<key>`).
         hook: String,
     },
     /// Approve the current blob of a hook for local execution.
     Trust {
-        /// Hook path (`index/<op>` or `prop/<key>`).
+        /// Hook path (`<pre|post>/index/<op>` or `<pre|post>/prop/<key>`).
         hook: String,
     },
     /// Revoke local execution approval for a hook.
     Untrust {
-        /// Hook path (`index/<op>` or `prop/<key>`).
+        /// Hook path (`<pre|post>/index/<op>` or `<pre|post>/prop/<key>`).
         hook: String,
     },
 }

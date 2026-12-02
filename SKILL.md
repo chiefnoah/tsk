@@ -241,25 +241,26 @@ tsk queue switch tsk
 
 ## Hooks
 
-Workspace hooks live in `refs/tsk/hooks` under `index/<op>` and `prop/<key>`.
-They run before the operation commits. A non-zero exit prints the hook's
-`stderr` and cancels the operation.
+Workspace hooks live in `refs/tsk/hooks` under `<pre|post>/index/<op>` and
+`<pre|post>/prop/<key>`. Pre-hooks run before commit and roll back `refs/tsk/*`
+on non-zero exit. Post-hooks run after commit.
 
 ```sh
+tsk hook help
 tsk hook list
-tsk hook show prop/review
-tsk hook create prop/review -f script.sh
-tsk hook edit prop/review -f script.sh
-tsk hook delete prop/review
-tsk hook trust prop/review
-tsk hook untrust prop/review
+tsk hook show pre/prop/review
+tsk hook create pre/prop/review -f script.sh
+tsk hook edit pre/prop/review -f script.sh
+tsk hook delete pre/prop/review
+tsk hook trust pre/prop/review
+tsk hook untrust pre/prop/review
 tsk log hooks
 ```
 
-- Index hooks: `index/push`, `index/append`, `index/drop`, `index/abandon`,
-  `index/reopen`, `index/prioritize`, `index/deprioritize`, `index/swap`,
-  `index/rot`, `index/tor`.
-- Property hooks: `prop/<key>` runs on `tsk prop add`, `set`, and `unset`.
+- Index hooks: `<pre|post>/index/{push,append,drop,abandon,reopen,prioritize,deprioritize,swap,rot,tor}`.
+- Property hooks: `<pre|post>/prop/<key>` runs around `tsk prop add`, `set`, and `unset`.
+- Hooks may invoke `"$TSK_BIN"` (or `tsk`). `TSK_HOOK_DEPTH` caps nested hook
+  recursion at 8; pass `--no-hooks` to break intentional cycles.
 - Local `create` and `edit` commands auto-trust the hook blob in
   `<git-dir>/tsk/trusted-hooks`. Pulled or modified hooks require `tsk hook trust`.
 - Pass `--no-hooks` (alias `--no-verify`) to bypass hooks for one command.

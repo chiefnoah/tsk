@@ -60,6 +60,24 @@ esac
 "#
 }
 
+fn review_workflow_prop_script() -> &'static str {
+    r#"#!/bin/sh
+if [ "$TSK_PROP_NEW_COUNT" -ne 1 ]; then
+  echo "review requires one value" >&2
+  exit 1
+fi
+case "$TSK_PROP_OLD:$TSK_PROP_NEW" in
+  *:complete) exit 0 ;;
+  :requested) exit 0 ;;
+  requested:pending) exit 0 ;;
+  *)
+    echo "invalid review transition: ${TSK_PROP_OLD:-unset} -> ${TSK_PROP_NEW:-unset}" >&2
+    exit 1
+    ;;
+esac
+"#
+}
+
 #[test]
 fn property_hook_enforces_state_machine_and_bypass_flag() {
     let tmp = tempfile::tempdir().unwrap();
@@ -73,7 +91,7 @@ fn property_hook_enforces_state_machine_and_bypass_flag() {
 
     let create = run_tsk(
         tmp.path(),
-        &["hook", "create", "prop/review", "-f", "-"],
+        &["hook", "create", "pre/prop/review", "-f", "-"],
         Some(review_state_machine_script()),
     );
     assert!(
@@ -104,7 +122,7 @@ fn property_hook_enforces_state_machine_and_bypass_flag() {
         run_tsk(
             tmp.path(),
             &["prop", "set", "-t", "1", "review", "requested"],
-            None
+            None,
         )
         .status
         .success()
@@ -113,7 +131,7 @@ fn property_hook_enforces_state_machine_and_bypass_flag() {
         run_tsk(
             tmp.path(),
             &["prop", "set", "-t", "1", "review", "submitted"],
-            None
+            None,
         )
         .status
         .success()
@@ -122,7 +140,7 @@ fn property_hook_enforces_state_machine_and_bypass_flag() {
         run_tsk(
             tmp.path(),
             &["prop", "set", "-t", "1", "review", "pending"],
-            None
+            None,
         )
         .status
         .success()
@@ -180,7 +198,7 @@ exit 0
     assert!(
         run_tsk(
             tmp.path(),
-            &["hook", "create", "index/push", "-f", "-"],
+            &["hook", "create", "pre/index/push", "-f", "-"],
             Some(push_hook),
         )
         .status
@@ -209,7 +227,7 @@ exit 0
     assert!(
         run_tsk(
             tmp.path(),
-            &["hook", "create", "index/swap", "-f", "-"],
+            &["hook", "create", "pre/index/swap", "-f", "-"],
             Some(swap_hook),
         )
         .status
@@ -228,7 +246,7 @@ exit 0
     assert!(
         run_tsk(
             tmp.path(),
-            &["hook", "create", "index/drop", "-f", "-"],
+            &["hook", "create", "pre/index/drop", "-f", "-"],
             Some(drop_hook),
         )
         .status
@@ -249,7 +267,7 @@ fn hook_crud_and_log_history() {
     assert!(
         run_tsk(
             tmp.path(),
-            &["hook", "create", "index/rot", "-f", "-"],
+            &["hook", "create", "pre/index/rot", "-f", "-"],
             Some("#!/bin/sh\nexit 0\n"),
         )
         .status
@@ -259,9 +277,9 @@ fn hook_crud_and_log_history() {
     let listed = run_tsk(tmp.path(), &["hook", "list", "--headers"], None);
     let list_out = String::from_utf8_lossy(&listed.stdout);
     assert!(list_out.contains("hook\ttrust\tblob"));
-    assert!(list_out.contains("index/rot\ttrusted\t"));
+    assert!(list_out.contains("pre/index/rot\ttrusted\t"));
 
-    let shown = run_tsk(tmp.path(), &["hook", "show", "index/rot"], None);
+    let shown = run_tsk(tmp.path(), &["hook", "show", "pre/index/rot"], None);
     assert_eq!(
         String::from_utf8_lossy(&shown.stdout),
         "#!/bin/sh\nexit 0\n"
@@ -270,17 +288,17 @@ fn hook_crud_and_log_history() {
     assert!(
         run_tsk(
             tmp.path(),
-            &["hook", "edit", "index/rot", "-f", "-"],
+            &["hook", "edit", "pre/index/rot", "-f", "-"],
             Some("#!/bin/sh\necho edited >&2\nexit 0\n"),
         )
         .status
         .success()
     );
-    let shown2 = run_tsk(tmp.path(), &["hook", "show", "index/rot"], None);
+    let shown2 = run_tsk(tmp.path(), &["hook", "show", "pre/index/rot"], None);
     assert!(String::from_utf8_lossy(&shown2.stdout).contains("echo edited"));
 
     assert!(
-        run_tsk(tmp.path(), &["hook", "delete", "index/rot"], None)
+        run_tsk(tmp.path(), &["hook", "delete", "pre/index/rot"], None)
             .status
             .success()
     );
@@ -290,9 +308,9 @@ fn hook_crud_and_log_history() {
     // All three commits (create, edit, delete) are recorded in `tsk log hooks`.
     let log = run_tsk(tmp.path(), &["log", "hooks"], None);
     let log_out = String::from_utf8_lossy(&log.stdout);
-    assert!(log_out.contains("delete hook index/rot"));
-    assert!(log_out.contains("edit hook index/rot"));
-    assert!(log_out.contains("create hook index/rot"));
+    assert!(log_out.contains("delete hook pre/index/rot"));
+    assert!(log_out.contains("edit hook pre/index/rot"));
+    assert!(log_out.contains("create hook pre/index/rot"));
 }
 
 #[test]
@@ -344,7 +362,7 @@ fn pulled_hooks_require_explicit_local_trust() {
     assert!(
         run_tsk(
             &clone_a,
-            &["hook", "create", "prop/review", "-f", "-"],
+            &["hook", "create", "pre/prop/review", "-f", "-"],
             Some(review_state_machine_script()),
         )
         .status
@@ -355,7 +373,7 @@ fn pulled_hooks_require_explicit_local_trust() {
     // Clone B pulls; hook is untrusted and blocks until trusted.
     assert!(run_tsk(&clone_b, &["git-pull"], None).status.success());
     let listed = run_tsk(&clone_b, &["hook", "list"], None);
-    assert!(String::from_utf8_lossy(&listed.stdout).contains("prop/review\tuntrusted\t"));
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("pre/prop/review\tuntrusted\t"));
 
     let blocked = run_tsk(
         &clone_b,
@@ -367,7 +385,7 @@ fn pulled_hooks_require_explicit_local_trust() {
 
     // Trusting in Clone B allows valid transitions and enforces rules.
     assert!(
-        run_tsk(&clone_b, &["hook", "trust", "prop/review"], None)
+        run_tsk(&clone_b, &["hook", "trust", "pre/prop/review"], None)
             .status
             .success()
     );
@@ -375,7 +393,7 @@ fn pulled_hooks_require_explicit_local_trust() {
         run_tsk(
             &clone_b,
             &["prop", "set", "-t", "1", "review", "requested"],
-            None
+            None,
         )
         .status
         .success()
@@ -385,7 +403,7 @@ fn pulled_hooks_require_explicit_local_trust() {
     assert!(
         run_tsk(
             &clone_a,
-            &["hook", "edit", "prop/review", "-f", "-"],
+            &["hook", "edit", "pre/prop/review", "-f", "-"],
             Some("#!/bin/sh\nexit 0\n"),
         )
         .status
@@ -401,4 +419,219 @@ fn pulled_hooks_require_explicit_local_trust() {
     );
     assert!(!blocked_after_edit.status.success());
     assert!(String::from_utf8_lossy(&blocked_after_edit.stderr).contains("not trusted"));
+}
+
+#[test]
+fn review_workflow_uses_post_create_and_pre_drop_tsk_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_git_repo(tmp.path());
+
+    for hook in ["post/index/push", "post/index/append"] {
+        assert!(
+            run_tsk(
+                tmp.path(),
+                &["hook", "create", hook, "-f", "-"],
+                Some("#!/bin/sh\n\"$TSK_BIN\" prop set -T \"$TSK_TASK_ID\" review requested\n"),
+            )
+            .status
+            .success()
+        );
+    }
+    assert!(
+        run_tsk(
+            tmp.path(),
+            &["hook", "create", "pre/index/drop", "-f", "-"],
+            Some("#!/bin/sh\n\"$TSK_BIN\" prop set -T \"$TSK_TASK_ID\" review complete\n"),
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_tsk(
+            tmp.path(),
+            &["hook", "create", "pre/prop/review", "-f", "-"],
+            Some(review_workflow_prop_script()),
+        )
+        .status
+        .success()
+    );
+
+    // Push and append start tasks in review=requested.
+    assert!(
+        run_tsk(tmp.path(), &["push", "--", "First review"], None)
+            .status
+            .success()
+    );
+    assert!(
+        run_tsk(tmp.path(), &["append", "--", "Second review"], None)
+            .status
+            .success()
+    );
+
+    for id in ["1", "2"] {
+        let rev = run_tsk(tmp.path(), &["prop", "get", "-t", id, "review"], None);
+        assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), "requested");
+    }
+
+    // requested -> pending succeeds; pending -> requested is rejected.
+    assert!(
+        run_tsk(
+            tmp.path(),
+            &["prop", "set", "-t", "1", "review", "pending"],
+            None,
+        )
+        .status
+        .success()
+    );
+    let bad = run_tsk(
+        tmp.path(),
+        &["prop", "set", "-t", "1", "review", "requested"],
+        None,
+    );
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("pending -> requested"));
+    let still_pending = run_tsk(tmp.path(), &["prop", "get", "-t", "1", "review"], None);
+    assert_eq!(
+        String::from_utf8_lossy(&still_pending.stdout).trim(),
+        "pending"
+    );
+
+    // Dropping tsk-1 (pending -> complete) and tsk-2 (requested -> complete)
+    // reloads the task after pre/index/drop so both status=done and review=complete persist.
+    assert!(
+        run_tsk(tmp.path(), &["drop", "-t", "1"], None)
+            .status
+            .success()
+    );
+    assert!(
+        run_tsk(tmp.path(), &["drop", "-t", "2"], None)
+            .status
+            .success()
+    );
+
+    for id in ["1", "2"] {
+        let status = run_tsk(tmp.path(), &["prop", "get", "-t", id, "status"], None);
+        assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "done");
+        let rev = run_tsk(tmp.path(), &["prop", "get", "-t", id, "review"], None);
+        assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), "complete");
+    }
+
+    // Any arbitrary state can transition to complete.
+    assert!(
+        run_tsk(
+            tmp.path(),
+            &["--no-hooks", "prop", "set", "-t", "1", "review", "custom"],
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_tsk(
+            tmp.path(),
+            &["prop", "set", "-t", "1", "review", "complete"],
+            None,
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn pre_hook_rolls_back_child_tsk_writes_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_git_repo(tmp.path());
+
+    assert!(
+        run_tsk(tmp.path(), &["push", "--", "Task one"], None)
+            .status
+            .success()
+    );
+    assert!(
+        run_tsk(
+            tmp.path(),
+            &["hook", "create", "pre/prop/review", "-f", "-"],
+            Some(review_workflow_prop_script()),
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_tsk(
+            tmp.path(),
+            &["prop", "set", "-t", "1", "review", "requested"],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    // pre/index/drop writes a valid tag property, then fails on a rejected review transition.
+    let drop_script = r#"#!/bin/sh
+set -e
+"$TSK_BIN" prop set -T "$TSK_TASK_ID" tag touched
+"$TSK_BIN" prop set -T "$TSK_TASK_ID" review bogus
+"#;
+    assert!(
+        run_tsk(
+            tmp.path(),
+            &["hook", "create", "pre/index/drop", "-f", "-"],
+            Some(drop_script),
+        )
+        .status
+        .success()
+    );
+
+    let failed_drop = run_tsk(tmp.path(), &["drop", "-t", "1"], None);
+    assert!(!failed_drop.status.success());
+    assert!(String::from_utf8_lossy(&failed_drop.stderr).contains("requested -> bogus"));
+
+    // Child `tag=touched` write was rolled back, and task remains open on the queue.
+    assert!(
+        !run_tsk(tmp.path(), &["prop", "get", "-t", "1", "tag"], None)
+            .status
+            .success()
+    );
+    let rev = run_tsk(tmp.path(), &["prop", "get", "-t", "1", "review"], None);
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), "requested");
+    let status = run_tsk(tmp.path(), &["prop", "get", "-t", "1", "status"], None);
+    assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "open");
+    let queue_list = run_tsk(tmp.path(), &["list", "-i"], None);
+    assert!(String::from_utf8_lossy(&queue_list.stdout).contains("tsk-1"));
+}
+
+#[test]
+fn post_hook_failure_keeps_commit_and_recursion_cap_stops_loops() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_git_repo(tmp.path());
+
+    // Failing post/index/push keeps the newly created task and exits non-zero.
+    assert!(
+        run_tsk(
+            tmp.path(),
+            &["hook", "create", "post/index/push", "-f", "-"],
+            Some("#!/bin/sh\necho 'post hook failed' >&2\nexit 1\n"),
+        )
+        .status
+        .success()
+    );
+    let res = run_tsk(tmp.path(), &["push", "--", "Persisted task"], None);
+    assert!(!res.status.success());
+    assert!(String::from_utf8_lossy(&res.stderr).contains("post hook failed"));
+    let list = run_tsk(tmp.path(), &["list"], None);
+    assert!(String::from_utf8_lossy(&list.stdout).contains("Persisted task"));
+
+    // Recursive post/index/push hits the TSK_HOOK_DEPTH cap instead of looping forever.
+    assert!(
+        run_tsk(
+            tmp.path(),
+            &["hook", "edit", "post/index/push", "-f", "-"],
+            Some("#!/bin/sh\n\"$TSK_BIN\" push -- \"loop-$TSK_HOOK_DEPTH\"\n"),
+        )
+        .status
+        .success()
+    );
+    let loop_res = run_tsk(tmp.path(), &["push", "--", "loop-start"], None);
+    assert!(!loop_res.status.success());
+    assert!(String::from_utf8_lossy(&loop_res.stderr).contains("recursion depth limit"));
 }
