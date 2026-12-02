@@ -239,6 +239,31 @@ whose namespace id collides after git-pull."
 tsk queue switch tsk
 ```
 
+## Hooks
+
+Workspace hooks live in `refs/tsk/hooks` under `index/<op>` and `prop/<key>`.
+They run before the operation commits. A non-zero exit prints the hook's
+`stderr` and cancels the operation.
+
+```sh
+tsk hook list
+tsk hook show prop/review
+tsk hook create prop/review -f script.sh
+tsk hook edit prop/review -f script.sh
+tsk hook delete prop/review
+tsk hook trust prop/review
+tsk hook untrust prop/review
+tsk log hooks
+```
+
+- Index hooks: `index/push`, `index/append`, `index/drop`, `index/abandon`,
+  `index/reopen`, `index/prioritize`, `index/deprioritize`, `index/swap`,
+  `index/rot`, `index/tor`.
+- Property hooks: `prop/<key>` runs on `tsk prop add`, `set`, and `unset`.
+- Local `create` and `edit` commands auto-trust the hook blob in
+  `<git-dir>/tsk/trusted-hooks`. Pulled or modified hooks require `tsk hook trust`.
+- Pass `--no-hooks` (alias `--no-verify`) to bypass hooks for one command.
+
 ## Remote sync
 
 Use `tsk` sync commands for `refs/tsk/*`; plain `git fetch` can overwrite task

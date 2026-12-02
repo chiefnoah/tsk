@@ -175,6 +175,97 @@ finding.
 `tsk deprioritize` moves a selected task to the bottom of the stack from any
 position.
 
+Hooks
+-----
+
+`tsk` supports pre-operation scripts stored in `refs/tsk/hooks`. Two directories
+exist inside that git tree:
+
+- `index/<op>`: runs before queue-index operations (`push`, `append`, `drop`,
+  `abandon`, `reopen`, `prioritize`, `deprioritize`, `swap`, `rot`, `tor`).
+- `prop/<key>`: runs before `tsk prop add`, `tsk prop set`, or `tsk prop unset`
+  changes property `<key>`.
+
+Manage hook scripts with `tsk hook`:
+
+```sh
+tsk hook list
+tsk hook show prop/review
+tsk hook create prop/review           # opens $EDITOR on a temp file
+tsk hook create prop/review -f script # reads script from file (`-` for stdin)
+tsk hook edit prop/review             # edits existing hook in $EDITOR
+tsk hook delete prop/review
+tsk hook trust prop/review
+tsk hook untrust prop/review
+tsk log hooks
+```
+
+### Trust and bypass
+
+Because `refs/tsk/*` syncs across clones, `tsk` does not run unapproved hooks.
+Local `create` and `edit` commands record the new blob OID in
+`<git-dir>/tsk/trusted-hooks`. Pulled or modified hooks fail closed until you
+inspect them with `tsk hook show` and approve them with `tsk hook trust`.
+
+Pass `--no-hooks` (alias `--no-verify`) on any triggering command to skip hook
+execution for that invocation.
+
+### Hook script API
+
+Scripts must start with a `#!` shebang. `tsk` writes the script to a private
+temporary file, executes it, and removes the temporary file.
+
+Exit codes and output:
+
+- Exit `0`: allows the operation. Any `stdout` and `stderr` output prints to
+  `tsk`'s `stdout` and `stderr` (use `stderr` for warnings).
+- Non-zero exit: cancels the operation before any commit writes. The script's
+  `stderr` prints to `tsk`'s `stderr`.
+
+Common environment variables:
+
+- `TSK_HOOK`: hook path (`index/<op>` or `prop/<key>`)
+- `TSK_ROOT`: path to the enclosing git directory
+- `TSK_NAMESPACE`: active namespace name
+- `TSK_QUEUE`: active queue name
+- `TSK_TASK_ID`: human task id (for example `tsk-12`), when applicable
+- `TSK_STABLE_ID`: stable task id, when applicable
+
+Index hooks (`index/<op>`):
+
+- Arguments: `$1=op`, `$2=queue`, `$3=task_id` (or empty), `$4=stable_id` (or empty)
+- Extra environment: `TSK_OP`, `TSK_TITLE` (when available)
+- Stdin: raw task text for `push`/`append`; current queue stable ids (one per
+  line) for `swap`/`rot`/`tor`; empty for other index operations.
+
+Property hooks (`prop/<key>`):
+
+- Arguments: `$1=key`, `$2=action` (`add`, `set`, or `unset`), `$3=task_id`,
+  `$4=stable_id`
+- Extra environment: `TSK_PROP_KEY`, `TSK_PROP_ACTION`, `TSK_PROP_OLD`,
+  `TSK_PROP_NEW`, `TSK_PROP_OLD_COUNT`, `TSK_PROP_NEW_COUNT`
+- Stdin: `old: <value>` lines for current values, followed by `new: <value>`
+  lines for proposed values.
+
+Example state-machine hook for `prop/review`:
+
+```sh
+#!/bin/sh
+if [ "$TSK_PROP_NEW_COUNT" -gt 1 ]; then
+  echo "review allows at most one value" >&2
+  exit 1
+fi
+case "$TSK_PROP_OLD:$TSK_PROP_NEW" in
+  :requested) exit 0 ;;
+  requested:submitted|requested:cancelled) exit 0 ;;
+  submitted:cancelled|submitted:pending) exit 0 ;;
+  *)
+    echo "invalid review transition: '${TSK_PROP_OLD:-<unset>}' -> '${TSK_PROP_NEW:-<unset>}'" >&2
+    exit 1
+    ;;
+esac
+```
+
 Roadmap
 -------
 

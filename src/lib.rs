@@ -1,6 +1,7 @@
 mod commands;
 pub mod errors;
 mod fzf;
+mod hooks;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod merge;
@@ -47,6 +48,14 @@ struct Cli {
     /// Print header rows for commands that emit tabular output.
     #[arg(long, global = true)]
     headers: bool,
+    /// Bypass tsk hook execution for this invocation.
+    #[arg(
+        long = "no-hooks",
+        alias = "no-verify",
+        global = true,
+        default_value_t = false
+    )]
+    no_hooks: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -323,6 +332,11 @@ enum Commands {
         #[command(subcommand)]
         action: RemoteAction,
     },
+    /// Manage workspace hooks (`index/<op>` and `prop/<key>`).
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
     /// Switch active namespace (shorthand). With no name, fzf-picks from
     /// existing namespaces (plus a `<new>` sentinel for creating one on
     /// the fly).
@@ -357,6 +371,8 @@ pub(crate) enum LogTarget {
     /// Edit history of a queue tree (pushes, drops, inbox moves).
     /// Defaults to the active queue.
     Queue { name: Option<String> },
+    /// Edit history of workspace hooks (`refs/tsk/hooks`).
+    Hooks,
 }
 
 #[derive(Subcommand)]
@@ -472,6 +488,48 @@ pub(crate) enum RemoteAction {
     /// a git remote — use `git remote add ...` (and `tsk git-setup -r
     /// <name>` to configure refspecs) first.
     SetDefault { name: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum HookAction {
+    /// List hooks in `refs/tsk/hooks` and their local trust status.
+    List,
+    /// Print the script contents of a hook (`index/<op>` or `prop/<key>`).
+    Show {
+        /// Hook path (`index/<op>` or `prop/<key>`).
+        hook: String,
+    },
+    /// Create a new hook script and trust it locally.
+    Create {
+        /// Hook path (`index/<op>` or `prop/<key>`).
+        hook: String,
+        /// Read script from a file path, or `-` for stdin. Omit to open `$EDITOR`.
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<String>,
+    },
+    /// Edit an existing hook script and trust the updated revision locally.
+    Edit {
+        /// Hook path (`index/<op>` or `prop/<key>`).
+        hook: String,
+        /// Replace script from a file path, or `-` for stdin. Omit to open `$EDITOR`.
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<String>,
+    },
+    /// Delete a hook script from `refs/tsk/hooks` and remove its local trust entry.
+    Delete {
+        /// Hook path (`index/<op>` or `prop/<key>`).
+        hook: String,
+    },
+    /// Approve the current blob of a hook for local execution.
+    Trust {
+        /// Hook path (`index/<op>` or `prop/<key>`).
+        hook: String,
+    },
+    /// Revoke local execution approval for a hook.
+    Untrust {
+        /// Hook path (`index/<op>` or `prop/<key>`).
+        hook: String,
+    },
 }
 
 #[derive(Args)]
@@ -600,6 +658,11 @@ impl From<TaskId> for TaskIdentifier {
 
 fn dispatch(cli: Cli) -> Result<()> {
     workspace::set_queue_override(cli.queue.clone());
+    workspace::set_hook_policy(if cli.no_hooks {
+        hooks::HookPolicy::Skip
+    } else {
+        hooks::HookPolicy::Run
+    });
     let dir = match cli.dir {
         Some(d) => d,
         None => default_dir()?,
@@ -678,6 +741,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Namespace { action } => commands::command_namespace(dir, action, cli.headers),
         Commands::Queue { action } => commands::command_queue(dir, action, cli.headers),
         Commands::Remote { action } => commands::command_remote(dir, action),
+        Commands::Hook { action } => commands::command_hook(dir, action, cli.headers),
         Commands::Switch { name } => {
             commands::resolve_and_switch_namespace(&Workspace::from_path(dir)?, name)
         }

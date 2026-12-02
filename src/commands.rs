@@ -1,8 +1,10 @@
 use crate::errors::{self, Result};
+use crate::hooks::{self, HookId};
 use crate::parse_id;
-use crate::workspace::{self, Id, InboxItem, LogCommit, TaskIdentifier, Workspace};
+use crate::workspace::{self, Id, InboxItem, LogCommit, QueueEnd, TaskIdentifier, Workspace};
 use crate::{
-    LogTarget, NamespaceAction, PropAction, QueueAction, RemoteAction, TaskId, TaskPickScope, Title,
+    HookAction, LogTarget, NamespaceAction, PropAction, QueueAction, RemoteAction, TaskId,
+    TaskPickScope, Title,
 };
 use crate::{fzf, merge, queue, task};
 use edit::edit as open_editor;
@@ -191,12 +193,13 @@ pub(crate) fn command_push(
 ) -> Result<()> {
     let (title, body) = read_title_and_body(edit, body, title)?;
     let ws = Workspace::from_path(dir)?;
-    let task = ws.new_task(title, body)?;
-    if on_top {
-        ws.push_task(task)
+    let end = if on_top {
+        QueueEnd::Top
     } else {
-        ws.append_task(task)
-    }
+        QueueEnd::Bottom
+    };
+    ws.create_and_queue(title, body, end)?;
+    Ok(())
 }
 
 pub(crate) fn command_list(
@@ -843,6 +846,7 @@ pub(crate) fn command_log(dir: PathBuf, target: LogTarget) -> Result<()> {
             };
             ws.log_queue(&target)?
         }
+        LogTarget::Hooks => ws.log_hooks()?,
     };
     for commit in commits {
         print_log_row(&commit);
@@ -1195,6 +1199,96 @@ fn prompt_line(prompt: &str) -> Result<String> {
     let mut s = String::new();
     io::stdin().read_line(&mut s)?;
     Ok(s.trim_end_matches(['\n', '\r']).to_string())
+}
+
+fn read_hook_script(file: Option<String>, initial: &str) -> Result<Vec<u8>> {
+    let bytes = match file {
+        Some(path) if path == "-" => {
+            let mut buf = Vec::new();
+            io::stdin().read_to_end(&mut buf)?;
+            buf
+        }
+        Some(path) => std::fs::read(&path)?,
+        None => open_editor(initial)?.into_bytes(),
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(errors::Error::Parse("Hook script is empty; aborted".into()));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn command_hook(dir: PathBuf, action: HookAction, headers: bool) -> Result<()> {
+    let ws = Workspace::from_path(dir)?;
+    match action {
+        HookAction::List => {
+            let entries = ws.list_hooks()?;
+            if entries.is_empty() {
+                println!("*No hooks*");
+                return Ok(());
+            }
+            if headers {
+                print_header(&["hook", "trust", "blob"]);
+            }
+            for entry in entries {
+                let oid = entry.oid.to_string();
+                let short = &oid[..oid.len().min(12)];
+                println!("{}\t{}\t{short}", entry.id, entry.trust);
+            }
+        }
+        HookAction::Show { hook } => {
+            let id = HookId::parse(&hook)?;
+            let bytes = ws
+                .read_hook(&id)?
+                .ok_or_else(|| errors::Error::Parse(format!("Hook '{id}' not found")))?;
+            io::stdout().write_all(&bytes)?;
+        }
+        HookAction::Create { hook, file } => {
+            let id = HookId::parse(&hook)?;
+            if ws.read_hook(&id)?.is_some() {
+                return Err(errors::Error::Parse(format!(
+                    "Hook '{id}' already exists. Use `tsk hook edit {id}` to modify it."
+                )));
+            }
+            let template = hooks::default_template(&id);
+            let script = read_hook_script(file, &template)?;
+            ws.create_hook(&id, &script)?;
+            println!("Created and trusted hook {id}");
+        }
+        HookAction::Edit { hook, file } => {
+            let id = HookId::parse(&hook)?;
+            let current = ws.read_hook(&id)?.ok_or_else(|| {
+                errors::Error::Parse(format!(
+                    "Hook '{id}' does not exist. Use `tsk hook create {id}` first."
+                ))
+            })?;
+            let current_text = String::from_utf8_lossy(&current);
+            let script = read_hook_script(file, &current_text)?;
+            ws.edit_hook(&id, &script)?;
+            println!("Updated and trusted hook {id}");
+        }
+        HookAction::Delete { hook } => {
+            let id = HookId::parse(&hook)?;
+            if ws.delete_hook(&id)? {
+                println!("Deleted hook {id}");
+            } else {
+                println!("Hook {id} not found");
+            }
+        }
+        HookAction::Trust { hook } => {
+            let id = HookId::parse(&hook)?;
+            ws.trust_hook(&id)?;
+            println!("Trusted hook {id}");
+        }
+        HookAction::Untrust { hook } => {
+            let id = HookId::parse(&hook)?;
+            if ws.untrust_hook(&id)? {
+                println!("Untrusted hook {id}");
+            } else {
+                println!("Hook {id} was not trusted");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
