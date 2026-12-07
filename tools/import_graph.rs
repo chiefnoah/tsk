@@ -230,6 +230,33 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    fn assert_no_path(edges: &Edges, source: &str, forbidden: &[&str]) {
+        let mut pending = vec![source];
+        let mut visited = BTreeSet::new();
+        while let Some(module) = pending.pop() {
+            if visited.insert(module) {
+                for dependency in &edges[module] {
+                    assert!(
+                        !forbidden.contains(&dependency.as_str()),
+                        "{source} reaches {dependency} through {module}"
+                    );
+                    pending.push(dependency);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repair_does_not_import_workspace() -> Result<()> {
+        let edges = local_edges(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;
+        assert_no_path(
+            &edges,
+            "tsk_cli::workspace::repair",
+            &["tsk_cli::workspace"],
+        );
+        Ok(())
+    }
+
     #[test]
     fn cli_imports_are_one_way() -> Result<()> {
         const SCHEMA: &str = "tsk_cli::cli";
@@ -244,20 +271,7 @@ mod tests {
             );
         }
 
-        // Reject indirect dependencies as well as direct imports from the schema.
-        let mut pending = vec![SCHEMA];
-        let mut visited = BTreeSet::new();
-        while let Some(module) = pending.pop() {
-            if visited.insert(module) {
-                for dependency in &edges[module] {
-                    assert!(
-                        ![DISPATCH, HANDLERS, MCP].contains(&dependency.as_str()),
-                        "schema reaches an adapter through {module} -> {dependency}"
-                    );
-                    pending.push(dependency);
-                }
-            }
-        }
+        assert_no_path(&edges, SCHEMA, &[DISPATCH, HANDLERS, MCP]);
         Ok(())
     }
 

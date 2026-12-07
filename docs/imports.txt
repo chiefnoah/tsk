@@ -40,7 +40,7 @@ tsk_cli::workspace::property_mutation -> tsk_cli::errors tsk_cli::hooks tsk_cli:
 tsk_cli::workspace::property_page -> tsk_cli::errors tsk_cli::id tsk_cli::namespace tsk_cli::object tsk_cli::page tsk_cli::workspace
 tsk_cli::workspace::queue_order -> tsk_cli::errors tsk_cli::hooks tsk_cli::object tsk_cli::queue tsk_cli::workspace
 tsk_cli::workspace::queue_page -> tsk_cli::errors tsk_cli::id tsk_cli::object tsk_cli::page tsk_cli::queue tsk_cli::workspace
-tsk_cli::workspace::repair -> tsk_cli::errors tsk_cli::namespace tsk_cli::object tsk_cli::properties tsk_cli::queue tsk_cli::references tsk_cli::workspace
+tsk_cli::workspace::repair -> tsk_cli::errors tsk_cli::namespace tsk_cli::object tsk_cli::properties tsk_cli::queue tsk_cli::references
 tsk_cli::workspace::sync -> tsk_cli::errors tsk_cli::merge tsk_cli::queue tsk_cli::workspace
 tsk_cli::workspace::task_edit -> tsk_cli::errors tsk_cli::id tsk_cli::object tsk_cli::properties tsk_cli::references tsk_cli::workspace tsk_cli::workspace::dependencies
 tsk_cli::workspace::task_page -> tsk_cli::errors tsk_cli::id tsk_cli::namespace tsk_cli::object tsk_cli::workspace

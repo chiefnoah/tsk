@@ -1,10 +1,10 @@
 //! Read queue, namespace, and open-task listings for Workspace callers.
 
-use super::{OpenTaskEntry, STATUS_OPEN, TaskRow, Workspace, ns_reverse};
+use super::{OpenTaskEntry, TaskRow, Workspace, ns_reverse};
 use crate::errors::Result;
 use crate::id::Id;
 use crate::object::{self, StableId};
-use crate::properties::STATUS_KEY;
+use crate::properties::{STATUS_KEY, STATUS_OPEN};
 use crate::{namespace, queue};
 use git2::Repository;
 use std::collections::BTreeMap;

@@ -31,7 +31,6 @@ use crate::errors::{Error, Result};
 use crate::hooks::{self, HookPhase, HookPolicy, IndexContext, IndexOp, RefSnapshot};
 use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
-use crate::properties::STATUS_KEY;
 use crate::{namespace, properties, queue};
 use git2::Repository;
 use std::collections::BTreeMap;
@@ -55,9 +54,6 @@ const NAMESPACE_FILE: &str = "namespace";
 const QUEUE_FILE: &str = "queue";
 const REMOTE_FILE: &str = "remote";
 pub const DEFAULT_REMOTE: &str = "origin";
-// Lifecycle is independent of queue membership.
-pub const STATUS_OPEN: &str = "open";
-pub const STATUS_DONE: &str = "done";
 /// User-local state lives under `<git-dir>/<STATE_DIR>/` so it isn't tracked
 /// by the enclosing repo (the `.git/` directory is by definition not in the
 /// working tree). Each clone gets its own active namespace + queue.
@@ -582,6 +578,7 @@ pub fn find_git_dir(start: &std::path::Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::properties::{STATUS_DONE, STATUS_KEY, STATUS_OPEN};
 
     fn run_git_init(p: &std::path::Path) {
         let s = std::process::Command::new("git")

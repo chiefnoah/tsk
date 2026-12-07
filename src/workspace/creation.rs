@@ -1,13 +1,11 @@
 //! Task birth, duplicate bindings, and admission to the active queue.
 
-use super::{
-    QueueEnd, STATUS_DONE, STATUS_OPEN, Task, TaskIdentifier, Workspace, dependencies, task_edit,
-};
+use super::{QueueEnd, Task, TaskIdentifier, Workspace, dependencies, task_edit};
 use crate::errors::{Error, Result};
 use crate::hooks::{HookPhase, IndexContext, IndexOp};
 use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
-use crate::properties::{self, STATUS_KEY};
+use crate::properties::{self, STATUS_DONE, STATUS_KEY, STATUS_OPEN};
 use crate::{namespace, queue, references};
 use git2::Repository;
 

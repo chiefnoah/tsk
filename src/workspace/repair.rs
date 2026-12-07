@@ -1,8 +1,8 @@
 //! Repair workspace state from canonical task data without interactive commands.
 
-use super::{STATUS_DONE, STATUS_KEY, STATUS_OPEN};
 use crate::errors::Result;
 use crate::object::{self, StableId};
+use crate::properties::{STATUS_DONE, STATUS_KEY, STATUS_OPEN};
 use crate::{namespace, properties, queue, references};
 use git2::Repository;
 use std::collections::{BTreeMap, BTreeSet};

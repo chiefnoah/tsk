@@ -15,6 +15,9 @@ use std::collections::BTreeMap;
 
 pub const PROP_REF_PREFIX: &str = "refs/tsk/properties/";
 pub const STATUS_KEY: &str = "status";
+// These persisted lifecycle values are independent of queue membership.
+pub(crate) const STATUS_OPEN: &str = "open";
+pub(crate) const STATUS_DONE: &str = "done";
 pub const CLOSED_ON_KEY: &str = "closed-on";
 pub const REFERENCES_KEY: &str = "references";
 pub const REFERENCED_BY_KEY: &str = "referenced-by";

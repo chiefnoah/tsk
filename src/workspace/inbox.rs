@@ -1,10 +1,10 @@
 //! Inbox transfers and the refs each operation sends or receives.
 
-use super::{STATUS_OPEN, TaskIdentifier, Workspace};
+use super::{TaskIdentifier, Workspace};
 use crate::errors::{Error, Result};
 use crate::id::Id;
 use crate::object::StableId;
-use crate::properties::STATUS_KEY;
+use crate::properties::{STATUS_KEY, STATUS_OPEN};
 use crate::{namespace, properties, queue};
 use git2::Repository;
 

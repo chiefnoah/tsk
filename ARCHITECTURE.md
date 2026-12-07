@@ -48,7 +48,8 @@ Each edge points to the module named in a `use`, reexport, or explicit code path
 It does not expand macros, trace aliases to their definitions, or infer method calls and subprocess invocations.
 
 Dispatch, command handlers, and MCP import the schema directly. The schema has no import path back to those consumers.
-One group still has paths in both directions: `workspace`, `dependencies`, `inbox`, and `repair`. The parent reexports child types; the children import parent types or constants.
+One group still has paths in both directions: `workspace`, `dependencies`, and `inbox`. The parent reexports child types; both children import `Workspace`.
+The parent also reexports `CleanReport`, but `repair` has no import path back to `workspace`.
 
 ```text
 tsk, git-tsk -> lib -> cli::dispatch -> cli (Clap schema), commands, hooks, workspace, serv, cli::mcp
@@ -108,7 +109,7 @@ object       -> propvalue, ref_store
 - `src/name.rs` defines the nonempty name rule for namespaces, queues, and link prefixes: Unicode alphanumerics, `-`, or `_`. It does not trim or normalize input.
 - `src/queue.rs` owns ordered worklists, inboxes, and pull policy.
   It splits stored inbox keys at the last hyphen. A return assignment preserves the suffix verbatim.
-- `src/properties.rs` owns property indices, protected keys, and task-update/reindex coordination.
+- `src/properties.rs` owns property indices, protected keys, and task-update/reindex coordination. It defines `open` and `done` beside the `status` key.
 - `src/propvalue.rs` owns the shared property codec.
 - `src/references.rs` owns link resolution, calculated references, backlinks, and binding selection.
 - `src/merge.rs` owns data-aware reconciliation. `src/patch.rs` encodes mbox streams and rebuilds task histories.

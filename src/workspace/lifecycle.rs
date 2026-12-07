@@ -1,10 +1,10 @@
 //! Explicit drop and reopen transitions for a task and its active queue.
 
-use super::{STATUS_DONE, STATUS_OPEN, TaskIdentifier, Workspace};
+use super::{TaskIdentifier, Workspace};
 use crate::errors::Result;
 use crate::hooks::{HookPhase, IndexContext, IndexOp};
 use crate::id::Id;
-use crate::properties::{CLOSED_ON_KEY, STATUS_KEY};
+use crate::properties::{CLOSED_ON_KEY, STATUS_DONE, STATUS_KEY, STATUS_OPEN};
 use crate::queue;
 
 impl Workspace {
