@@ -191,6 +191,37 @@ fn retry_partial_dependency_birth() {
     );
 }
 
+#[test]
+fn failed_dependency_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    init_git_repo(dir);
+    checked_tsk(dir, &["push", "-b", "original body", "parent"], None);
+    let parent = || checked_tsk(dir, &["show", "-t", "1", "-x", "-R"], None).stdout;
+    let before = parent();
+
+    // The second child fails after its queue write, before the parent edit is saved.
+    checked_tsk(
+        dir,
+        &["hook", "create", "post/index/push", "-f", "-"],
+        Some("#!/bin/sh\n[ \"$TSK_TITLE\" != second ] || { echo 'second refused' >&2; exit 1; }\n"),
+    );
+    let failed = run_tsk(dir, &["edit", "-t", "1", "-b", "[>first<][>second<]"], None);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("second refused"));
+    assert_eq!(parent(), before);
+    assert_eq!(
+        checked_tsk(dir, &["list", "-i"], None).stdout,
+        b"tsk-3\ntsk-2\ntsk-1\n"
+    );
+    for id in ["2", "3"] {
+        assert_eq!(
+            checked_tsk(dir, &["prop", "get", "-t", id, "blocks"], None).stdout,
+            b"[[tsk-1]]\n"
+        );
+    }
+}
+
 fn prop_payload(action: &str, old: &[&str], new: &[&str]) -> String {
     let mut payload = format!("{action}|{}|{}\n", old.len(), new.len());
     for value in old {

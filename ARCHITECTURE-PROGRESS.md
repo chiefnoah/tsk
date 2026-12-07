@@ -37,6 +37,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-142 | `workspace/lifecycle.rs` owns explicit drop and reopen. Both operations retain the existing `Workspace` API. | Against `4b3e437`, 35 CLI steps and 20 hook cases matched for task state and queue order. Two ref-lock failures also matched for partial writes. |
 | tsk-143 | `workspace/queue_order.rs` owns the five reorder operations. Swap and both rotations share one hook sequence. | All 36 hook cases and 382 CLI cases (814 steps) matched `ae19743`. None of the 256 successful no-ops added a commit. |
 | tsk-144 | `workspace/creation.rs` owns task birth, binding reuse, and queue admission. Creation and edits share dependency expansion. | Against `a0e6b1a`, 58 steps matched for stable IDs, output, task trees, and history. All 21 hook cases matched, including partial writes during dependency creation. |
+| tsk-145 | `workspace/dependencies.rs` owns placeholder recognition, child creation, and dependency links for both creation and edits. | Against `e66d221`, 171 operations across 63 scenarios matched for IDs, links, queue order, output, and history. All 24 nested hook comparisons also matched. |
 
 ## Scope of review
 
@@ -106,6 +107,7 @@ After tsk-141, 262 tests passed with default features and 256 without them. Both
 After tsk-142, 263 tests passed with default features and 257 without them. Both configurations passed strict Clippy.
 After tsk-143, 264 tests passed with default features and 258 without them. Both configurations passed strict Clippy.
 After tsk-144, 265 tests passed with default features and 259 without them. Both configurations passed strict Clippy.
+After tsk-145, 266 tests passed with default features and 260 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 

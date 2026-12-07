@@ -1,6 +1,6 @@
 //! Task birth, duplicate bindings, and admission to the active queue.
 
-use super::{QueueEnd, STATUS_DONE, STATUS_OPEN, Task, TaskIdentifier, Workspace};
+use super::{QueueEnd, STATUS_DONE, STATUS_OPEN, Task, TaskIdentifier, Workspace, dependencies};
 use crate::errors::{Error, Result};
 use crate::hooks::{HookPhase, IndexContext, IndexOp};
 use crate::id::Id;
@@ -45,11 +45,9 @@ impl Workspace {
         let msg = format!("create {active_ns}-{human} {stable}");
 
         // Dependencies can refer back to the parent, so its birth must precede theirs.
-        if Self::has_dependency_placeholder(&obj.content) {
+        if dependencies::has_placeholders(&obj.content) {
             write_birth(repo, &obj, &stable, &msg)?;
-            obj.content = self
-                .expand_dependency_placeholders(&obj.content, &mut obj.properties, id)?
-                .content;
+            dependencies::expand(self, &mut obj, id)?;
             self.update_task_and_sync_refs(repo, &stable, &mut obj, id, "expand-dependencies")?;
         } else {
             let refresh = self.refresh_reference_properties(repo, &mut obj, id, &stable)?;
@@ -83,15 +81,7 @@ impl Workspace {
                 .insert(STATUS_KEY.into(), vec![STATUS_OPEN.into()]);
         }
         let id = Id(human);
-        let expanded = if Self::has_dependency_placeholder(&obj.content) {
-            let expanded =
-                self.expand_dependency_placeholders(&obj.content, &mut obj.properties, id)?;
-            let changed = expanded.content != obj.content;
-            obj.content = expanded.content;
-            changed
-        } else {
-            false
-        };
+        let expanded = !dependencies::expand(self, &mut obj, id)?.is_empty();
         if is_done || expanded {
             let msg = if is_done {
                 format!("reopen {active_ns}-{human} {stable}")
@@ -122,10 +112,7 @@ impl Workspace {
         }
         let mut obj = Self::read_task_obj(repo, &stable)?;
         let human = namespace::assign_id(repo, active_ns, stable.clone(), "assign-id")?;
-        if Self::has_dependency_placeholder(&obj.content) {
-            obj.content = self
-                .expand_dependency_placeholders(&obj.content, &mut obj.properties, Id(human))?
-                .content;
+        if !dependencies::expand(self, &mut obj, Id(human))?.is_empty() {
             self.update_task_and_sync_refs(
                 repo,
                 &stable,

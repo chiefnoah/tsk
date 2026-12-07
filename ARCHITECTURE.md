@@ -43,8 +43,9 @@ tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
-workspace    -> commit, creation, inbox, lifecycle, namespace_page, property_page, queue_order, queue_page, task_page, repair, sync, hooks, namespace, object, patch, properties, queue, references, id
-creation     -> hooks, id, namespace, object, properties, queue, references
+workspace    -> commit, creation, dependencies, inbox, lifecycle, namespace_page, property_page, queue_order, queue_page, task_page, repair, sync, hooks, namespace, object, patch, properties, queue, references, id
+creation     -> dependencies, hooks, id, namespace, object, properties, queue, references
+dependencies -> Workspace task creation, save, and push; id, object, properties, references
 inbox        -> namespace, object (StableId), properties, queue, id
 lifecycle    -> hooks, properties, queue, id
 queue_order  -> hooks, object (StableId), queue
@@ -65,8 +66,9 @@ properties   -> object, propvalue, ref_store
 object       -> propvalue, ref_store
 ```
 
-- `src/workspace.rs` owns identifier resolution, dependency expansion for creation and edits, and shared hook execution.
+- `src/workspace.rs` owns identifier resolution, task edits, and shared hook execution.
 - `src/workspace/creation.rs` owns task birth, duplicate binding decisions, and the hook sequence for push and append.
+- `src/workspace/dependencies.rs` expands placeholders for creation and edits. It creates and queues each child before it replaces the parent text.
 - `src/workspace/lifecycle.rs` sequences the hooks, status changes, and queue writes for explicit drop and reopen operations.
 - `src/workspace/queue_order.rs` owns swap, rotation, and priority changes. Swap and rotation pass ordered stable IDs to both hooks, even for short queues.
 - `src/workspace/inbox.rs` owns assignment, listing, acceptance, rejection, and the Git refs each operation needs. The CLI requests transport separately.

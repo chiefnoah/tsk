@@ -7,6 +7,7 @@
 
 pub(crate) mod commit;
 mod creation;
+mod dependencies;
 mod inbox;
 mod lifecycle;
 mod namespace_page;
@@ -17,6 +18,7 @@ mod repair;
 mod sync;
 pub(crate) mod task_page;
 
+pub use dependencies::CreatedDependency;
 pub use inbox::InboxItem;
 pub use repair::CleanReport;
 
@@ -31,7 +33,7 @@ use crate::patch;
 use crate::properties::STATUS_KEY;
 use crate::{namespace, properties, queue, references};
 use git2::Repository;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::path::PathBuf;
 
@@ -121,18 +123,6 @@ pub struct Task {
 pub struct SaveTaskOutcome {
     pub wrote: bool,
     pub created_dependencies: Vec<CreatedDependency>,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct CreatedDependency {
-    pub task_ref: String,
-    pub title: String,
-}
-
-#[derive(Default)]
-struct DependencyExpansion {
-    content: String,
-    created: Vec<CreatedDependency>,
 }
 
 impl Display for Task {
@@ -325,100 +315,6 @@ impl Workspace {
         Ok(object::read_title(repo, stable)?.unwrap_or_default())
     }
 
-    fn add_link_property(properties: &mut BTreeMap<String, Vec<String>>, key: &str, value: String) {
-        let mut values: BTreeSet<String> = properties
-            .get(key)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        values.insert(value);
-        properties.insert(key.to_string(), values.into_iter().collect());
-    }
-
-    fn dependency_title(text: &str) -> String {
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-
-    fn has_dependency_placeholder(content: &str) -> bool {
-        let mut cursor = 0;
-        while let Some(start_rel) = content[cursor..].find("[>") {
-            let title_start = cursor + start_rel + 2;
-            let Some(end_rel) = content[title_start..].find("<]") else {
-                return false;
-            };
-            let title_end = title_start + end_rel;
-            if !Self::dependency_title(&content[title_start..title_end]).is_empty() {
-                return true;
-            }
-            cursor = title_end + 2;
-        }
-        false
-    }
-
-    fn create_dependency_task(&self, title: String, source_ref: &str) -> Result<CreatedDependency> {
-        let mut task = self.new_task(title, String::new())?;
-        Self::add_link_property(
-            &mut task.attributes,
-            properties::BLOCKS_KEY,
-            source_ref.to_string(),
-        );
-        self.save_task(&task)?;
-        let dependency_ref = references::human_ref(&self.namespace()?, task.id);
-        let title = task.title.clone();
-        self.push_task(task)?;
-        Ok(CreatedDependency {
-            task_ref: dependency_ref,
-            title,
-        })
-    }
-
-    fn expand_dependency_placeholders(
-        &self,
-        content: &str,
-        properties: &mut BTreeMap<String, Vec<String>>,
-        source_id: Id,
-    ) -> Result<DependencyExpansion> {
-        let active_ns = self.namespace()?;
-        let source_ref = references::human_ref(&active_ns, source_id);
-        let mut out = String::with_capacity(content.len());
-        let mut dependency_refs = BTreeSet::new();
-        let mut created = Vec::new();
-        let mut cursor = 0;
-
-        while let Some(start_rel) = content[cursor..].find("[>") {
-            let start = cursor + start_rel;
-            let title_start = start + 2;
-            let Some(end_rel) = content[title_start..].find("<]") else {
-                break;
-            };
-            let title_end = title_start + end_rel;
-            let end = title_end + 2;
-            let title = Self::dependency_title(&content[title_start..title_end]);
-
-            out.push_str(&content[cursor..start]);
-            if title.is_empty() {
-                out.push_str(&content[start..end]);
-            } else {
-                let dependency = self.create_dependency_task(title, &source_ref)?;
-                out.push_str(&dependency.task_ref);
-                dependency_refs.insert(dependency.task_ref.clone());
-                created.push(dependency);
-            }
-            cursor = end;
-        }
-        out.push_str(&content[cursor..]);
-
-        for dependency_ref in dependency_refs {
-            Self::add_link_property(properties, properties::DEPENDS_ON_KEY, dependency_ref);
-        }
-
-        Ok(DependencyExpansion {
-            content: out,
-            created,
-        })
-    }
-
     fn task_content(title: &str, body: &str) -> String {
         // Preserve the separator for nonempty whitespace bodies: it affects birth identity.
         if body.is_empty() {
@@ -488,16 +384,7 @@ impl Workspace {
             content,
             properties: task.attributes.clone(),
         };
-        let mut created_dependencies = Vec::new();
-        if Self::has_dependency_placeholder(&task_obj.content) {
-            let expansion = self.expand_dependency_placeholders(
-                &task_obj.content,
-                &mut task_obj.properties,
-                task.id,
-            )?;
-            task_obj.content = expansion.content;
-            created_dependencies = expansion.created;
-        }
+        let created_dependencies = dependencies::expand(self, &mut task_obj, task.id)?;
         let wrote =
             self.update_task_and_sync_refs(&repo, &task.stable, &mut task_obj, task.id, "edit")?;
         Ok(SaveTaskOutcome {
