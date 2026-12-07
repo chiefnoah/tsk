@@ -54,6 +54,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-162 | Evaluated first-repeat rejection on branch `experiment/tsk-161-stored-plans` (`76df233`). Kept it out of the executor. | Both ancestor fixtures matched for ref trees and history growth. A finite hook-driven revisit succeeded on `e33c3b1` and failed on the prototype before its second hook. |
 | tsk-163 | Evaluated [nested property writes](docs/nested-properties.md) separately from cycle detection. Prefer reloading managed relationships to merging all keys by value. | On the finite revisit, both prototypes preserved the two incoming links and hook order. Each retry moved zero tips instead of two. Only the relationship-only prototype respected an explicit same-value set. |
 | tsk-164 | Adopted the four-key relationship reload. Honor a missing parent ref after child execution. | The recovery test failed on `fa9968b` (edit exited 0). After adoption the edit exited 2, an unchanged retry moved no tips, and explicit restoration preserved the hook's commit and child ID. |
+| tsk-165 | Prototyped [backlink removal recovery](docs/backlink-retry.md) on `experiment/tsk-151-backlink-retry` (`4f08b2d`). | Against `6446702`, three write faults preserved first-failure state. After unlock, only the stale target and index, or the index alone, changed. Second retries moved no tips. |
 
 ## Scope of review
 
@@ -146,6 +147,7 @@ After tsk-160, 280 tests passed with default features and 274 without them. Both
 After tsk-162, 281 tests passed with default features and 275 without them. Both configurations passed strict Clippy. The release binary matched `e33c3b1` byte for byte.
 After tsk-163, 282 tests passed with default features and 276 without them. Both configurations passed strict Clippy. The audit release binary matched `6d54de4` byte for byte.
 After tsk-164, 284 tests passed with default features and 278 without them. Both configurations passed strict Clippy and the storage boundary check.
+The tsk-165 prototype passed 286 tests with default features and 280 without them. Both configurations passed strict Clippy. The audit release binary matched `6446702` byte for byte.
 
 Compared with binaries built from `b8b10b1`:
 
@@ -165,6 +167,6 @@ Compared with binaries built from `b8b10b1`:
   Candidate `79bc38d` did not pass independent review. It kept empty index refs that ordinary writes delete. Decide how remote index deletion propagates before adopting a repair.
 - **tsk-130:** A closed output pipe can produce a panic. Specify silent success or a pipe-related exit status before changing the CLI output path.
 - **tsk-137:** For `before [[tsk-1]](https://example.org) after`, `fd0d8cd` stores no reference with color disabled and `[[tsk-1]]` with color forced. Choose one persistence rule before removing the compatibility check.
-- **tsk-151:** If backlink removal fails after the source commit, repeating the edit can leave the old backlink intact. `clean` repairs it. Both versions exhibited this behavior.
+- **tsk-151:** The audit branch still needs `clean` after some failed backlink removals. Prototype `4f08b2d` repairs indexed evidence on a no-op save with the same source binding. Decide the discovery and cost contract before adoption.
 - **tsk-154:** Define typed inputs and results for MCP tools and a migration path for clients that pass CLI arguments.
 - **tsk-161:** A repeated stored snapshot does not prove a loop. Decide whether a limit can reject finite hook-driven progress. `tsk-164` resolved nested relationship preservation independently.

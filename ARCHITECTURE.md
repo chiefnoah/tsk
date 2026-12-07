@@ -224,6 +224,9 @@ It preserves an existing open/done value.
 It does not reconstruct dependency intent from ordinary links or discard task histories.
 See `Workspace::clean`, `src/workspace/repair.rs`, and `properties::update_task`.
 
+An identical edit can miss an old backlink if the source commit succeeded before the target write failed.
+See the [retry prototype and fault comparison](docs/backlink-retry.md) for `tsk-151`.
+
 ## Mutation and hook behavior
 
 A normal push follows this sequence in `Workspace::create_and_queue` and `Workspace::new_task`:
