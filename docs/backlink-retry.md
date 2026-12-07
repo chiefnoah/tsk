@@ -86,6 +86,31 @@ python3 tools/bench_backlink_retry.py /path/to/baseline/tsk /path/to/index/tsk /
 
 - This is lazy recovery in the same repository. The ordinary `refs/tsk/*` push and fetch refspecs exclude the private refs. They cannot repair a failure recorded only in another clone.
 - The record covers removals observed by this save path. Losing it is **not** evidence of a clean repository. Use `tsk clean` to rebuild pre-existing or unrecorded drift.
-- An absent pending target or a conflicting source binding can block replay. In the prototype, `clean` does not retire orphan repair records. Resolve this lifecycle before adoption.
+- An absent pending target or a conflicting source binding blocks replay in `4ae2baa`. The cleanup prototype below handles both cases.
 - Ref updates check the expected record tip under a Git ref lock. This is not a transaction across the source, target, and index, or a guarantee about concurrent task writers.
 - Successful removals pay for preparing and clearing a private ref. Ordinary no-ops check one exact private ref instead of scanning the backlink index **again**. Existing reindexing costs still apply.
+
+## Retire reconciled records on `clean`
+
+`experiment/tsk-151-clean-retirement` (`4fddcd6`) extends `4ae2baa`. Ordinary replay still fails on a deleted target or a rebound source ID.
+`clean` uses current task contents and namespace bindings to rebuild backlinks. It does not apply the old removal instruction to the new owner.
+
+At entry, `clean` snapshots valid pending record names and blob IDs. It reserves each observed source against saves that need its repair record.
+After garbage collection, task writes, and property reindexing succeed, it locks and checks every observed tip before scheduling removal.
+New record names survive. A changed tip or a lock failure prevents batch retirement. An unreadable task or symbolic namespace cannot justify dropping a record.
+
+Paired CLI tests injected two faults in each fixture. The table lists **all** ref movements on the unlocked retry in those fixtures.
+
+| Fixture | Lock during first `clean` | Refs moved on successful retry |
+|---|---|---|
+| Recorded target was deleted | `referenced-by` index | Namespace, status index, backlink index, pending record. The first attempt had already pruned the queue. |
+| Recorded source ID now belongs to another source that links to the target | `referenced-by` index | Related task, backlink index, pending record. The new owner's backlink survived. |
+| Either fixture | Pending record ref | Only the pending record. The shared rebuild had already finished. |
+
+The candidate returned exit 2 and kept the original record tip at each injected failure. All shared ref tips matched `4ae2baa` at each checkpoint.
+After successful retirement, a second `clean` and an unchanged source edit each moved **zero refs**. On `4ae2baa`, that edit still exited 2.
+Run `cargo test --locked --lib pending_clean` and `cargo test --locked --lib backlink_repair::tests` in the prototype worktree.
+
+The source reservation matters because a save can reuse an identical record blob. Comparing blob IDs alone cannot detect that save.
+The reservation covers participating saves for captured sources, not unrelated writers to the same target, namespace edits, or direct Git writes.
+Shared writes can survive a failed `clean`. The tests cover lock and comparison failures, not process loss during a multi-ref commit.

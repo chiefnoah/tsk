@@ -225,7 +225,8 @@ It does not reconstruct dependency intent from ordinary links or discard task hi
 See `Workspace::clean`, `src/workspace/repair.rs`, and `properties::update_task`.
 
 An identical edit can miss an old backlink if the source commit succeeded before the target write failed.
-The [retry comparison](docs/backlink-retry.md) selects a local, per-source pending record for `tsk-151`. It remains a prototype.
+The [retry comparison](docs/backlink-retry.md) selects a local, per-source pending record for `tsk-151`.
+Prototype `4fddcd6` retires observed records after a successful backlink rebuild. The audit branch does not yet use pending records.
 
 ## Mutation and hook behavior
 
