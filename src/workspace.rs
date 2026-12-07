@@ -534,6 +534,15 @@ impl Workspace {
         })
     }
 
+    fn task_content(title: &str, body: &str) -> String {
+        // Preserve the separator for nonempty whitespace bodies: it affects birth identity.
+        if body.is_empty() {
+            return title.trim().to_string();
+        }
+
+        format!("{}\n\n{}", title.trim(), body.trim())
+    }
+
     /// Create a task — or, when the content matches an existing task,
     /// reopen / re-bind it instead of clobbering.
     ///
@@ -551,11 +560,7 @@ impl Workspace {
     /// - ref exists, unbound everywhere → bind it in the active namespace.
     pub fn new_task(&self, title: String, body: String) -> Result<Task> {
         let repo = self.repo()?;
-        let content = if body.is_empty() {
-            title.trim().to_string()
-        } else {
-            format!("{}\n\n{}", title.trim(), body.trim())
-        };
+        let content = Self::task_content(&title, &body);
         // Compute the stable id without writing anything.
         let content_oid = repo.blob(content.as_bytes())?;
         let stable = StableId(content_oid.to_string());
@@ -727,11 +732,7 @@ impl Workspace {
 
     pub fn save_task_with_outcome(&self, task: &Task) -> Result<SaveTaskOutcome> {
         let repo = self.repo()?;
-        let content = if task.body.is_empty() {
-            task.title.trim().to_string()
-        } else {
-            format!("{}\n\n{}", task.title.trim(), task.body.trim())
-        };
+        let content = Self::task_content(&task.title, &task.body);
         let mut task_obj = TaskObj {
             content,
             properties: task.attributes.clone(),
@@ -1003,11 +1004,7 @@ impl Workspace {
             QueueEnd::Top => IndexOp::Push,
             QueueEnd::Bottom => IndexOp::Append,
         };
-        let content = if body.is_empty() {
-            title.trim().to_string()
-        } else {
-            format!("{}\n\n{}", title.trim(), body.trim())
-        };
+        let content = Self::task_content(&title, &body);
         let repo = self.repo()?;
         let stable = StableId(repo.blob(content.as_bytes())?.to_string());
         let active_ns = self.namespace()?;
@@ -2266,6 +2263,94 @@ mod test {
         corrupt_task_properties(ws, stable, &format!("corrupt-set-{key}"), |properties| {
             properties.insert(key.into(), values);
         });
+    }
+
+    #[test]
+    fn content_normalization_at_birth() {
+        for (body, expected) in [
+            ("", "title"),
+            (" \t\n", "title\n\n"),
+            (" \n body text \t\n", "title\n\nbody text"),
+            (" \n needs [> child <] \t\n", "title\n\nneeds [> child <]"),
+        ] {
+            let (_d, ws) = fresh_workspace();
+            let task = ws.new_task(" \t title \n".into(), body.into()).unwrap();
+            let repo = ws.repo().unwrap();
+            let obj = object::read(&repo, &task.stable).unwrap().unwrap();
+
+            assert_eq!(obj.content, expected.replace("[> child <]", "[[tsk-2]]"));
+            assert_eq!(
+                task.stable.0,
+                repo.blob(expected.as_bytes()).unwrap().to_string()
+            );
+            let duplicate = ws.new_task("title".into(), body.into()).unwrap();
+            assert_eq!(duplicate.id, task.id);
+            assert_eq!(duplicate.stable, task.stable);
+        }
+    }
+
+    #[test]
+    fn content_normalization_on_save() {
+        for (body, expected) in [
+            ("", "edited"),
+            (" \t\n", "edited\n\n"),
+            (" \n body text \t\n", "edited\n\nbody text"),
+        ] {
+            let (_d, ws) = fresh_workspace();
+            let mut task = ws.new_task("birth".into(), "".into()).unwrap();
+            let stable = task.stable.clone();
+            task.title = " \t edited \n".into();
+            task.body = body.into();
+
+            let outcome = ws.save_task_with_outcome(&task).unwrap();
+            assert!(outcome.wrote);
+            assert!(outcome.created_dependencies.is_empty());
+            let repo = ws.repo().unwrap();
+            let obj = object::read(&repo, &stable).unwrap().unwrap();
+            assert_eq!(obj.content, expected);
+            assert_eq!(ws.task(TaskIdentifier::Id(task.id)).unwrap().stable, stable);
+            assert!(!ws.save_task_with_outcome(&task).unwrap().wrote);
+        }
+    }
+
+    #[test]
+    fn queued_content_and_pre_hook() {
+        for (end, op) in [(QueueEnd::Top, "push"), (QueueEnd::Bottom, "append")] {
+            for (body, expected) in [
+                ("", "title"),
+                (" \t\n", "title\n\n"),
+                (" \n body text \t\n", "title\n\nbody text"),
+                (" \n needs [> child <] \t\n", "title\n\nneeds [> child <]"),
+            ] {
+                let (_dir, ws) = fresh_workspace();
+                let hook = HookId::parse(&format!("pre/index/{op}")).unwrap();
+                ws.create_hook(
+                    &hook,
+                    b"#!/bin/sh\n[ -e \"$TSK_ROOT/pre-content\" ] && exit 0\ncat > \"$TSK_ROOT/pre-content\"\nprintf '%s' \"$TSK_STABLE_ID\" > \"$TSK_ROOT/pre-stable\"\n",
+                )
+                .unwrap();
+
+                let task = ws
+                    .create_and_queue(" \t title \n".into(), body.into(), end)
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(ws.git_dir.join("pre-content")).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    std::fs::read_to_string(ws.git_dir.join("pre-stable")).unwrap(),
+                    task.stable.0
+                );
+                let repo = ws.repo().unwrap();
+                assert_eq!(
+                    task.stable.0,
+                    repo.blob(expected.as_bytes()).unwrap().to_string()
+                );
+                let obj = object::read(&repo, &task.stable).unwrap().unwrap();
+                assert_eq!(obj.content, expected.replace("[> child <]", "[[tsk-2]]"));
+                assert!(ws.read_stack().unwrap().iter().any(|e| e.id == task.id));
+            }
+        }
     }
 
     #[test]
