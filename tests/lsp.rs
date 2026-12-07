@@ -165,7 +165,7 @@ fn editor_completes_and_colors_unsaved_links() {
 }
 
 #[test]
-fn hover_resolves_the_link_namespace() {
+fn hover_and_definition_resolve_the_link_namespace() {
     let project = tempfile::tempdir().unwrap();
     git2::Repository::init(project.path()).unwrap();
     task(project.path(), &["push", "Local task"]);
@@ -175,15 +175,17 @@ fn hover_resolves_the_link_namespace() {
     task(project.path(), &["namespace", "switch", "tsk"]);
 
     let doc = json!({"uri":"untitled:hover.tsk"});
-    let hover = |id, character| {
+    let at = |id, method, character| {
         request(
             id,
-            "textDocument/hover",
+            method,
             json!({
                 "textDocument":doc, "position":{"line":1,"character":character}
             }),
         )
     };
+    let hover = |id, character| at(id, "textDocument/hover", character);
+    let definition = |id, character| at(id, "textDocument/definition", character);
     let replies = exchange(
         project.path(),
         None,
@@ -209,13 +211,23 @@ fn hover_resolves_the_link_namespace() {
             hover(4, 35),
             hover(5, 43),
             hover(6, 54),
+            definition(7, 3),
+            definition(8, 28),
+            definition(9, 14),
+            definition(10, 43),
+            definition(11, 35),
             notification("textDocument/didClose", json!({"textDocument":doc})),
-            hover(7, 3),
-            request(8, "shutdown", Value::Null),
+            hover(12, 3),
+            definition(13, 3),
+            request(14, "shutdown", Value::Null),
             notification("exit", Value::Null),
         ],
     );
     assert_eq!(replies[0]["result"]["capabilities"]["hoverProvider"], true);
+    assert_eq!(
+        replies[0]["result"]["capabilities"]["definitionProvider"],
+        true
+    );
     let preview = |start, end, value| {
         json!({
             "contents":{"kind":"plaintext","value":value},
@@ -230,12 +242,54 @@ fn hover_resolves_the_link_namespace() {
         replies[2]["result"],
         preview(13, 29, "Review *draft*\nStatus: done")
     );
-    for reply in &replies[3..=7] {
+    let local = &replies[7]["result"];
+    let qualified = &replies[8]["result"];
+    assert_ne!(local["uri"], qualified["uri"]);
+    assert_eq!(qualified, &replies[9]["result"]);
+    for location in [local, qualified] {
+        let uri = Url::parse(location["uri"].as_str().unwrap()).unwrap();
+        assert!(
+            !uri.to_file_path().unwrap().exists(),
+            "Snapshot survived shutdown"
+        );
+        assert_eq!(location["range"]["start"], json!({"line":0,"character":0}));
+    }
+    for reply in replies[3..=6].iter().chain(&replies[10..=13]) {
         assert!(
             reply["error"].is_null() && reply["result"].is_null(),
             "{reply}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires Neovim 0.11 or later"]
+fn neovim_follows_link_and_returns() {
+    let project = tempfile::tempdir().unwrap();
+    git2::Repository::init(project.path()).unwrap();
+    task(project.path(), &["push", "Local task"]);
+    task(project.path(), &["namespace", "switch", "review"]);
+    task(project.path(), &["push", "Review task\n\nReview body"]);
+    task(project.path(), &["namespace", "switch", "tsk"]);
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bin = Path::new(env!("CARGO_BIN_EXE_tsk")).parent().unwrap();
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(bin.to_owned()).chain(std::env::split_paths(&paths));
+    let output = Command::new("nvim")
+        .args(["--headless", "--clean", "-l"])
+        .arg(root.join("tests/editors/definition.lua"))
+        .current_dir(project.path())
+        .env("TSK_NVIM_CONFIG", root.join("docs/editors/neovim.lua"))
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env_remove("TSK_ROOT")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

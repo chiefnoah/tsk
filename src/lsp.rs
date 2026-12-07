@@ -1,6 +1,7 @@
 //! Stdio editor adapter. Document requests use the client's unsaved buffer.
 
 mod links;
+mod views;
 
 use crate::errors::{Error, Result};
 use crate::workspace::Workspace;
@@ -9,12 +10,13 @@ use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Exit, Notification as _,
 };
 use lsp_types::request::{
-    Completion, HoverRequest, Request as LspRequest, SemanticTokensFullRequest,
+    Completion, GotoDefinition, HoverRequest, Request as LspRequest, SemanticTokensFullRequest,
 };
 use lsp_types::{
-    CompletionList, CompletionParams, CompletionResponse, Hover, HoverContents, HoverParams,
-    InitializeParams, MarkupContent, MarkupKind, SemanticTokenType, SemanticTokensResult,
-    TextDocumentSyncKind, Url,
+    CompletionList, CompletionParams, CompletionResponse, GotoDefinitionParams,
+    GotoDefinitionResponse, Hover, HoverContents, HoverParams, InitializeParams, Location,
+    MarkupContent, MarkupKind, Range, SemanticTokenType, SemanticTokensResult,
+    TextDocumentPositionParams, TextDocumentSyncKind, Url,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -24,6 +26,7 @@ struct Session {
     documents: HashMap<Url, String>,
     override_dir: Option<PathBuf>,
     root: PathBuf,
+    views: views::Views,
 }
 
 impl Session {
@@ -76,8 +79,10 @@ impl Session {
         }
     }
 
-    fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
-        let cursor = params.text_document_position_params;
+    fn target(
+        &self,
+        cursor: TextDocumentPositionParams,
+    ) -> Result<Option<(Workspace, String, links::Link<'_>)>> {
         let uri = &cursor.text_document.uri;
         let Some(link) = self
             .documents
@@ -92,6 +97,31 @@ impl Session {
         let namespace = match link.namespace {
             Some(name) => name.to_owned(),
             None => ws.namespace()?,
+        };
+        Ok(Some((ws, namespace, link)))
+    }
+
+    fn definition(
+        &mut self,
+        params: GotoDefinitionParams,
+    ) -> Result<Option<GotoDefinitionResponse>> {
+        let Some((ws, namespace, link)) = self.target(params.text_document_position_params)? else {
+            return Ok(None);
+        };
+        let Some(text) = ws.task_text(&namespace, link.id)? else {
+            return Ok(None);
+        };
+        let id = link.id;
+        let uri = self.views.snapshot(id, text)?;
+        Ok(Some(GotoDefinitionResponse::Scalar(Location::new(
+            uri,
+            Range::default(),
+        ))))
+    }
+
+    fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
+        let Some((ws, namespace, link)) = self.target(params.text_document_position_params)? else {
+            return Ok(None);
         };
         let Some((title, statuses)) = ws.task_preview(&namespace, link.id)? else {
             return Ok(None);
@@ -139,8 +169,9 @@ impl Session {
         })))
     }
 
-    fn request(&self, req: Request) -> Response {
+    fn request(&mut self, req: Request) -> Response {
         match req.method.as_str() {
+            GotoDefinition::METHOD => respond::<GotoDefinition>(req, |p| self.definition(p)),
             HoverRequest::METHOD => respond::<HoverRequest>(req, |p| self.hover(p)),
             Completion::METHOD => respond::<Completion>(req, |p| self.complete(p)),
             SemanticTokensFullRequest::METHOD => respond::<SemanticTokensFullRequest>(req, |p| {
@@ -177,6 +208,7 @@ pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<
             "textDocumentSync": {"openClose": true, "change": TextDocumentSyncKind::FULL},
             "completionProvider": {"triggerCharacters": ["[", "/"]},
             "hoverProvider": true,
+            "definitionProvider": true,
             "semanticTokensProvider": {
                 "legend": {"tokenTypes": [SemanticTokenType::VARIABLE], "tokenModifiers": []},
                 "full": true
@@ -197,6 +229,7 @@ pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<
         documents: HashMap::new(),
         override_dir,
         root,
+        views: views::Views::default(),
     };
     for message in &connection.receiver {
         match message {

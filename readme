@@ -91,7 +91,7 @@ Editor support for task links
 
 Configure your editor to run `tsk lsp` over stdio for `.tsk` files.
 `tsk edit`, `tsk push -e`, and `tsk append -e` use this extension for their task buffers.
-The server supports semantic highlighting, completion, and hover previews in both builds.
+The server supports semantic highlighting, completion, hover previews, and go-to-definition in both builds.
 
 Type `[[` to list tasks in the active namespace. Filter by task ID or title.
 Accept a suggestion to insert a complete link, such as `[[tsk-12]]`.
@@ -101,6 +101,8 @@ The server highlights internal links, including namespace-qualified links, witho
 For Neovim 0.11 or later, load [the example configuration](docs/editors/neovim.lua) from `init.lua`.
 Type `[[` or press Ctrl-Space inside a link to open completion. Use Tab to accept a suggestion.
 In normal mode, press `K` on an internal link to see the task title and status.
+Press `gd` to open the full task in a read-only buffer. Press `Ctrl-O` to return to your draft.
+The server keeps each snapshot until the server exits. Follow the link again to read the current task.
 Other editors can bind Tab to their completion menu's accept action.
 
 For a temporary buffer, the server uses the editor workspace root, or its working directory if no root is available.
