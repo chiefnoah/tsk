@@ -316,6 +316,38 @@ fi"#,
 }
 
 #[test]
+fn hook_finishes_stored_revisit() {
+    let (tmp, repo) = ancestor_repo();
+    let dir = tmp.path();
+    seed_pending(&repo, "ancestor", "[>marker<] [>child<]");
+    seed_pending(&repo, "child", "[>ancestor<]");
+    // The second visit clears the return edge. Reject a third visit to bound the fixture.
+    record_index_hooks(
+        dir,
+        r#"
+if [ "$TSK_HOOK_PHASE/$TSK_OP $TSK_TITLE" = 'pre/push marker' ]; then
+    mkdir "$TSK_ROOT/first" 2>/dev/null && exit 0
+    mkdir "$TSK_ROOT/second" 2>/dev/null || exit 1
+    "$TSK_BIN" -C "$TSK_ROOT/.." --no-hooks edit -t 2 -b resolved
+fi"#,
+    );
+    checked_tsk(dir, &["append", "--", "ancestor"], None);
+    let events = std::fs::read_to_string(repo.path().join("events")).unwrap();
+    assert_eq!(
+        events
+            .lines()
+            .filter(|&line| line == "pre/push marker")
+            .count(),
+        2
+    );
+    assert!(events.ends_with("post/append ancestor\n"));
+    assert_eq!(
+        checked_tsk(dir, &["show", "-t", "1", "-R"], None).stdout,
+        b"ancestor\n\n[[tsk-3]] [[tsk-2]]\n"
+    );
+}
+
+#[test]
 fn unsaved_ancestor_revisit() {
     let (tmp, repo) = ancestor_repo();
     let dir = tmp.path();

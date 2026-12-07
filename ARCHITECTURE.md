@@ -268,6 +268,23 @@ An active edit alone does not make its pending text visible to that lookup.
 
 The fixture rejection is not a native cycle diagnostic. `tsk-161` tracks the policy for these two cases.
 
+**Guard evaluation (`tsk-162`).** Prototype `76df233` compared namespace, stable ID, and exact stored text on the active call path.
+It checked only nonempty stored plans, before their first child. It did not register unsaved edits or retain completed siblings.
+
+| Revisit | Baseline `e33c3b1` | Prototype |
+|---|---|---|
+| Same stored plan; fixture rejects the second marker pre-push | The first marker push completes. The second pre-hook rejects. | The guard rejects before the second pre-hook. The first marker remains queued with `blocks=[[tsk-1]]`. |
+| Plain stored ancestor under an unsaved edit | Ancestor hooks precede child hooks. The outer save drops nested `blocks` and `referenced-by`. | Same hooks, reports, and properties. Each retry adds two commits each to the ancestor and `referenced-by` index, without changing either final tree. |
+| First marker hook changes the ancestor to a different nonempty plan | The changed plan runs and the operation succeeds. | Same hook order and result. |
+| Second marker hook clears the child's return edge | The second visit runs the hook and the operation succeeds. | Exit 2 before the hook. Both stored plans remain pending. |
+
+For the first two fixtures, all nine checkpoints matched for ref trees and history growth. The unchanged stored-plan retry moved no ref tip in either build.
+Removing the child's return edge let both builds finish. The comparison used within-run tip changes, not commit timestamps across repositories.
+
+**Decision:** Do not adopt first-repeat rejection under the requirement to preserve finite revisits.
+The same stored text can lead to different hook effects on a later visit. `hook_finishes_stored_revisit` checks this case.
+Any hard limit needs an explicit hook compatibility policy. Preserving ancestor properties across nested writes is a separate decision.
+
 Hooks cover the named index operations and explicit property mutations.
 They are not universal callbacks for every internal write or imported change.
 Hook context uses stdin and `TSK_*` environment variables.
