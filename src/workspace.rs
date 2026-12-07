@@ -1921,7 +1921,8 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn git_delete_ref(&self, remote: &str, refname: &str) -> Result<()> {
+    pub fn git_delete_queue(&self, remote: &str, name: &str) -> Result<()> {
+        let refname = queue::refname(name);
         if !self
             .git()
             .args(["push", remote, &format!(":{refname}")])
@@ -1961,8 +1962,15 @@ impl Workspace {
     ) -> Result<Vec<String>> {
         let repo = self.repo()?;
         let mut refs = vec![queue::refname(target_queue), stable.refname()];
-        for key in properties::list_keys(&repo)? {
-            let entries = properties::read(&repo, &key)?;
+        refs.extend(Self::property_refs_for_task(&repo, stable)?);
+        Ok(refs)
+    }
+
+    // Share index discovery without changing each transfer's leading refs.
+    fn property_refs_for_task(repo: &Repository, stable: &StableId) -> Result<Vec<String>> {
+        let mut refs = Vec::new();
+        for key in properties::list_keys(repo)? {
+            let entries = properties::read(repo, &key)?;
             if entries.contains_key(stable) {
                 refs.push(properties::refname(&key));
             }
@@ -1989,12 +1997,7 @@ impl Workspace {
             namespace::refname(&self.namespace()?),
             stable.refname(),
         ];
-        for key in properties::list_keys(&repo)? {
-            let entries = properties::read(&repo, &key)?;
-            if entries.contains_key(stable) {
-                refs.push(properties::refname(&key));
-            }
-        }
+        refs.extend(Self::property_refs_for_task(&repo, stable)?);
         Ok(refs)
     }
 
@@ -2152,6 +2155,55 @@ mod test {
         corrupt_task_properties(ws, stable, &format!("corrupt-set-{key}"), |properties| {
             properties.insert(key.into(), values);
         });
+    }
+
+    #[test]
+    fn scoped_transfer_refs() {
+        let (_dir, ws) = fresh_workspace();
+        ws.switch_namespace("reviewer").unwrap();
+        ws.switch_queue("source").unwrap();
+        let task = ws.new_task("transfer task".into(), "".into()).unwrap();
+        let other = ws.new_task("unrelated task".into(), "".into()).unwrap();
+        let repo = ws.repo().unwrap();
+
+        // Ref scope follows index membership, even when task properties differ.
+        for key in ["zeta", "alpha"] {
+            properties::set(&repo, key, &task.stable, &["value".into()], "test").unwrap();
+        }
+        properties::set(&repo, "unrelated", &other.stable, &["value".into()], "test").unwrap();
+        let property_refs = [
+            "refs/tsk/properties/alpha".to_string(),
+            "refs/tsk/properties/status".to_string(),
+            "refs/tsk/properties/zeta".to_string(),
+        ];
+        let mut assigned = vec!["refs/tsk/queues/target".to_string(), task.stable.refname()];
+        assigned.extend(property_refs.clone());
+        assert_eq!(
+            ws.refs_for_assign_out("target", &task.stable).unwrap(),
+            assigned
+        );
+
+        let mut accepted = vec![
+            "refs/tsk/queues/source".to_string(),
+            "refs/tsk/namespaces/reviewer".to_string(),
+            task.stable.refname(),
+        ];
+        accepted.extend(property_refs);
+        assert_eq!(
+            ws.refs_for_accept_unassigned(&task.stable).unwrap(),
+            accepted
+        );
+
+        // Both callers propagate unreadable indices rather than send partial scope.
+        repo.reference(
+            "refs/tsk/properties/broken",
+            repo.blob(b"not a commit").unwrap(),
+            true,
+            "test",
+        )
+        .unwrap();
+        assert!(ws.refs_for_assign_out("target", &task.stable).is_err());
+        assert!(ws.refs_for_accept_unassigned(&task.stable).is_err());
     }
 
     #[test]

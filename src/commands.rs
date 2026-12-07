@@ -8,7 +8,7 @@ use crate::{
     HookAction, LogTarget, NamespaceAction, PropAction, QueueAction, RemoteAction, TaskId,
     TaskPickScope, Title,
 };
-use crate::{fzf, merge, queue, task};
+use crate::{fzf, merge, task};
 use edit::edit as open_editor;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -1074,7 +1074,7 @@ pub(crate) fn command_queue(dir: PathBuf, action: QueueAction, headers: bool) ->
                 && let Some(remote_arg) = remote
                 && let Some(r) = effective_remote(&ws, Some(remote_arg))?
             {
-                ws.git_delete_ref(&r, &queue::refname(&name))?;
+                ws.git_delete_queue(&r, &name)?;
             }
         }
         QueueAction::Switch { name } => return resolve_and_switch_queue(&ws, name),
