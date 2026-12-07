@@ -1,9 +1,10 @@
 #![allow(dead_code)]
 
-use std::{collections::HashSet, str::FromStr};
+use std::collections::HashSet;
 use url::Url;
 
 use crate::id::Id;
+use crate::task_link::{self, Target};
 use colored::Colorize;
 
 /// Returns true if the character is a word boundary (whitespace or punctuation)
@@ -100,40 +101,25 @@ pub(crate) fn parse(s: &str) -> Option<ParsedTask> {
                     (']', ']', Some(InternalLink(il, s_pos))) => {
                         state.pop();
                         let contents = s.get(s_pos + 1..char_pos - 1)?;
-                        let valid_ident = |s: &str| {
-                            !s.is_empty()
-                                && s.chars()
-                                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-                        };
-                        if let Ok(id) = Id::from_str(contents) {
-                            let linktext = format!(
-                                "{}{}",
-                                contents.purple(),
-                                super_num(links.len() + 1).purple()
-                            );
+                        if let Some(target) = task_link::parse(contents) {
+                            let number = super_num(links.len() + 1);
+                            let linktext = match target {
+                                Target::Internal(_) => {
+                                    format!("{}{}", contents.purple(), number.purple())
+                                }
+                                _ => format!("{}{}", contents.cyan(), number.cyan()),
+                            };
                             out.replace_range(il - 1..out.len(), &linktext);
-                            links.push(ParsedLink::Internal(id));
-                        } else if let Some((ns, rest)) = contents.split_once('/')
-                            && valid_ident(ns)
-                            && let Ok(id) = Id::from_str(rest)
-                        {
-                            let linktext =
-                                format!("{}{}", contents.cyan(), super_num(links.len() + 1).cyan());
-                            out.replace_range(il - 1..out.len(), &linktext);
-                            links.push(ParsedLink::Namespaced {
-                                namespace: ns.to_string(),
-                                id,
-                            });
-                        } else if let Some((prefix, id_str)) = contents.split_once('-')
-                            && let Ok(id) = id_str.parse::<u32>()
-                            && valid_ident(prefix)
-                        {
-                            let linktext =
-                                format!("{}{}", contents.cyan(), super_num(links.len() + 1).cyan());
-                            out.replace_range(il - 1..out.len(), &linktext);
-                            links.push(ParsedLink::Foreign {
-                                prefix: prefix.to_string(),
-                                id,
+                            links.push(match target {
+                                Target::Internal(id) => ParsedLink::Internal(id),
+                                Target::Namespaced { namespace, id } => ParsedLink::Namespaced {
+                                    namespace: namespace.to_string(),
+                                    id,
+                                },
+                                Target::Foreign { prefix, id } => ParsedLink::Foreign {
+                                    prefix: prefix.to_string(),
+                                    id,
+                                },
                             });
                         }
                         // If the bracketed text isn't a valid id, leave it in
@@ -378,6 +364,99 @@ mod test {
         let output = parse(input).expect("parse to work");
         assert!(output.links.is_empty());
         assert_eq!(input, output.content);
+    }
+
+    #[test]
+    fn bracket_target_boundaries() {
+        setup();
+        let cases = [
+            (" TSK-+01 ", ParsedLink::Internal(Id(1))),
+            ("tsk-0", ParsedLink::Internal(Id(0))),
+            ("tsk-4294967295", ParsedLink::Internal(Id(u32::MAX))),
+            (
+                "équipe/tsk-2",
+                ParsedLink::Namespaced {
+                    namespace: "équipe".into(),
+                    id: Id(2),
+                },
+            ),
+            (
+                "a_b-c/ TSK-3 ",
+                ParsedLink::Namespaced {
+                    namespace: "a_b-c".into(),
+                    id: Id(3),
+                },
+            ),
+            (
+                "工单-+4",
+                ParsedLink::Foreign {
+                    prefix: "工单".into(),
+                    id: 4,
+                },
+            ),
+            (
+                "jira-005",
+                ParsedLink::Foreign {
+                    prefix: "jira".into(),
+                    id: 5,
+                },
+            ),
+        ];
+        for (target, expected) in cases {
+            let output = parse(&format!("é[[{target}]]!")).unwrap();
+            assert_eq!(output.links, vec![expected], "{target}");
+            assert!(output.content.contains(target), "{target}");
+            assert!(output.content.contains('¹'), "{target}");
+        }
+
+        for target in [
+            "",
+            "tsk-4294967296",
+            "jira-4294967296",
+            "jira-abc",
+            "jira-1 ",
+            "jira-team-1",
+            "-1",
+            "a b/tsk-1",
+            "/tsk-1",
+            "ns/jira-1",
+            "ns/tsk-1/tsk-2",
+            "tsk-1|label",
+            "tsk-١",
+            "<&\"label>",
+            "e\u{301}/tsk-1",
+        ] {
+            let input = format!("see [[{target}]]\n");
+            let output = parse(&input).unwrap();
+            assert!(output.links.is_empty(), "{target}");
+            assert_eq!(output.content, input, "{target}");
+        }
+    }
+
+    #[test]
+    fn bracket_link_references() {
+        setup();
+        let output =
+            parse("[[tsk-1]][[invalid]] [[jira-2]] [[ns/tsk-3]] [[tsk-1]] [[tsk-4").unwrap();
+        assert_eq!(output.intenal_links(), HashSet::from([Id(1)]));
+        assert_eq!(output.links.len(), 4);
+        for reference in ['¹', '²', '³', '⁴'] {
+            assert!(output.content.contains(reference));
+        }
+        assert!(output.content.contains("[[invalid]]"));
+        assert!(output.content.ends_with("[[tsk-4"));
+
+        // The terminal stack recognizes nested targets and treats backslashes as text.
+        for input in ["[[bad [[jira-1]]", r"\[[jira-1]]"] {
+            let output = parse(input).unwrap();
+            assert_eq!(
+                output.links,
+                vec![ParsedLink::Foreign {
+                    prefix: "jira".into(),
+                    id: 1,
+                }]
+            );
+        }
     }
 
     #[test]

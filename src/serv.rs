@@ -2,6 +2,7 @@ use crate::errors::Result;
 use crate::id::Id;
 use crate::object::{self, StableId};
 use crate::presentation::format_unix;
+use crate::task_link::{self, Target};
 use crate::workspace::{CLOSED_ON_KEY, LogCommit, Workspace};
 use crate::{namespace, queue};
 use clap::{Args, Parser};
@@ -11,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::str::FromStr as _;
 use url::{Url, form_urlencoded};
 
 const PAGE_SIZE: usize = 25;
@@ -853,25 +853,13 @@ fn render_internal_link(
     };
     let target = &input[2..end];
     let consumed = end + 2;
-    let valid_ident = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-    };
-    let html = if let Ok(id) = Id::from_str(target) {
-        task_id_link(repo, &ws.namespace()?, id, target)?
-    } else if let Some((ns, rest)) = target.split_once('/')
-        && valid_ident(ns)
-        && let Ok(id) = Id::from_str(rest)
-    {
-        task_id_link(repo, ns, id, target)?
-    } else if let Some((prefix, id)) = target.split_once('-')
-        && valid_ident(prefix)
-        && id.parse::<u32>().is_ok()
-    {
-        format!("<span class=\"foreign-link\">{}</span>", h(target))
-    } else {
-        h(&input[..consumed])
+    let html = match task_link::parse(target) {
+        Some(Target::Internal(id)) => task_id_link(repo, &ws.namespace()?, id, target)?,
+        Some(Target::Namespaced { namespace, id }) => task_id_link(repo, namespace, id, target)?,
+        Some(Target::Foreign { .. }) => {
+            format!("<span class=\"foreign-link\">{}</span>", h(target))
+        }
+        None => h(&input[..consumed]),
     };
     Ok(Some((html, consumed)))
 }
@@ -1235,6 +1223,102 @@ mod tests {
         Workspace::init(dir.path().to_path_buf()).unwrap();
         let ws = Workspace::from_path(dir.path().to_path_buf()).unwrap();
         (dir, ws)
+    }
+
+    #[test]
+    fn bracket_target_boundaries() {
+        let (dir, ws) = fresh_workspace();
+        let task = ws.new_task("target".into(), "".into()).unwrap();
+        let stable = task.stable.clone();
+        ws.push_task(task).unwrap();
+        let repo = Repository::open(dir.path()).unwrap();
+
+        for target in ["tsk-1", " TSK-+01 ", "tsk/tsk-1"] {
+            let input = format!("[[{target}]]tail");
+            let (html, consumed) = render_internal_link(&ws, &repo, &input).unwrap().unwrap();
+            assert_eq!(
+                html,
+                format!(
+                    "<a href=\"/tasks/{}\" class=\"task-link\">{target}</a>",
+                    stable.0
+                )
+            );
+            assert_eq!(&input[consumed..], "tail");
+        }
+        for target in ["tsk-0", "tsk-4294967295", "équipe/tsk-2", "a_b-c/ TSK-3 "] {
+            let input = format!("[[{target}]]");
+            let (html, consumed) = render_internal_link(&ws, &repo, &input).unwrap().unwrap();
+            assert_eq!(
+                html,
+                format!("<span class=\"missing-link\">{target}</span>")
+            );
+            assert_eq!(consumed, input.len());
+        }
+        for target in ["工单-+4", "jira-005"] {
+            let html = render_tsk_markup(&ws, &repo, &format!("[[{target}]]")).unwrap();
+            assert_eq!(
+                html,
+                format!("<span class=\"foreign-link\">{target}</span>")
+            );
+        }
+        for target in [
+            "",
+            "tsk-4294967296",
+            "jira-4294967296",
+            "jira-abc",
+            "jira-1 ",
+            "jira-team-1",
+            "-1",
+            "a b/tsk-1",
+            "/tsk-1",
+            "ns/jira-1",
+            "ns/tsk-1/tsk-2",
+            "tsk-1|label",
+            "tsk-١",
+            "<&\"label>",
+            "e\u{301}/tsk-1",
+        ] {
+            let input = format!("[[{target}]]");
+            let (html, consumed) = render_internal_link(&ws, &repo, &input).unwrap().unwrap();
+            assert_eq!(html, h(&input), "{target}");
+            assert_eq!(consumed, input.len());
+        }
+        assert!(
+            render_internal_link(&ws, &repo, "[[tsk-1")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            render_tsk_markup(&ws, &repo, "é[[jira-1]]&").unwrap(),
+            "é<span class=\"foreign-link\">jira-1</span>&amp;"
+        );
+        assert_eq!(
+            render_tsk_markup(&ws, &repo, "[[<&\"label>]]").unwrap(),
+            "[[&lt;&amp;&quot;label&gt;]]"
+        );
+    }
+
+    #[test]
+    fn bracket_tokenization_stays_local() {
+        let (dir, ws) = fresh_workspace();
+        let repo = Repository::open(dir.path()).unwrap();
+        // Terminal parsing recognizes the nested target; HTML consumes the outer pair.
+        assert_eq!(
+            render_tsk_markup(&ws, &repo, "[[bad [[jira-1]]").unwrap(),
+            "[[bad [[jira-1]]"
+        );
+        assert_eq!(
+            render_tsk_markup(&ws, &repo, r"\[[jira-1]]").unwrap(),
+            r#"\<span class="foreign-link">jira-1</span>"#
+        );
+        assert_eq!(
+            render_tsk_markup(&ws, &repo, "`[[jira-1]]`").unwrap(),
+            "<code>[[jira-1]]</code>"
+        );
+        assert_eq!(
+            render_markdown(&ws, &repo, "`[[jira-1]]`").unwrap(),
+            "<p><code>[[jira-1]]</code></p>\n"
+        );
     }
 
     fn create_git_commit(dir: &std::path::Path, message: &str) -> String {

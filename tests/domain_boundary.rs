@@ -6,3 +6,5 @@ use tsk_cli::errors;
 mod id;
 #[path = "../src/task.rs"]
 mod task;
+#[path = "../src/task_link.rs"]
+mod task_link;

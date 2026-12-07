@@ -16,6 +16,7 @@ mod queue;
 mod references;
 mod serv;
 mod task;
+mod task_link;
 mod workspace;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
