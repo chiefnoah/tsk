@@ -13,6 +13,7 @@ mod presentation;
 mod properties;
 mod propvalue;
 mod queue;
+mod ref_store;
 mod references;
 mod serv;
 mod task;

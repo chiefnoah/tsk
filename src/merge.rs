@@ -205,7 +205,7 @@ fn merge_strategy_inner(
         let Some(tree_oid) = resolution.tree_oid else {
             return Ok(ReconKind::Conflict);
         };
-        let sig = object::signature(repo);
+        let sig = crate::ref_store::signature(repo);
         let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];
         let short = stable.short();
         let mut message = format!("merge-conflict tsk-{short}");
@@ -226,7 +226,7 @@ fn merge_strategy_inner(
         return Ok(ReconKind::Conflict);
     }
     let tree_oid = idx.write_tree_to(repo)?;
-    let sig = object::signature(repo);
+    let sig = crate::ref_store::signature(repo);
     let local_commit = repo.find_commit(local)?;
     let remote_commit = repo.find_commit(remote)?;
     let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];
@@ -477,7 +477,7 @@ fn rebase_strategy(
         cur = parent;
     }
     to_replay.reverse();
-    let committer = object::signature(repo);
+    let committer = crate::ref_store::signature(repo);
     let mut current = remote;
     for c_oid in to_replay {
         let c = repo.find_commit(c_oid)?;
@@ -614,7 +614,7 @@ fn reconcile_namespace_one(
             let tree_oid = namespace::build_tree(repo, &merged)?;
             let local_commit = repo.find_commit(l)?;
             let remote_commit = repo.find_commit(r)?;
-            let sig = object::signature(repo);
+            let sig = crate::ref_store::signature(repo);
             let msg = if renumbers.is_empty() {
                 format!("merge-namespace {name}")
             } else {
@@ -786,7 +786,7 @@ fn reconcile_queue_one(
             let remote_q = queue::read_at_commit(repo, name, r)?;
             let merged = three_way_queue_merge(&base_q, &local_q, &remote_q);
             let tree_oid = queue::build_tree(repo, &merged)?;
-            let sig = object::signature(repo);
+            let sig = crate::ref_store::signature(repo);
             let local_commit = repo.find_commit(l)?;
             let remote_commit = repo.find_commit(r)?;
             let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];

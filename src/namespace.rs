@@ -8,7 +8,8 @@
 //! cross-namespace references at this layer).
 
 use crate::errors::{Error, Result};
-use crate::object::{self, StableId};
+use crate::object::StableId;
+use crate::ref_store;
 use git2::{Oid, Repository};
 use std::collections::BTreeMap;
 
@@ -110,7 +111,7 @@ pub fn build_tree(repo: &Repository, ns: &Namespace) -> Result<Oid> {
 pub fn write(repo: &Repository, name: &str, ns: &Namespace, message: &str) -> Result<()> {
     validate_name(name)?;
     let tree_oid = build_tree(repo, ns)?;
-    object::commit_tree(repo, &refname(name), tree_oid, message)?;
+    ref_store::commit_tree(repo, &refname(name), tree_oid, message)?;
     Ok(())
 }
 
@@ -140,17 +141,7 @@ pub fn unassign_id(repo: &Repository, name: &str, human: u32, message: &str) -> 
 }
 
 pub fn list_names(repo: &Repository) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for r in repo.references_glob(&format!("{NS_REF_PREFIX}*"))? {
-        let r = r?;
-        if let Ok(name) = r.name()
-            && let Some(rest) = name.strip_prefix(NS_REF_PREFIX)
-        {
-            out.push(rest.to_string());
-        }
-    }
-    out.sort();
-    Ok(out)
+    ref_store::list_names(repo, NS_REF_PREFIX)
 }
 
 pub fn lookup(repo: &Repository, name: &str, human: u32) -> Result<Option<StableId>> {

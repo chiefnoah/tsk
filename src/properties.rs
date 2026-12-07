@@ -9,7 +9,7 @@
 
 use crate::errors::Result;
 use crate::object::{self, StableId};
-use crate::propvalue;
+use crate::{propvalue, ref_store};
 use git2::{Oid, Repository};
 use std::collections::BTreeMap;
 
@@ -79,7 +79,7 @@ fn write_index(
         tb.insert(stable.0.as_str(), oid, 0o100644)?;
     }
     let tree_oid: Oid = tb.write()?;
-    object::commit_tree(repo, &refname(key), tree_oid, message)?;
+    ref_store::commit_tree(repo, &refname(key), tree_oid, message)?;
     Ok(())
 }
 
@@ -103,17 +103,7 @@ pub fn set(
 
 /// Every property key currently indexed in this repo.
 pub fn list_keys(repo: &Repository) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for r in repo.references_glob(&format!("{PROP_REF_PREFIX}*"))? {
-        let r = r?;
-        if let Ok(name) = r.name()
-            && let Some(rest) = name.strip_prefix(PROP_REF_PREFIX)
-        {
-            out.push(rest.to_string());
-        }
-    }
-    out.sort();
-    Ok(out)
+    ref_store::list_names(repo, PROP_REF_PREFIX)
 }
 
 /// Stable ids of every task that has `key` set; if `value` is supplied,

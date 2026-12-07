@@ -11,8 +11,8 @@
 //! line). It's ignored on read and silently dropped on the next write.
 
 use crate::errors::Result;
-use crate::propvalue;
-use git2::{Oid, Repository, Signature};
+use crate::{propvalue, ref_store};
+use git2::{Oid, Repository};
 use std::collections::BTreeMap;
 use std::fmt::Display;
 
@@ -70,14 +70,6 @@ impl Task {
     }
 }
 
-/// Local user's git signature, with a `tsk@local` fallback. Shared by
-/// every writer so commits all carry the same author/committer.
-pub(crate) fn signature(repo: &Repository) -> Signature<'static> {
-    repo.signature()
-        .map(|s| s.to_owned())
-        .unwrap_or_else(|_| Signature::now("tsk", "tsk@local").unwrap())
-}
-
 fn build_tree(
     repo: &Repository,
     content_oid: Oid,
@@ -101,7 +93,7 @@ pub fn create(repo: &Repository, task: &Task, message: &str) -> Result<StableId>
     let content_oid = repo.blob(task.content.as_bytes())?;
     let stable = StableId(content_oid.to_string());
     let tree_oid = build_tree(repo, content_oid, &task.properties)?;
-    let sig = signature(repo);
+    let sig = ref_store::signature(repo);
     let commit = repo.commit(None, &sig, &sig, message, &repo.find_tree(tree_oid)?, &[])?;
     repo.reference(&stable.refname(), commit, true, message)?;
     Ok(stable)
@@ -113,38 +105,7 @@ pub fn create(repo: &Repository, task: &Task, message: &str) -> Result<StableId>
 pub fn update(repo: &Repository, id: &StableId, task: &Task, message: &str) -> Result<bool> {
     let content_oid = repo.blob(task.content.as_bytes())?;
     let tree_oid = build_tree(repo, content_oid, &task.properties)?;
-    commit_tree(repo, &id.refname(), tree_oid, message)
-}
-
-/// Append only changed trees. Preserve the parent fallback and unconditional ref update.
-pub(crate) fn commit_tree(
-    repo: &Repository,
-    refname: &str,
-    tree_oid: Oid,
-    message: &str,
-) -> Result<bool> {
-    let parent = repo
-        .find_reference(refname)
-        .ok()
-        .and_then(|r| r.target())
-        .and_then(|o| repo.find_commit(o).ok());
-    if let Some(p) = &parent
-        && p.tree_id() == tree_oid
-    {
-        return Ok(false);
-    }
-    let sig = signature(repo);
-    let parents: Vec<&git2::Commit> = parent.iter().collect();
-    let commit = repo.commit(
-        None,
-        &sig,
-        &sig,
-        message,
-        &repo.find_tree(tree_oid)?,
-        &parents,
-    )?;
-    repo.reference(refname, commit, true, message)?;
-    Ok(true)
+    ref_store::commit_tree(repo, &id.refname(), tree_oid, message)
 }
 
 pub fn read(repo: &Repository, id: &StableId) -> Result<Option<Task>> {

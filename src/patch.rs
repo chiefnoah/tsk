@@ -278,7 +278,7 @@ fn import_one_chain(repo: &Repository, entries: &[Entry]) -> Result<ImportResult
         // Committer = local user — same shape as `git rebase`, so the
         // history records who applied the import while preserving authorship.
         let author = Signature::new(&e.author_name, &e.author_email, &e.when)?;
-        let committer = crate::object::signature(repo);
+        let committer = crate::ref_store::signature(repo);
         let parents: Vec<git2::Commit> = prev
             .into_iter()
             .map(|o| repo.find_commit(o).unwrap())
@@ -491,7 +491,7 @@ mod test {
                 .unwrap();
         }
         let tree = src.find_tree(builder.write().unwrap()).unwrap();
-        let sig = object::signature(&src);
+        let sig = crate::ref_store::signature(&src);
         let tip = src
             .commit(
                 Some(&stable.refname()),
@@ -534,7 +534,7 @@ mod test {
         builder
             .insert(TITLE_FILE, src.blob(b"stale cache").unwrap(), 0o100644)
             .unwrap();
-        let sig = object::signature(&src);
+        let sig = crate::ref_store::signature(&src);
         src.commit(
             Some(&stable.refname()),
             &sig,

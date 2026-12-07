@@ -11,7 +11,8 @@
 //! the new blob OID. Pulled or changed hooks fail closed until trusted.
 
 use crate::errors::{Error, Result};
-use crate::object::{self, StableId};
+use crate::object::StableId;
+use crate::ref_store;
 use git2::{Oid, Repository};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -674,7 +675,7 @@ fn commit_tree(
         root_tb.insert(phase.as_str(), phase_oid, TREE_MODE)?;
     }
     let tree_oid = root_tb.write()?;
-    object::commit_tree(repo, HOOKS_REF, tree_oid, message)?;
+    ref_store::commit_tree(repo, HOOKS_REF, tree_oid, message)?;
     Ok(())
 }
 

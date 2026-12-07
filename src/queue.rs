@@ -10,7 +10,8 @@
 //! is selected by `<git-dir>/tsk/queue`.
 
 use crate::errors::{Error, Result};
-use crate::object::{self, StableId};
+use crate::object::StableId;
+use crate::ref_store;
 use git2::{Oid, Repository};
 use std::collections::BTreeMap;
 
@@ -151,7 +152,7 @@ fn normalize_inbox_order(q: &mut Queue) {
 pub fn write(repo: &Repository, name: &str, q: &Queue, message: &str) -> Result<()> {
     validate_name(name)?;
     let tree_oid = build_tree(repo, q)?;
-    object::commit_tree(repo, &refname(name), tree_oid, message)?;
+    ref_store::commit_tree(repo, &refname(name), tree_oid, message)?;
     Ok(())
 }
 
@@ -166,17 +167,7 @@ pub fn delete(repo: &Repository, name: &str) -> Result<bool> {
 }
 
 pub fn list_names(repo: &Repository) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for r in repo.references_glob(&format!("{QUEUE_REF_PREFIX}*"))? {
-        let r = r?;
-        if let Ok(name) = r.name()
-            && let Some(rest) = name.strip_prefix(QUEUE_REF_PREFIX)
-        {
-            out.push(rest.to_string());
-        }
-    }
-    out.sort();
-    Ok(out)
+    ref_store::list_names(repo, QUEUE_REF_PREFIX)
 }
 
 /// Push `stable` onto the top of `name`'s index. Idempotent: if already
