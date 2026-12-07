@@ -1,6 +1,7 @@
 //! Persist prepared task content and its links. No child creation or queue operations occur here.
 
 use super::Task;
+use crate::backlink_repair::Pending;
 use crate::errors::Result;
 use crate::id::Id;
 use crate::object::{StableId, Task as TaskObj};
@@ -46,6 +47,7 @@ pub(super) fn persist(
     message: &str,
 ) -> Result<bool> {
     let refresh = references::refresh_task(repo, namespace, task, id, stable)?;
+    let pending = Pending::prepare(repo, stable, &refresh)?;
     let wrote = properties::update_task(repo, stable, task, message)?;
     // A no-op on the source can still repair a target left stale by a failed save.
     references::sync_referenced_by(
@@ -55,5 +57,8 @@ pub(super) fn persist(
         &refresh.old_refs,
         &refresh.new_refs,
     )?;
+    if let Some(pending) = pending {
+        pending.finish(repo, stable, &refresh)?;
+    }
     Ok(wrote)
 }

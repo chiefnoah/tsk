@@ -3,6 +3,7 @@ bin:git-tsk -> tsk_cli
 bin:tsk -> tsk_cli
 bin:tsk-serv -> tsk_cli
 tsk_cli -> tsk_cli::cli::dispatch
+tsk_cli::backlink_repair -> tsk_cli::errors tsk_cli::object tsk_cli::properties tsk_cli::ref_store tsk_cli::references
 tsk_cli::cli -> tsk_cli::hooks tsk_cli::id tsk_cli::serv
 tsk_cli::cli::dispatch -> tsk_cli::cli tsk_cli::cli::mcp tsk_cli::commands tsk_cli::errors tsk_cli::hooks tsk_cli::serv tsk_cli::workspace
 tsk_cli::cli::mcp -> tsk_cli::cli tsk_cli::errors
@@ -46,4 +47,4 @@ tsk_cli::workspace::sync -> tsk_cli::errors tsk_cli::merge tsk_cli::queue tsk_cl
 tsk_cli::workspace::task_edit -> tsk_cli::errors tsk_cli::workspace tsk_cli::workspace::dependencies tsk_cli::workspace::task_write
 tsk_cli::workspace::task_page -> tsk_cli::errors tsk_cli::id tsk_cli::namespace tsk_cli::object tsk_cli::workspace
 tsk_cli::workspace::task_queries -> tsk_cli::errors tsk_cli::id tsk_cli::namespace tsk_cli::object tsk_cli::properties tsk_cli::queue tsk_cli::workspace
-tsk_cli::workspace::task_write -> tsk_cli::errors tsk_cli::id tsk_cli::object tsk_cli::properties tsk_cli::references tsk_cli::workspace
+tsk_cli::workspace::task_write -> tsk_cli::backlink_repair tsk_cli::errors tsk_cli::id tsk_cli::object tsk_cli::properties tsk_cli::references tsk_cli::workspace

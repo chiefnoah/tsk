@@ -1,3 +1,4 @@
+mod backlink_repair;
 mod cli;
 mod commands;
 pub mod errors;

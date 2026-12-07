@@ -3,6 +3,8 @@
 use crate::errors::Result;
 use git2::{Oid, Repository, Signature};
 
+pub(crate) const BACKLINK_REPAIR_PREFIX: &str = "refs/tsk-local/backlink-removals/";
+
 /// Use the local Git identity, or the existing `tsk@local` fallback.
 pub(crate) fn signature(repo: &Repository) -> Signature<'static> {
     repo.signature()
