@@ -9,6 +9,10 @@ dependencies:
 steps:
   - name: "Check"
     command: "cargo check --locked"
+  - name: "Compile storage without CLI dispatch"
+    command: "cargo check --locked --example storage_boundary && cargo check --locked --no-default-features --example storage_boundary"
+  - name: "Check source dependency graph"
+    command: "cargo run --locked --quiet --example import_graph -- --check"
   - name: "Build"
     command: "cargo build --locked"
   - name: "cargo test"

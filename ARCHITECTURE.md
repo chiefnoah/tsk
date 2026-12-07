@@ -37,8 +37,23 @@ MCP is a writable CLI adapter, not a separate storage API or security sandbox.
 
 ## Boundaries and responsibilities
 
+The [source dependency graph](docs/imports.txt) lists local imports and explicit module paths across `src/`.
+The map below also shows module ownership, runtime calls, and shared `Workspace` methods.
+For example, `queue_page` calls `self.page_bindings()`, whose implementation lives in `namespace_page`.
+
+Regenerate the graph with `cargo run --locked --quiet --example import_graph > docs/imports.txt`.
+CI uses `-- --check` to detect a stale graph.
+The generator follows module declarations from the library and binaries. It includes optional MCP and platform paths and skips test modules.
+Each edge points to the module named in a `use`, reexport, or explicit code path.
+It does not expand macros, trace aliases to their definitions, or infer method calls and subprocess invocations.
+
+Two groups have paths in both directions in the source graph:
+
+- `lib`, `commands`, and `mcp`: the root dispatches commands, while both adapters import the root CLI schema.
+- `workspace`, `dependencies`, `inbox`, and `repair`: the parent reexports child types, and the children import parent types or constants.
+
 ```text
-tsk, git-tsk -> lib (Clap, dispatch) -> commands, workspace, serv, mcp
+tsk, git-tsk -> lib (Clap, dispatch) -> commands, hooks, id, workspace, serv, mcp
 tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
@@ -53,9 +68,9 @@ lifecycle    -> hooks, properties, queue, id
 queue_order  -> hooks, object (StableId), queue
 sync         -> merge, queue, Git CLI
 namespace_page -> page, namespace, references, object
-property_page -> page, namespace, object
+property_page -> page, namespace, object, id
 property_mutation -> hooks, properties, Workspace task load/save
-queue_page   -> page, queue, namespace_page, object
+queue_page   -> page, queue, namespace_page, object, id
 task_page    -> namespace_page, namespace, object, id
 task_queries -> namespace, object, properties (STATUS_KEY), queue, id
 task_edit    -> dependencies, id, object, properties, references
@@ -107,14 +122,27 @@ object       -> propvalue, ref_store
 - `src/id.rs` owns the namespace-scoped `tsk-N` type. The domain boundary test compiles the text parser without workspace or storage.
 - `src/serv.rs` owns HTML, Markdown, and routes. For commit pages it escapes metadata and renders one file change at a time.
 
-This is a responsibility map, not a strict dependency ladder.
-The graph omits shared `errors` imports and external crates.
+The responsibility map omits shared `errors` imports and external Rust crates.
 The CLI handlers and MCP refer back to the Clap schema in `lib.rs`. Storage and domain code do not depend on dispatch.
 Storage modules use `git2` directly.
 Browser routes read repository data through workspace queries. The renderer uses stable IDs and property names but has no Git handle.
 Workspace sync uses the external `git` executable for transport.
 Command adapters also use external editors, `fzf`, and link openers.
 New task mutations belong in workspace orchestration, not in HTTP or MCP.
+
+### Storage boundary check
+
+CI compiles `hooks`, `namespace`, `object`, `patch`, `properties`, `queue`, and `ref_store` with only their local support modules: `errors`, `name`, and `propvalue`.
+The fixture in `tests/architecture/storage_boundary.rs` has no CLI schema, dispatch module, or workspace.
+A storage reference to `crate::commands` or a root CLI type such as `crate::Cli` fails name resolution.
+The example target compiles production code with MCP on and off. It does not run the storage tests twice.
+
+```sh
+cargo check --locked --example storage_boundary
+cargo check --locked --no-default-features --example storage_boundary
+```
+
+When adding a storage module, include its source file in the fixture.
 
 ## State ownership
 

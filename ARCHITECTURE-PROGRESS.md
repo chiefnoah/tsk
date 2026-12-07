@@ -43,6 +43,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-148 | `workspace/offline_transfer.rs` owns workspace mbox export and import. Recipient binding starts after all task histories import. | Against `18e368d`, 12 exports matched byte for byte and 48 cross-import paths matched for histories, bindings, and re-exports. All 52 partial-failure and selector cases matched. |
 | tsk-149 | `workspace/task_queries.rs` owns stack, namespace, and open-task listings. | Against `8b92862`, 483 ordinary comparisons and 477 missing-data, corruption, and selector comparisons matched for output and exit status. No refs changed. |
 | tsk-150 | `workspace/task_edit.rs` owns the save workflow. Creation uses the same write path for updates to existing task refs. | Against `c6be92b`, 267 checkpoints matched for task histories, property indices, and backlinks. Ten fault-and-retry cases matched for partial writes. |
+| tsk-152 | Generated a graph of 44 source modules and 183 local edges. Corrected the CLI and page-query dependencies in the responsibility map. | CI checks graph drift and compiles seven storage modules without dispatch. In disposable copies, the library compiled with forbidden imports; the boundary check rejected them. |
 
 ## Scope of review
 
@@ -118,6 +119,7 @@ After tsk-147, 268 tests passed with default features and 262 without them. Both
 After tsk-148, 269 tests passed with default features and 263 without them. Both configurations passed strict Clippy.
 After tsk-149, 270 tests passed with default features and 264 without them. Both configurations passed strict Clippy.
 After tsk-150, 271 tests passed with default features and 265 without them. Both configurations passed strict Clippy.
+After tsk-152, 272 tests passed with default features and 266 without them. Both configurations passed strict Clippy and the storage boundary check.
 
 Compared with binaries built from `b8b10b1`:
 

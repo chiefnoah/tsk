@@ -1157,6 +1157,7 @@ dependencies = [
  "pulldown-cmark",
  "rmcp",
  "serde_json",
+ "syn 2.0.117",
  "tempfile",
  "thiserror",
  "tokio",
