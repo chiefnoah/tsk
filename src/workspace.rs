@@ -5,6 +5,10 @@
 //! Two files select the active namespace and queue (defaults: `tsk` / `tsk`):
 //! `<git-dir>/tsk/namespace` and `<git-dir>/tsk/queue`.
 
+mod repair;
+
+pub use repair::CleanReport;
+
 use crate::errors::{Error, Result};
 use crate::hooks::{
     self, HookEntry, HookId, HookPhase, HookPolicy, IndexContext, IndexOp, PropContext, PropOp,
@@ -33,22 +37,6 @@ pub struct ImportOutcome {
     pub bound_human: Option<u32>,
 }
 
-#[derive(Debug, Default, Eq, PartialEq)]
-pub struct CleanReport {
-    pub queue_entries_pruned: usize,
-    pub tasks_repaired: usize,
-    pub queues_pruned: usize,
-    pub property_orphans_pruned: usize,
-    pub ghost_bindings_pruned: usize,
-}
-
-#[derive(Default)]
-struct QueuePruneReport {
-    queue_entries_pruned: usize,
-    queues_pruned: usize,
-    queued: BTreeSet<StableId>,
-}
-
 const NAMESPACE_FILE: &str = "namespace";
 const QUEUE_FILE: &str = "queue";
 const REMOTE_FILE: &str = "remote";
@@ -60,33 +48,6 @@ pub const STATUS_DONE: &str = "done";
 /// by the enclosing repo (the `.git/` directory is by definition not in the
 /// working tree). Each clone gets its own active namespace + queue.
 const STATE_DIR: &str = "tsk";
-
-fn prune_queues(repo: &Repository) -> Result<QueuePruneReport> {
-    let mut report = QueuePruneReport::default();
-    let mut empty = Vec::new();
-    for queue_name in queue::list_names(repo)? {
-        let mut q = queue::read(repo, &queue_name)?;
-        let before = q.index.len();
-        q.index.retain(|stable| object::exists(repo, stable));
-        report.queue_entries_pruned += before - q.index.len();
-        report.queued.extend(q.index.iter().cloned());
-        if q.index.len() != before {
-            queue::write(repo, &queue_name, &q, "gc-orphan-queue")?;
-        }
-        if queue_name != queue::DEFAULT_QUEUE && q.index.is_empty() && q.inbox.is_empty() {
-            empty.push(queue_name);
-        }
-    }
-
-    // Preserve the failure boundary: read every queue before deleting any ref.
-    for name in empty {
-        if let Ok(mut r) = repo.find_reference(&queue::refname(&name)) {
-            r.delete()?;
-            report.queues_pruned += 1;
-        }
-    }
-    Ok(report)
-}
 
 #[derive(Clone)]
 pub enum TaskIdentifier {
@@ -1226,67 +1187,6 @@ impl Workspace {
         self.log_ref(&queue::refname(name))
     }
 
-    /// Prune empty and orphan refs. Return live queue membership for legacy status repair.
-    ///
-    /// Recovers:
-    /// - empty queues (no index, no inbox) other than the default `tsk`
-    ///   queue, which always exists by convention;
-    /// - property index entries pointing at task refs that no longer
-    ///   resolve (the index ref itself is auto-deleted by `properties::set`
-    ///   when its last entry goes);
-    /// - ghost namespace bindings (`human → stable` where stable's task
-    ///   ref doesn't resolve) — left behind if a crash hit between
-    ///   `object::create` and `namespace::assign_id` and the task object
-    ///   was later GC'd, or if a remote namespace ref was force-pushed
-    ///   ahead of its task refs;
-    /// - queue index entries pointing at missing task refs (same root
-    ///   cause); also covered by `tsk clean` for the active queue.
-    ///
-    /// Task object refs are left alone — task history is preserved
-    /// intentionally — and namespace `next` counters are valid even when
-    /// no live binding uses the latest id.
-    fn gc_refs(&self) -> Result<(CleanReport, BTreeSet<StableId>)> {
-        let repo = self.repo()?;
-        let task_exists = |s: &StableId| object::exists(&repo, s);
-        let mut prop_orphans = 0;
-        let mut ghost_bindings = 0;
-
-        // Empty queues + orphan queue index entries.
-        let queue_prune = prune_queues(&repo)?;
-
-        // Orphan property index entries.
-        for key in properties::list_keys(&repo)? {
-            for (stable, _vals) in properties::read(&repo, &key)? {
-                if !task_exists(&stable) {
-                    properties::set(&repo, &key, &stable, &[], "gc-orphan")?;
-                    prop_orphans += 1;
-                }
-            }
-        }
-
-        // Ghost namespace bindings (human → stable with no task ref).
-        for ns_name in namespace::list_names(&repo)? {
-            let mut ns = namespace::read(&repo, &ns_name)?;
-            let before = ns.mapping.len();
-            ns.mapping.retain(|_, s| task_exists(s));
-            if ns.mapping.len() != before {
-                ghost_bindings += before - ns.mapping.len();
-                namespace::write(&repo, &ns_name, &ns, "gc-ghost-bindings")?;
-            }
-        }
-
-        Ok((
-            CleanReport {
-                queues_pruned: queue_prune.queues_pruned,
-                property_orphans_pruned: prop_orphans,
-                ghost_bindings_pruned: ghost_bindings,
-                queue_entries_pruned: queue_prune.queue_entries_pruned,
-                ..CleanReport::default()
-            },
-            queue_prune.queued,
-        ))
-    }
-
     /// Flip a task back to `status=open`. By default this also pushes it to
     /// the top of the active queue; callers can opt out when they only want
     /// to update lifecycle state.
@@ -1610,71 +1510,7 @@ impl Workspace {
     pub fn clean(&self) -> Result<CleanReport> {
         let repo = self.repo()?;
         let active_namespace = self.namespace()?;
-        let task_exists = |s: &StableId| object::exists(&repo, s);
-        let (mut report, queued) = self.gc_refs()?;
-
-        let bindings = references::binding_map(&repo, task_exists)?;
-
-        let mut tasks = BTreeMap::new();
-        let mut inbound: BTreeMap<StableId, BTreeSet<String>> = BTreeMap::new();
-        for stable in object::list_all(&repo)? {
-            let Some(mut task) = object::read(&repo, &stable)? else {
-                continue;
-            };
-            let source_namespace =
-                references::canonical_binding(&bindings, &active_namespace, &stable)
-                    .map(|(namespace, _)| namespace)
-                    .unwrap_or_else(|| active_namespace.clone());
-            let forward_refs = references::linked_refs(&source_namespace, &task.content);
-            references::set_calculated_property(
-                &mut task.properties,
-                properties::REFERENCES_KEY,
-                forward_refs.clone(),
-            );
-
-            if let Some((source_namespace, source_id)) =
-                references::canonical_binding(&bindings, &active_namespace, &stable)
-            {
-                let source_ref = references::human_ref(&source_namespace, source_id);
-                for target_ref in forward_refs {
-                    if let Some(target_stable) = references::resolve_human_ref(&repo, &target_ref)?
-                    {
-                        inbound
-                            .entry(target_stable)
-                            .or_default()
-                            .insert(source_ref.clone());
-                    }
-                }
-            }
-
-            let has_status = task.properties.get(STATUS_KEY).is_some_and(|values| {
-                values
-                    .iter()
-                    .any(|value| value == STATUS_OPEN || value == STATUS_DONE)
-            });
-            if !has_status {
-                let status = if queued.contains(&stable) {
-                    STATUS_OPEN
-                } else {
-                    STATUS_DONE
-                };
-                task.properties
-                    .insert(STATUS_KEY.into(), vec![status.to_string()]);
-            }
-            tasks.insert(stable, task);
-        }
-
-        for (stable, mut task) in tasks {
-            references::set_calculated_property(
-                &mut task.properties,
-                properties::REFERENCED_BY_KEY,
-                inbound.remove(&stable).unwrap_or_default(),
-            );
-            if properties::update_task(&repo, &stable, &task, "clean-calculated-properties")? {
-                report.tasks_repaired += 1;
-            }
-        }
-        Ok(report)
+        repair::clean(&repo, &active_namespace)
     }
 
     /// Share a task into another namespace by binding the same stable id to
@@ -3150,51 +2986,6 @@ mod test {
     }
 
     #[test]
-    fn gc_refs_prunes_all_drift_classes() {
-        let (_d, ws) = fresh_workspace();
-        let repo = ws.repo().unwrap();
-
-        // 1. Empty non-default queue → pruned.
-        ws.create_queue("empty", None).unwrap();
-
-        // 2. Orphan property index entry pointing at a missing task ref.
-        let orphan = StableId("0".repeat(40));
-        properties::set(&repo, "ghost", &orphan, &["x".into()], "test").unwrap();
-
-        // 3. Ghost namespace binding: assign_id binds before the task ref
-        //    exists (simulating a partial multi-ref write).
-        namespace::assign_id(&repo, "tsk", orphan.clone(), "ghost-bind").unwrap();
-
-        // 4. Orphan queue index entry pointing at the same missing stable.
-        queue::push_top(&repo, "tsk", orphan.clone(), "orphan-push").unwrap();
-
-        let (report, _) = ws.gc_refs().unwrap();
-        assert_eq!(report.queues_pruned, 1, "empty queue pruned");
-        assert_eq!(
-            report.property_orphans_pruned, 1,
-            "orphan property entry pruned"
-        );
-        assert_eq!(
-            report.ghost_bindings_pruned, 1,
-            "ghost namespace binding dropped"
-        );
-        assert_eq!(
-            report.queue_entries_pruned, 1,
-            "orphan queue index entry dropped"
-        );
-        assert!(repo.find_reference(&queue::refname("empty")).is_err());
-        assert!(repo.find_reference(&properties::refname("ghost")).is_err());
-        assert!(
-            namespace::human_for(&repo, "tsk", &orphan)
-                .unwrap()
-                .is_none()
-        );
-
-        // Idempotent: second pass changes nothing.
-        assert_eq!(ws.gc_refs().unwrap().0, CleanReport::default());
-    }
-
-    #[test]
     fn clean_prunes_all_stale_ref_drift_classes() {
         let (_d, ws) = fresh_workspace();
         let repo = ws.repo().unwrap();
@@ -3238,6 +3029,59 @@ mod test {
 
         assert!(ws.clean().is_err());
         assert!(repo.find_reference(&queue::refname("empty")).is_ok());
+    }
+
+    #[test]
+    fn clean_keeps_prior_queue_repairs() {
+        let (_dir, ws) = fresh_workspace();
+        let repo = ws.repo().unwrap();
+        let orphan = StableId("0".repeat(40));
+        queue::push_top(&repo, "aaa", orphan, "orphan-push").unwrap();
+        let before = repo.refname_to_id(&queue::refname("aaa")).unwrap();
+        let broken = repo.blob(b"not a queue commit").unwrap();
+        repo.reference(&queue::refname("zzz"), broken, true, "fixture")
+            .unwrap();
+
+        // A later read error keeps earlier repair commits but prevents deletion.
+        assert!(ws.clean().is_err());
+        let after = repo.refname_to_id(&queue::refname("aaa")).unwrap();
+        let commit = repo.find_commit(after).unwrap();
+        assert_eq!(commit.parent_id(0).unwrap(), before);
+        assert_eq!(commit.summary().unwrap(), Some("gc-orphan-queue"));
+        assert!(queue::read(&repo, "aaa").unwrap().index.is_empty());
+    }
+
+    #[test]
+    fn clean_reads_namespace_first() {
+        let (_dir, ws) = fresh_workspace();
+        ws.create_queue("empty", None).unwrap();
+        let repo = ws.repo().unwrap();
+        let before = repo.refname_to_id(&queue::refname("empty")).unwrap();
+        std::fs::write(repo.path().join("tsk/namespace"), "invalid/name").unwrap();
+
+        assert!(ws.clean().is_err());
+        assert_eq!(
+            repo.refname_to_id(&queue::refname("empty")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn clean_defers_task_writes() {
+        let (_dir, ws) = fresh_workspace();
+        let repo = ws.repo().unwrap();
+        let legacy = object::create(&repo, &object::Task::new("legacy"), "create").unwrap();
+        let before = repo.refname_to_id(&legacy.refname()).unwrap();
+        let broken_id = StableId("f".repeat(40));
+        let broken = repo.blob(b"not a task commit").unwrap();
+        repo.reference(&broken_id.refname(), broken, true, "fixture")
+            .unwrap();
+        ws.create_queue("empty", None).unwrap();
+
+        // GC completes first, but task writes wait until every task read succeeds.
+        assert!(ws.clean().is_err());
+        assert!(repo.find_reference(&queue::refname("empty")).is_err());
+        assert_eq!(repo.refname_to_id(&legacy.refname()).unwrap(), before);
     }
 
     #[test]
