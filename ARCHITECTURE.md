@@ -43,8 +43,9 @@ tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
-workspace    -> commit, inbox, namespace_page, property_page, queue_page, task_page, repair, sync, hooks, namespace, object, patch, properties, queue, references, id
+workspace    -> commit, inbox, lifecycle, namespace_page, property_page, queue_page, task_page, repair, sync, hooks, namespace, object, patch, properties, queue, references, id
 inbox        -> namespace, object (StableId), properties, queue, id
+lifecycle    -> hooks, properties, queue, id
 sync         -> merge, queue, Git CLI
 namespace_page -> page, namespace, references, object
 property_page -> page, namespace, object
@@ -62,7 +63,8 @@ properties   -> object, propvalue, ref_store
 object       -> propvalue, ref_store
 ```
 
-- `src/workspace.rs` owns identifier resolution, task lifecycle, dependency expansion, and hook orchestration.
+- `src/workspace.rs` owns identifier resolution, task creation, dependency expansion, and shared hook execution.
+- `src/workspace/lifecycle.rs` sequences the hooks, status changes, and queue writes for explicit drop and reopen operations.
 - `src/workspace/inbox.rs` owns assignment, listing, acceptance, rejection, and the Git refs each operation needs. The CLI requests transport separately.
 - `src/workspace/sync.rs` selects remotes, runs Git, and coordinates reconciliation after a full fetch. `src/merge.rs` owns the reconciliation rules.
 - `src/object.rs` owns task trees and task birth. `src/ref_store.rs` owns Git signatures, sorted ref names, and linear commits.
@@ -144,6 +146,9 @@ Creation sets `open`.
 `reopen` sets `open` and normally queues the task.
 `reopen --no-queue` changes only lifecycle.
 `open` lists open tasks in the active namespace, including tasks without queue membership.
+
+Drop writes the queue before the task. Reopen writes the task before the queue.
+Both reload the task after the pre-hook. A post-hook error leaves the writes in place.
 
 Duplicate birth content does not overwrite an existing task.
 `Workspace::new_task` reuses an active-namespace binding and reopens a done task.

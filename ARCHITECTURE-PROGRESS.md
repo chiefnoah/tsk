@@ -34,6 +34,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-139 | The queue module owns inbox key parsing. Rejection reports the source to the CLI for its message and scoped push. | 48 listing and rejection cases matched `fde8bf4` for output, exit status, and stored trees. Five explicit-remote cases matched for ordered push refspecs. |
 | tsk-140 | `workspace/inbox.rs` owns the inbox workflows and their ref selection behind the existing `Workspace` API. | All 21 sync cases matched `974ea2d` for Git arguments, exit status, stdout, and local ref trees. A locked queue preserved the new namespace binding in both versions. |
 | tsk-141 | `workspace/sync.rs` owns remote selection, Git transport, and pull sequencing. | Against `6f86774`, 31 scoped cases and 10 full transport scenarios matched for Git arguments, failure behavior, and resulting refs. Cases included partial push, merge, rebase, and queue deletion. |
+| tsk-142 | `workspace/lifecycle.rs` owns explicit drop and reopen. Both operations retain the existing `Workspace` API. | Against `4b3e437`, 35 CLI steps and 20 hook cases matched for task state and queue order. Two ref-lock failures also matched for partial writes. |
 
 ## Scope of review
 
@@ -100,6 +101,7 @@ After tsk-138, 259 tests passed with default features and 253 without them. Both
 After tsk-139, 260 tests passed with default features and 254 without them. Both configurations passed strict Clippy.
 After tsk-140, 261 tests passed with default features and 255 without them. Both configurations passed strict Clippy.
 After tsk-141, 262 tests passed with default features and 256 without them. Both configurations passed strict Clippy.
+After tsk-142, 263 tests passed with default features and 257 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 

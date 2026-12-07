@@ -825,6 +825,39 @@ set -e
 }
 
 #[test]
+fn failed_post_keeps_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    init_git_repo(dir);
+    checked_tsk(dir, &["push", "target"], None);
+    checked_tsk(dir, &["push", "other"], None);
+
+    // Both commands report the post-hook error after the task and queue writes.
+    for (op, status, queue) in [
+        ("drop", "done\n", "tsk-2\n"),
+        ("reopen", "open\n", "tsk-1\ntsk-2\n"),
+    ] {
+        let hook = format!("post/index/{op}");
+        checked_tsk(
+            dir,
+            &["hook", "create", &hook, "-f", "-"],
+            Some("#!/bin/sh\necho 'post hook refused' >&2\nexit 1\n"),
+        );
+        let output = run_tsk(dir, &[op, "-T", "tsk-1"], None);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("post hook refused"));
+        assert_eq!(
+            checked_tsk(dir, &["prop", "get", "-T", "tsk-1", "status"], None).stdout,
+            status.as_bytes()
+        );
+        assert_eq!(
+            checked_tsk(dir, &["list", "-i"], None).stdout,
+            queue.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn post_hook_failure_keeps_commit_and_recursion_cap_stops_loops() {
     let tmp = tempfile::tempdir().unwrap();
     init_git_repo(tmp.path());
