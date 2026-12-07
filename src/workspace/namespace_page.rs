@@ -2,7 +2,6 @@
 
 use super::{LogCommit, TaskPreview, Workspace};
 use crate::errors::Result;
-use crate::id::Id;
 use crate::namespace;
 use crate::object::StableId;
 use crate::page::Page;
@@ -52,13 +51,6 @@ impl Workspace {
             names.insert(i, active);
         }
         references::bindings_in(repo, names, include)
-    }
-
-    pub(crate) fn task_bindings(&self, stable: &StableId) -> Result<Vec<(String, Id)>> {
-        Ok(self
-            .page_bindings(&self.repo()?, |id| id == stable)?
-            .remove(stable)
-            .unwrap_or_default())
     }
 
     /// Browser routes accept one namespace segment. CLI history also accepts nested ref names.

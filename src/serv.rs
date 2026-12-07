@@ -1,15 +1,14 @@
 use crate::errors::Result;
 use crate::id::Id;
-use crate::namespace;
-use crate::object::{self, StableId};
+use crate::object::StableId;
 use crate::page::Page;
 use crate::presentation::format_unix;
 use crate::properties::CLOSED_ON_KEY;
 use crate::task_link::{self, Target};
 use crate::workspace::commit::{CommitLookup, FileChange, LineKind};
+use crate::workspace::task_page::TaskReader;
 use crate::workspace::{LogCommit, Workspace};
 use clap::{Args, Parser};
-use git2::{Oid, Repository};
 use pulldown_cmark::{CowStr, Event, Options, Parser as MarkdownParser, html};
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -353,8 +352,8 @@ fn render_property(ws: &Workspace, key: &str, page_num: usize) -> Result<String>
 
 fn render_task(ws: &Workspace, stable: &str) -> Result<String> {
     let stable = StableId(stable.to_string());
-    let repo = repo(ws)?;
-    let Some(task) = object::read(&repo, &stable)? else {
+    let reader = ws.task_reader()?;
+    let Some(task) = reader.detail(&stable)? else {
         return page(
             ws,
             "Task not found",
@@ -364,12 +363,11 @@ fn render_task(ws: &Workspace, stable: &str) -> Result<String> {
             ),
         );
     };
-    let bindings = ws.task_bindings(&stable)?;
     let mut props = String::new();
     for (key, values) in &task.properties {
         let rendered_values = values
             .iter()
-            .map(|v| render_property_value(ws, &repo, key, v))
+            .map(|v| render_property_value(&reader, key, v))
             .collect::<Result<Vec<_>>>()?
             .join(", ");
         props.push_str(&table_row([h(key), rendered_values]));
@@ -377,7 +375,7 @@ fn render_task(ws: &Workspace, stable: &str) -> Result<String> {
     if props.is_empty() {
         props.push_str(&empty_table_row(2, "No properties"));
     }
-    let (content_class, rendered_content) = render_task_content(ws, &repo, &task.content)?;
+    let (content_class, rendered_content) = render_task_content(&reader, &task.content)?;
     let body = format!(
         "<h1>{}</h1>\
          <p class=\"meta\">Stable {}</p>\
@@ -386,25 +384,25 @@ fn render_task(ws: &Workspace, stable: &str) -> Result<String> {
          <h2>Content</h2><div class=\"{content_class}\">{rendered_content}</div>\
          <h2>Properties</h2>\
          <table><thead><tr><th>Key</th><th>Values</th></tr></thead><tbody>{props}</tbody></table>",
-        h(task.title()),
-        render_task_commit(&repo, &stable),
+        h(&task.title),
+        task_commit_link(&stable, reader.task_tip(&stable).as_deref()),
         h(&stable.0),
-        binding_links(&bindings)
+        binding_links(&task.bindings)
     );
-    page(ws, task.title(), &body)
+    page(ws, &task.title, &body)
 }
 
 fn render_task_log(ws: &Workspace, stable: &str, page: usize) -> Result<String> {
     let stable = StableId(stable.to_string());
-    let repo = repo(ws)?;
-    let title = title_for(&repo, &stable)?;
+    let (title, history) = ws.task_reader()?.history(&stable)?;
+    let title = title.as_deref().unwrap_or(MISSING_TASK_TITLE);
     render_log_page(
         ws,
         &format!("{title} Log"),
-        &format!("Task Log: {}", h(&title)),
-        (&format!("/tasks/{}", h(&stable.0)), &title),
+        &format!("Task Log: {}", h(title)),
+        (&format!("/tasks/{}", h(&stable.0)), title),
         &format!("/tasks/{}/log", h(&stable.0)),
-        ws.log_ref(&stable.refname())?,
+        history,
         page,
     )
 }
@@ -572,20 +570,16 @@ fn anchor(href: &str, label_html: String) -> String {
     format!("<a href=\"{}\">{label_html}</a>", h(href))
 }
 
-fn render_task_content(
-    ws: &Workspace,
-    repo: &Repository,
-    input: &str,
-) -> Result<(&'static str, String)> {
+fn render_task_content(reader: &TaskReader<'_>, input: &str) -> Result<(&'static str, String)> {
     if looks_like_markdown(input) {
         Ok((
             "task-content task-content-markdown",
-            render_markdown(ws, repo, input)?,
+            render_markdown(reader, input)?,
         ))
     } else {
         Ok((
             "task-content task-content-plain",
-            render_tsk_markup(ws, repo, input)?,
+            render_tsk_markup(reader, input)?,
         ))
     }
 }
@@ -603,7 +597,7 @@ fn looks_like_markdown(input: &str) -> bool {
     }) || input.contains("**")
 }
 
-fn render_markdown(ws: &Workspace, repo: &Repository, input: &str) -> Result<String> {
+fn render_markdown(reader: &TaskReader<'_>, input: &str) -> Result<String> {
     let options = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
@@ -612,7 +606,7 @@ fn render_markdown(ws: &Workspace, repo: &Repository, input: &str) -> Result<Str
     let mut events = Vec::new();
     for event in parser {
         match event {
-            Event::Text(text) => push_markdown_text_events(ws, repo, &text, &mut events)?,
+            Event::Text(text) => push_markdown_text_events(reader, &text, &mut events)?,
             Event::Html(raw) | Event::InlineHtml(raw) => {
                 events.push(Event::Text(CowStr::Boxed(raw.to_string().into_boxed_str())));
             }
@@ -625,15 +619,14 @@ fn render_markdown(ws: &Workspace, repo: &Repository, input: &str) -> Result<Str
 }
 
 fn push_markdown_text_events<'a>(
-    ws: &Workspace,
-    repo: &Repository,
+    reader: &TaskReader<'_>,
     text: &str,
     out: &mut Vec<Event<'a>>,
 ) -> Result<()> {
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
-        if let Some((html, consumed)) = render_internal_link(ws, repo, rest)? {
+        if let Some((html, consumed)) = render_internal_link(reader, rest)? {
             out.push(Event::Html(CowStr::Boxed(html.into_boxed_str())));
             i += consumed;
             continue;
@@ -663,12 +656,12 @@ fn is_ordered_list_item(input: &str) -> bool {
     dot > 0 && input[..dot].chars().all(|c| c.is_ascii_digit())
 }
 
-fn render_tsk_markup(ws: &Workspace, repo: &Repository, input: &str) -> Result<String> {
+fn render_tsk_markup(reader: &TaskReader<'_>, input: &str) -> Result<String> {
     let mut out = String::new();
     let mut i = 0;
     while i < input.len() {
         let rest = &input[i..];
-        if let Some((html, consumed)) = render_internal_link(ws, repo, rest)? {
+        if let Some((html, consumed)) = render_internal_link(reader, rest)? {
             out.push_str(&html);
             i += consumed;
             continue;
@@ -722,29 +715,13 @@ fn render_tsk_markup(ws: &Workspace, repo: &Repository, input: &str) -> Result<S
     Ok(out)
 }
 
-fn render_property_value(
-    ws: &Workspace,
-    repo: &Repository,
-    key: &str,
-    value: &str,
-) -> Result<String> {
+fn render_property_value(reader: &TaskReader<'_>, key: &str, value: &str) -> Result<String> {
     if key == CLOSED_ON_KEY
-        && let Some(html) = render_git_commit(repo, value)
+        && let Some(oid) = reader.resolve_commit(value)
     {
-        return Ok(html);
+        return Ok(commit_link(&oid, value));
     }
-    render_tsk_markup(ws, repo, value)
-}
-
-fn render_git_commit(repo: &Repository, value: &str) -> Option<String> {
-    let oid = Oid::from_str(value).ok()?;
-    repo.find_commit(oid).ok()?;
-    Some(commit_link(&oid.to_string(), value))
-}
-
-fn render_task_commit(repo: &Repository, stable: &StableId) -> String {
-    let commit = object::commit_tip(repo, stable).map(|oid| oid.to_string());
-    task_commit_link(stable, commit.as_deref())
+    render_tsk_markup(reader, value)
 }
 
 fn task_commit_link(stable: &StableId, commit: Option<&str>) -> String {
@@ -767,11 +744,7 @@ fn oid_code(label_oid: &str) -> String {
     format!("<code title=\"{}\">{}</code>", h(label_oid), h(short))
 }
 
-fn render_internal_link(
-    ws: &Workspace,
-    repo: &Repository,
-    input: &str,
-) -> Result<Option<(String, usize)>> {
+fn render_internal_link(reader: &TaskReader<'_>, input: &str) -> Result<Option<(String, usize)>> {
     if !input.starts_with("[[") {
         return Ok(None);
     }
@@ -781,8 +754,10 @@ fn render_internal_link(
     let target = &input[2..end];
     let consumed = end + 2;
     let html = match task_link::parse(target) {
-        Some(Target::Internal(id)) => task_id_link(repo, &ws.namespace()?, id, target)?,
-        Some(Target::Namespaced { namespace, id }) => task_id_link(repo, namespace, id, target)?,
+        Some(Target::Internal(id)) => task_id_link(reader.resolve_task(None, id)?, target),
+        Some(Target::Namespaced { namespace, id }) => {
+            task_id_link(reader.resolve_task(Some(namespace), id)?, target)
+        }
         Some(Target::Foreign { .. }) => {
             format!("<span class=\"foreign-link\">{}</span>", h(target))
         }
@@ -791,15 +766,15 @@ fn render_internal_link(
     Ok(Some((html, consumed)))
 }
 
-fn task_id_link(repo: &Repository, namespace_name: &str, id: Id, label: &str) -> Result<String> {
-    Ok(match namespace::lookup(repo, namespace_name, id.0)? {
+fn task_id_link(stable: Option<StableId>, label: &str) -> String {
+    match stable {
         Some(stable) => format!(
             "<a href=\"/tasks/{}\" class=\"task-link\">{}</a>",
             h(&stable.0),
             h(label)
         ),
         None => format!("<span class=\"missing-link\">{}</span>", h(label)),
-    })
+    }
 }
 
 fn render_markdown_link(input: &str) -> Option<(String, usize)> {
@@ -872,14 +847,6 @@ fn binding_links(bindings: &[(String, Id)]) -> String {
         .map(|(ns, id)| format!("<a href=\"/namespaces/{0}\">{0}-{1}</a>", h(ns), id.0))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn title_for(repo: &Repository, stable: &StableId) -> Result<String> {
-    Ok(object::read_title(repo, stable)?.unwrap_or_else(|| MISSING_TASK_TITLE.to_string()))
-}
-
-fn repo(ws: &Workspace) -> Result<Repository> {
-    Ok(Repository::open(&ws.git_dir)?)
 }
 
 fn include_current(names: &mut Vec<String>, current: &str) {
@@ -1099,10 +1066,13 @@ fn write_response(
 #[cfg(test)]
 mod tests {
     use crate::page::PAGE_SIZE;
+    use crate::{namespace, object};
+    use git2::Repository;
     mod commits;
     mod namespaces;
     mod properties;
     mod queues;
+    mod tasks;
 
     use super::*;
 
@@ -1131,15 +1101,15 @@ mod tests {
 
     #[test]
     fn bracket_target_boundaries() {
-        let (dir, ws) = fresh_workspace();
+        let (_dir, ws) = fresh_workspace();
         let task = ws.new_task("target".into(), "".into()).unwrap();
         let stable = task.stable.clone();
         ws.push_task(task).unwrap();
-        let repo = Repository::open(dir.path()).unwrap();
+        let reader = ws.task_reader().unwrap();
 
         for target in ["tsk-1", " TSK-+01 ", "tsk/tsk-1"] {
             let input = format!("[[{target}]]tail");
-            let (html, consumed) = render_internal_link(&ws, &repo, &input).unwrap().unwrap();
+            let (html, consumed) = render_internal_link(&reader, &input).unwrap().unwrap();
             assert_eq!(
                 html,
                 format!(
@@ -1151,7 +1121,7 @@ mod tests {
         }
         for target in ["tsk-0", "tsk-4294967295", "équipe/tsk-2", "a_b-c/ TSK-3 "] {
             let input = format!("[[{target}]]");
-            let (html, consumed) = render_internal_link(&ws, &repo, &input).unwrap().unwrap();
+            let (html, consumed) = render_internal_link(&reader, &input).unwrap().unwrap();
             assert_eq!(
                 html,
                 format!("<span class=\"missing-link\">{target}</span>")
@@ -1159,7 +1129,7 @@ mod tests {
             assert_eq!(consumed, input.len());
         }
         for target in ["工单-+4", "jira-005"] {
-            let html = render_tsk_markup(&ws, &repo, &format!("[[{target}]]")).unwrap();
+            let html = render_tsk_markup(&reader, &format!("[[{target}]]")).unwrap();
             assert_eq!(
                 html,
                 format!("<span class=\"foreign-link\">{target}</span>")
@@ -1183,44 +1153,40 @@ mod tests {
             "e\u{301}/tsk-1",
         ] {
             let input = format!("[[{target}]]");
-            let (html, consumed) = render_internal_link(&ws, &repo, &input).unwrap().unwrap();
+            let (html, consumed) = render_internal_link(&reader, &input).unwrap().unwrap();
             assert_eq!(html, h(&input), "{target}");
             assert_eq!(consumed, input.len());
         }
-        assert!(
-            render_internal_link(&ws, &repo, "[[tsk-1")
-                .unwrap()
-                .is_none()
-        );
+        assert!(render_internal_link(&reader, "[[tsk-1").unwrap().is_none());
         assert_eq!(
-            render_tsk_markup(&ws, &repo, "é[[jira-1]]&").unwrap(),
+            render_tsk_markup(&reader, "é[[jira-1]]&").unwrap(),
             "é<span class=\"foreign-link\">jira-1</span>&amp;"
         );
         assert_eq!(
-            render_tsk_markup(&ws, &repo, "[[<&\"label>]]").unwrap(),
+            render_tsk_markup(&reader, "[[<&\"label>]]").unwrap(),
             "[[&lt;&amp;&quot;label&gt;]]"
         );
     }
 
     #[test]
     fn bracket_tokenization_stays_local() {
-        let (dir, ws) = fresh_workspace();
-        let repo = Repository::open(dir.path()).unwrap();
+        let (_dir, ws) = fresh_workspace();
+        let reader = ws.task_reader().unwrap();
         // Terminal parsing recognizes the nested target; HTML consumes the outer pair.
         assert_eq!(
-            render_tsk_markup(&ws, &repo, "[[bad [[jira-1]]").unwrap(),
+            render_tsk_markup(&reader, "[[bad [[jira-1]]").unwrap(),
             "[[bad [[jira-1]]"
         );
         assert_eq!(
-            render_tsk_markup(&ws, &repo, r"\[[jira-1]]").unwrap(),
+            render_tsk_markup(&reader, r"\[[jira-1]]").unwrap(),
             r#"\<span class="foreign-link">jira-1</span>"#
         );
         assert_eq!(
-            render_tsk_markup(&ws, &repo, "`[[jira-1]]`").unwrap(),
+            render_tsk_markup(&reader, "`[[jira-1]]`").unwrap(),
             "<code>[[jira-1]]</code>"
         );
         assert_eq!(
-            render_markdown(&ws, &repo, "`[[jira-1]]`").unwrap(),
+            render_markdown(&reader, "`[[jira-1]]`").unwrap(),
             "<p><code>[[jira-1]]</code></p>\n"
         );
     }
@@ -1442,7 +1408,7 @@ mod tests {
 
     #[test]
     fn property_keys_follow_namespace() {
-        let (_dir, ws) = fresh_workspace();
+        let (dir, ws) = fresh_workspace();
         let first = ws.new_task("unqueued task".into(), "".into()).unwrap();
         ws.add_property_value(first.id.into(), "zeta", "one")
             .unwrap();
@@ -1455,7 +1421,7 @@ mod tests {
             .unwrap();
 
         // The page reads task trees, not the derived global property index.
-        let repo = repo(&ws).unwrap();
+        let repo = Repository::open(dir.path()).unwrap();
         repo.find_reference("refs/tsk/properties/alpha")
             .unwrap()
             .delete()
@@ -1683,13 +1649,13 @@ if idx == 0 {
 
     #[test]
     fn task_page_links_to_log_and_log_renders_commits() {
-        let (_dir, ws) = fresh_workspace();
+        let (dir, ws) = fresh_workspace();
         let task = ws.new_task("logged task".into(), "".into()).unwrap();
         let stable = task.stable.clone();
         ws.push_task(task).unwrap();
 
         let task_html = render_task(&ws, &stable.0).unwrap();
-        let repo = repo(&ws).unwrap();
+        let repo = Repository::open(dir.path()).unwrap();
         let task_commit = repo
             .find_reference(&stable.refname())
             .unwrap()

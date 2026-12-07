@@ -42,11 +42,12 @@ tsk, git-tsk -> lib (Clap, dispatch) -> commands, workspace, serv, mcp
 tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
-serv         -> workspace, page, namespace, object, properties, presentation, task_link, id
-workspace    -> commit, namespace_page, property_page, queue_page, repair, hooks, merge, namespace, object, patch, properties, queue, references, id
+serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
+workspace    -> commit, namespace_page, property_page, queue_page, task_page, repair, hooks, merge, namespace, object, patch, properties, queue, references, id
 namespace_page -> page, namespace, references, object
 property_page -> page, namespace, object
 queue_page   -> page, queue, namespace_page, object
+task_page    -> namespace_page, namespace, object, id
 repair       -> namespace, object, properties, queue, references
 merge        -> namespace, object, properties, queue, references, ref_store
 references   -> namespace, object, properties, task, id
@@ -64,6 +65,7 @@ object       -> propvalue, ref_store
 - `src/workspace/namespace_page.rs` counts every binding, newest human ID first. It reads task objects only for the selected page and retains rows for missing tasks.
 - `src/workspace/property_page.rs` reads property keys and matching tasks from namespace task trees. It skips missing tasks and paginates matching bindings in ascending human-ID order.
 - `src/workspace/queue_page.rs` reads the selected queue rows, their bindings, and the full inbox in stored order. Missing tasks retain their positions and labels.
+- `src/workspace/task_page.rs` reads stable tasks and first-parent history. The reader resolves task and commit links on demand with the same repository handle.
 - `src/page.rs` defines the page size and clamps page numbers for all browser lists.
 - `src/namespace.rs` owns human-ID allocation and namespace trees.
 - `src/queue.rs` owns ordered worklists, inboxes, and pull policy.
@@ -82,7 +84,7 @@ This is a responsibility map, not a strict dependency ladder.
 The graph omits shared `errors` imports and external crates.
 The CLI handlers and MCP refer back to the Clap schema in `lib.rs`. Storage and domain code do not depend on dispatch.
 Storage modules use `git2` directly.
-HTTP reads some storage modules directly.
+Browser routes read repository data through workspace queries. The renderer uses stable IDs and property names but has no Git handle.
 Workspace sync uses the external `git` executable for transport.
 Command adapters also use external editors, `fzf`, and link openers.
 New task mutations belong in workspace orchestration, not in HTTP or MCP.

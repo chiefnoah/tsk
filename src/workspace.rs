@@ -10,6 +10,7 @@ mod namespace_page;
 mod property_page;
 mod queue_page;
 mod repair;
+pub(crate) mod task_page;
 
 pub use repair::CleanReport;
 
@@ -156,7 +157,7 @@ pub struct Workspace {
     /// `namespace` and `queue` selectors — both per-clone, not pushed.
     pub path: PathBuf,
     /// The enclosing git repo's `.git` directory.
-    pub git_dir: PathBuf,
+    git_dir: PathBuf,
     /// Keep the invocation directory for picker preview subprocesses.
     dir: PathBuf,
     queue_override: Option<String>,
@@ -1034,7 +1035,10 @@ impl Workspace {
 
     /// One commit on a tsk ref (task / namespace / queue).
     pub fn log_ref(&self, refname: &str) -> Result<Vec<LogCommit>> {
-        let repo = self.repo()?;
+        Self::read_log(&self.repo()?, refname)
+    }
+
+    fn read_log(repo: &Repository, refname: &str) -> Result<Vec<LogCommit>> {
         let Ok(r) = repo.find_reference(refname) else {
             return Err(Error::Parse(format!("ref {refname} not found")));
         };

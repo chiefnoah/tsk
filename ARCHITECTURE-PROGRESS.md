@@ -28,6 +28,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-132 | Namespace pages use read-only workspace queries. All browser lists share page bounds. | All 94 GET and HEAD responses matched `193d30d` byte for byte. Cases include empty namespaces, missing tasks, page limits, and history. |
 | tsk-133 | Queue pages read task previews, bindings, pull policy, and the ordered inbox through one workspace query. | All 134 GET and HEAD responses matched `76ea2a6` byte for byte, including empty queues, page limits, missing tasks, and ordered inboxes. |
 | tsk-134 | Property details and key listings use one workspace traversal of bound task trees. Detail pages filter matches before pagination. | All 60 GET and HEAD responses matched `82b8e60` byte for byte, including missing tasks, duplicate bindings, stale indices, and corrupt off-page tasks. |
+| tsk-135 / tsk-126 | Stable-task detail, history, and link resolution use a read-only workspace handle. No production browser renderer opens Git or reads refs. | All 210 GET and HEAD responses matched `f95b2b9` byte for byte, including missing, symbolic, and corrupt tasks and a 110-commit first-parent history. |
 
 ## Scope of review
 
@@ -73,6 +74,9 @@ Check all namespace trees even on an empty page, but retain only the bindings ne
 **ADR 9: Filter property details before pagination.** Read every bound task in the active namespace. A missing task contributes no row. A corrupt task still returns an error.
 Use key presence in the task tree. The global property index can be stale and cannot represent multiple namespace bindings for one task.
 
+**ADR 10: Resolve browser links on demand.** One read-only task reader owns the repository handle for a request.
+The renderer decides which text is a link. Only unqualified task links consult the active namespace selector.
+
 ## Compatibility checks
 
 At `a494503`, `cargo test --locked` passed 233 tests. Without default features, 227 passed.
@@ -81,6 +85,7 @@ After tsk-131, 237 tests passed with default features and 231 without them. Both
 After tsk-132, 239 tests passed with default features and 233 without them. Both configurations passed strict Clippy.
 After tsk-133, 244 tests passed with default features and 238 without them. Both configurations passed strict Clippy.
 After tsk-134, 248 tests passed with default features and 242 without them. Both configurations passed strict Clippy.
+After tsk-135, 252 tests passed with default features and 246 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 
@@ -95,7 +100,7 @@ Compared with binaries built from `b8b10b1`:
 
 - **tsk-117:** In a two-clone fixture, `inbox` replaced an unpushed queue entry. The task remained readable by ID. Decide whether refresh merges, rejects divergence, or displays a snapshot.
 - **tsk-118 / tsk-121:** Define concurrent rollback and transfer guarantees separately from the exit status of best-effort sync. Automatic retries cannot safely replay an arbitrary hook.
-- **tsk-119 / tsk-126:** Decide which host commits remote browser users can read. Preserve missing-task rows and paginated reads when isolating browser queries.
+- **tsk-119:** Decide which host commits remote browser users can read. The workspace query boundary preserves the existing access rules.
 - **tsk-120:** A two-clone pull lost a `prop find` result while the task retained its property. `clean` restored the result.
   Candidate `79bc38d` did not pass independent review. It kept empty index refs that ordinary writes delete. Decide how remote index deletion propagates before adopting a repair.
 - **tsk-130:** A closed output pipe can produce a panic. Specify silent success or a pipe-related exit status before changing the CLI output path.
