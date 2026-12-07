@@ -676,10 +676,10 @@ fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Init => Workspace::init(dir),
         Commands::Push { edit, body, title } => {
-            commands::command_push(&open()?, edit, body, title, true)
+            commands::command_push(open, edit, body, title, workspace::QueueEnd::Top)
         }
         Commands::Append { edit, body, title } => {
-            commands::command_push(&open()?, edit, body, title, false)
+            commands::command_push(open, edit, body, title, workspace::QueueEnd::Bottom)
         }
         Commands::List {
             all,

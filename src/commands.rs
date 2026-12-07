@@ -183,19 +183,15 @@ fn read_title_and_body(
 }
 
 pub(crate) fn command_push(
-    ws: &Workspace,
+    open: impl FnOnce() -> Result<Workspace>,
     edit: bool,
     body: Option<String>,
     title: Title,
-    on_top: bool,
+    end: QueueEnd,
 ) -> Result<()> {
+    // Invalid stdin or editor input must not initialize the repository.
     let (title, body) = read_title_and_body(edit, body, title)?;
-    let end = if on_top {
-        QueueEnd::Top
-    } else {
-        QueueEnd::Bottom
-    };
-    ws.create_and_queue(title, body, end)?;
+    open()?.create_and_queue(title, body, end)?;
     Ok(())
 }
 

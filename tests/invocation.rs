@@ -45,6 +45,27 @@ fn non_repo_commands_stay_lazy() {
 }
 
 #[test]
+fn invalid_input_skips_bootstrap() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    for op in ["push", "append"] {
+        let dir = tempfile::tempdir().unwrap();
+        repo(dir.path());
+        let mut child = command(dir.path())
+            .args([op, "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&[0xff]).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(!result.status.success());
+        assert!(!dir.path().join(".git/tsk").exists(), "{op} created state");
+    }
+}
+
+#[test]
 fn root_precedence() {
     let outside = tempfile::tempdir().unwrap();
     let first = tempfile::tempdir().unwrap();
