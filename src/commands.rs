@@ -12,11 +12,10 @@ use crate::{fzf, merge, task};
 use edit::edit as open_editor;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
 use std::process::{Command, Stdio, exit};
 
-pub(crate) fn clean(dir: PathBuf) -> Result<()> {
-    let report = Workspace::from_path(dir)?.clean()?;
+pub(crate) fn clean(ws: &Workspace) -> Result<()> {
+    let report = ws.clean()?;
     println!(
         "clean: repaired {} task(s), pruned {} queue entries, {} empty queues, \
          {} orphan property entries, {} ghost namespace bindings",
@@ -29,20 +28,17 @@ pub(crate) fn clean(dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn git_setup(dir: PathBuf, remote: Option<String>) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
+pub(crate) fn git_setup(ws: &Workspace, remote: Option<String>) -> Result<()> {
     let r = remote.unwrap_or(ws.default_remote()?);
     ws.configure_git_remote_refspecs(&r)
 }
 
-pub(crate) fn git_push(dir: PathBuf, remote: Option<String>) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
+pub(crate) fn git_push(ws: &Workspace, remote: Option<String>) -> Result<()> {
     let r = remote.unwrap_or(ws.default_remote()?);
     ws.git_push(&r)
 }
 
-pub(crate) fn git_pull(dir: PathBuf, remote: Option<String>, rebase: bool) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
+pub(crate) fn git_pull(ws: &Workspace, remote: Option<String>, rebase: bool) -> Result<()> {
     let r = remote.unwrap_or(ws.default_remote()?);
     let strategy = if rebase {
         merge::Strategy::Rebase
@@ -187,14 +183,13 @@ fn read_title_and_body(
 }
 
 pub(crate) fn command_push(
-    dir: PathBuf,
+    ws: &Workspace,
     edit: bool,
     body: Option<String>,
     title: Title,
     on_top: bool,
 ) -> Result<()> {
     let (title, body) = read_title_and_body(edit, body, title)?;
-    let ws = Workspace::from_path(dir)?;
     let end = if on_top {
         QueueEnd::Top
     } else {
@@ -205,13 +200,12 @@ pub(crate) fn command_push(
 }
 
 pub(crate) fn command_list(
-    dir: PathBuf,
+    ws: &Workspace,
     all: bool,
     count: usize,
     ids_only: bool,
     headers: bool,
 ) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
     let stack = ws.read_stack()?;
     if stack.is_empty() {
         println!("*No tasks*");
@@ -237,8 +231,7 @@ pub(crate) fn command_list(
     Ok(())
 }
 
-pub(crate) fn command_open(dir: PathBuf, headers: bool) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
+pub(crate) fn command_open(ws: &Workspace, headers: bool) -> Result<()> {
     let tasks = ws.open_tasks()?;
     if tasks.is_empty() {
         println!("*No open tasks*");
@@ -258,8 +251,7 @@ pub(crate) fn command_open(dir: PathBuf, headers: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn command_find(dir: PathBuf, multi: bool, all: bool, body: bool) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
+pub(crate) fn command_find(ws: &Workspace, multi: bool, all: bool, body: bool) -> Result<()> {
     let entries = if all {
         ws.list_namespace_tasks(&ws.namespace()?)?
     } else {
@@ -269,7 +261,7 @@ pub(crate) fn command_find(dir: PathBuf, multi: bool, all: bool, body: bool) -> 
         return Err(errors::Error::NoTasks);
     }
 
-    for id in select_task_ids(&dir, &ws, entries, body, multi)? {
+    for id in select_task_ids(ws.dir(), ws, entries, body, multi)? {
         println!("{id}");
     }
     Ok(())
@@ -348,13 +340,12 @@ fn single_line(s: &str) -> String {
 }
 
 pub(crate) fn command_reopen(
-    dir: PathBuf,
+    ws: &Workspace,
     task_id: TaskId,
     body: bool,
     no_queue: bool,
 ) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
-    let identifier = task_id.resolve_or_pick(&dir, &ws, TaskPickScope::Namespace, body)?;
+    let identifier = task_id.resolve_or_pick(ws.dir(), ws, TaskPickScope::Namespace, body)?;
     let id = ws.reopen(identifier, !no_queue)?;
     println!("Reopened {id}");
     Ok(())
@@ -365,15 +356,14 @@ fn shell_quote(s: &str) -> String {
 }
 
 pub(crate) fn command_show(
-    dir: PathBuf,
+    ws: &Workspace,
     task_id: TaskId,
     show_attrs: bool,
     stable_id: bool,
     latest_commit: bool,
     raw: bool,
 ) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
-    let task = ws.task(task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?)?;
+    let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
     if stable_id {
         println!("{}", task.stable);
         return Ok(());
@@ -404,7 +394,7 @@ pub(crate) fn command_show(
             if !parsed.links.is_empty() {
                 println!();
                 for (i, link) in parsed.links.iter().enumerate() {
-                    println!("\n{} {}", task::super_num(i + 1), render_link(&ws, link));
+                    println!("\n{} {}", task::super_num(i + 1), render_link(ws, link));
                 }
             }
         }
@@ -451,14 +441,13 @@ fn taskid_from_id(id: Id) -> TaskId {
 }
 
 pub(crate) fn command_follow(
-    dir: PathBuf,
+    ws: &Workspace,
     task_id: TaskId,
     link_index: Option<usize>,
     select: bool,
     edit: bool,
 ) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
-    let task = ws.task(task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?)?;
+    let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
     let Some(parsed_task) = task::parse(&task.to_string()) else {
         eprintln!("Unable to parse any links from body.");
         exit(1);
@@ -516,9 +505,9 @@ pub(crate) fn command_follow(
         task::ParsedLink::Internal(id) => {
             let task_id = taskid_from_id(*id);
             if edit {
-                command_edit(dir, task_id, None)
+                command_edit(ws, task_id, None)
             } else {
-                command_show(dir, task_id, false, false, false, false)
+                command_show(ws, task_id, false, false, false, false)
             }
         }
         task::ParsedLink::Namespaced { namespace, id } => {
@@ -526,7 +515,7 @@ pub(crate) fn command_follow(
                 eprintln!("Editing namespaced links is not supported.");
                 exit(1);
             }
-            let task = Workspace::from_path(dir)?.task_in_namespace(namespace, *id)?;
+            let task = ws.task_in_namespace(namespace, *id)?;
             let plain = task.to_string();
             match task::parse(&plain) {
                 Some(parsed) => print!("{}", parsed.content),
@@ -568,16 +557,15 @@ fn open_detached(target: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn command_edit(dir: PathBuf, task_id: TaskId, body: Option<String>) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
-    let mut task = ws.task(task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?)?;
+pub(crate) fn command_edit(ws: &Workspace, task_id: TaskId, body: Option<String>) -> Result<()> {
+    let mut task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
     if let Some(mut body) = body {
         if body == "-" {
             body.clear();
             io::stdin().read_to_string(&mut body)?;
         }
         task.body = body;
-        save_edited_task(&ws, &task)?;
+        save_edited_task(ws, &task)?;
         return Ok(());
     }
 
@@ -585,7 +573,7 @@ pub(crate) fn command_edit(dir: PathBuf, task_id: TaskId, body: Option<String>) 
     if let Some((title, body)) = new_content.split_once('\n') {
         task.title = title.replace(['\n', '\r'], " ");
         task.body = body.trim_start_matches('\n').to_string();
-        save_edited_task(&ws, &task)?;
+        save_edited_task(ws, &task)?;
     }
     Ok(())
 }
@@ -601,9 +589,8 @@ fn save_edited_task(ws: &Workspace, task: &workspace::Task) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn command_drop(dir: PathBuf, task_id: TaskId, closed_on_commit: bool) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
-    let identifier = task_id.resolve(&dir, &ws, TaskPickScope::ActiveQueue)?;
+pub(crate) fn command_drop(ws: &Workspace, task_id: TaskId, closed_on_commit: bool) -> Result<()> {
+    let identifier = task_id.resolve(ws.dir(), ws, TaskPickScope::ActiveQueue)?;
     let dropped = if closed_on_commit {
         let closed_on = ws.head_commit()?;
         ws.drop_with_closed_on(identifier, Some(closed_on))?
@@ -619,27 +606,23 @@ pub(crate) fn command_drop(dir: PathBuf, task_id: TaskId, closed_on_commit: bool
     }
 }
 
-pub(crate) fn command_abandon(dir: PathBuf, task_id: TaskId) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
-    let id = ws.abandon(task_id.resolve(&dir, &ws, TaskPickScope::ActiveQueue)?)?;
+pub(crate) fn command_abandon(ws: &Workspace, task_id: TaskId) -> Result<()> {
+    let id = ws.abandon(task_id.resolve(ws.dir(), ws, TaskPickScope::ActiveQueue)?)?;
     println!("Abandoned {id}");
     Ok(())
 }
 
-pub(crate) fn command_prioritize(dir: PathBuf, task_id: TaskId) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
-    ws.prioritize(task_id.resolve_or_pick(&dir, &ws, TaskPickScope::ActiveQueue, false)?)
+pub(crate) fn command_prioritize(ws: &Workspace, task_id: TaskId) -> Result<()> {
+    ws.prioritize(task_id.resolve_or_pick(ws.dir(), ws, TaskPickScope::ActiveQueue, false)?)
 }
 
-pub(crate) fn command_deprioritize(dir: PathBuf, task_id: TaskId) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
-    ws.deprioritize(task_id.resolve(&dir, &ws, TaskPickScope::ActiveQueue)?)
+pub(crate) fn command_deprioritize(ws: &Workspace, task_id: TaskId) -> Result<()> {
+    ws.deprioritize(task_id.resolve(ws.dir(), ws, TaskPickScope::ActiveQueue)?)
 }
 
-pub(crate) fn command_share(dir: PathBuf, target: String, task_id: TaskId) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
+pub(crate) fn command_share(ws: &Workspace, target: String, task_id: TaskId) -> Result<()> {
     let h = ws.share(
-        task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?,
+        task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?,
         &target,
     )?;
     println!("Shared as {target}/tsk-{h}");
@@ -647,22 +630,21 @@ pub(crate) fn command_share(dir: PathBuf, target: String, task_id: TaskId) -> Re
 }
 
 pub(crate) fn command_assign(
-    dir: PathBuf,
+    ws: &Workspace,
     target: Option<String>,
     task_id: TaskId,
     remote: Option<String>,
 ) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
     let target = match target {
         Some(t) => t,
-        None => pick_assign_target(&ws)?,
+        None => pick_assign_target(ws)?,
     };
     let (key, stable) = ws.assign_to_queue(
-        task_id.resolve(&dir, &ws, TaskPickScope::ActiveQueue)?,
+        task_id.resolve(ws.dir(), ws, TaskPickScope::ActiveQueue)?,
         &target,
     )?;
     println!("Assigned to {target} as {key}");
-    auto_push_refs(&ws, remote, ws.refs_for_assign_out(&target, &stable)?)?;
+    auto_push_refs(ws, remote, ws.refs_for_assign_out(&target, &stable)?)?;
     Ok(())
 }
 
@@ -680,22 +662,20 @@ fn pick_assign_target(ws: &Workspace) -> Result<String> {
         .ok_or_else(|| errors::Error::Parse("No queue selected".into()))
 }
 
-pub(crate) fn command_pull(dir: PathBuf, source: String, task_id: TaskId) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
+pub(crate) fn command_pull(ws: &Workspace, source: String, task_id: TaskId) -> Result<()> {
     // For pull, the task id is interpreted in the source queue's namespace
     // mapping context. Simplification: require the caller to use -T <stable>
     // form via human id in active namespace. For v1 we just resolve in
     // active namespace; sharing first lets the user reference foreign tasks.
     let identifier =
-        task_id.resolve_or_pick(&dir, &ws, TaskPickScope::Queue(source.clone()), false)?;
+        task_id.resolve_or_pick(ws.dir(), ws, TaskPickScope::Queue(source.clone()), false)?;
     let id = ws.pull_from_queue(&source, identifier)?;
     println!("Pulled {id}");
     Ok(())
 }
 
-pub(crate) fn command_inbox(dir: PathBuf, remote: Option<String>, headers: bool) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
-    if let Some(r) = effective_remote(&ws, remote)? {
+pub(crate) fn command_inbox(ws: &Workspace, remote: Option<String>, headers: bool) -> Result<()> {
+    if let Some(r) = effective_remote(ws, remote)? {
         let refs = ws.refs_for_inbox_pull()?;
         let _ = ws.git_fetch_refs(&r, &refs);
     }
@@ -726,12 +706,11 @@ fn pick_inbox_key(ws: &Workspace, key: Option<String>) -> Result<String> {
 }
 
 pub(crate) fn command_accept(
-    dir: PathBuf,
+    ws: &Workspace,
     key: Option<String>,
     task_id: TaskId,
     remote: Option<String>,
 ) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
     if !task_id.is_empty() {
         if key.is_some() {
             return Err(errors::Error::Parse(
@@ -739,25 +718,24 @@ pub(crate) fn command_accept(
             ));
         }
         let (id, stable) =
-            ws.accept_unassigned(task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?)?;
+            ws.accept_unassigned(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
         println!("Accepted {id}");
-        auto_push_refs(&ws, remote, ws.refs_for_accept_unassigned(&stable)?)?;
+        auto_push_refs(ws, remote, ws.refs_for_accept_unassigned(&stable)?)?;
         return Ok(());
     }
-    let key = pick_inbox_key(&ws, key)?;
+    let key = pick_inbox_key(ws, key)?;
     let id = ws.accept_inbox(&key)?;
     println!("Accepted as {id}");
-    auto_push_refs(&ws, remote, ws.refs_for_accept_inbox()?)?;
+    auto_push_refs(ws, remote, ws.refs_for_accept_inbox()?)?;
     Ok(())
 }
 
 pub(crate) fn command_reject(
-    dir: PathBuf,
+    ws: &Workspace,
     key: Option<String>,
     remote: Option<String>,
 ) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
-    let key = pick_inbox_key(&ws, key)?;
+    let key = pick_inbox_key(ws, key)?;
     ws.reject_inbox(&key)?;
     let source = key.rsplit_once('-').map(|(s, _)| s.to_string());
     match &source {
@@ -765,19 +743,18 @@ pub(crate) fn command_reject(
         None => println!("Rejected {key}"),
     }
     if let Some(src) = source {
-        auto_push_refs(&ws, remote, ws.refs_for_reject_inbox(&src)?)?;
+        auto_push_refs(ws, remote, ws.refs_for_reject_inbox(&src)?)?;
     }
     Ok(())
 }
 
 pub(crate) fn command_export(
-    dir: PathBuf,
+    ws: &Workspace,
     ids: Vec<Id>,
     where_: Option<String>,
     all: bool,
     bind: bool,
 ) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
     let mut identifiers: Vec<TaskIdentifier> = ids.into_iter().map(Into::into).collect();
     if all {
         for entry in ws.list_namespace_tasks(&ws.namespace()?)? {
@@ -795,8 +772,8 @@ pub(crate) fn command_export(
     if identifiers.is_empty() {
         // Interactive fallback: fzf single-pick.
         identifiers.push(TaskId::default().resolve_or_pick(
-            &dir,
-            &ws,
+            ws.dir(),
+            ws,
             TaskPickScope::Namespace,
             false,
         )?);
@@ -809,8 +786,7 @@ pub(crate) fn command_export(
     Ok(())
 }
 
-pub(crate) fn command_import(dir: PathBuf, bind: bool) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
+pub(crate) fn command_import(ws: &Workspace, bind: bool) -> Result<()> {
     let mut buf = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
     let outcomes = ws.import_task(&buf, bind)?;
@@ -828,11 +804,10 @@ pub(crate) fn command_import(dir: PathBuf, bind: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn command_log(dir: PathBuf, target: LogTarget) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
+pub(crate) fn command_log(ws: &Workspace, target: LogTarget) -> Result<()> {
     let commits = match target {
         LogTarget::Task { task_id } => {
-            ws.log_task(task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?)?
+            ws.log_task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?
         }
         LogTarget::Namespace { name } => {
             let target = match name {
@@ -856,11 +831,10 @@ pub(crate) fn command_log(dir: PathBuf, target: LogTarget) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn command_prop(dir: PathBuf, action: PropAction, headers: bool) -> Result<()> {
-    let ws = Workspace::from_path(dir.clone())?;
+pub(crate) fn command_prop(ws: &Workspace, action: PropAction, headers: bool) -> Result<()> {
     match action {
         PropAction::List { task_id } => {
-            let task = ws.task(task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?)?;
+            let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
             if headers && !task.attributes.is_empty() {
                 print_header(&["key", "value"]);
             }
@@ -875,7 +849,7 @@ pub(crate) fn command_prop(dir: PathBuf, action: PropAction, headers: bool) -> R
             }
         }
         PropAction::Get { task_id, key } => {
-            let task = ws.task(task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?)?;
+            let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
             let values = task.attributes.get(&key).ok_or_else(|| {
                 errors::Error::Parse(format!("Task {} has no property '{key}'", task.id))
             })?;
@@ -886,7 +860,7 @@ pub(crate) fn command_prop(dir: PathBuf, action: PropAction, headers: bool) -> R
             key,
             value,
         } => ws.add_property_value(
-            task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?,
+            task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?,
             &key,
             &value,
         )?,
@@ -895,7 +869,7 @@ pub(crate) fn command_prop(dir: PathBuf, action: PropAction, headers: bool) -> R
             key,
             values,
         } => ws.set_property(
-            task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?,
+            task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?,
             &key,
             values,
         )?,
@@ -904,12 +878,12 @@ pub(crate) fn command_prop(dir: PathBuf, action: PropAction, headers: bool) -> R
             key,
             value,
         } => ws.unset_property(
-            task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?,
+            task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?,
             &key,
             value.as_deref(),
         )?,
         PropAction::Keys { task_id } => {
-            let task = ws.task(task_id.resolve(&dir, &ws, TaskPickScope::Namespace)?)?;
+            let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
             if headers && !task.attributes.is_empty() {
                 print_header(&["key"]);
             }
@@ -962,11 +936,10 @@ fn print_lines<I: std::fmt::Display>(items: impl IntoIterator<Item = I>) {
 }
 
 pub(crate) fn command_namespace(
-    dir: PathBuf,
+    ws: &Workspace,
     action: NamespaceAction,
     headers: bool,
 ) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
     match action {
         NamespaceAction::List { head } => {
             let namespaces = ws.list_namespaces()?;
@@ -993,7 +966,7 @@ pub(crate) fn command_namespace(
                 println!("{name}");
             }
         }
-        NamespaceAction::Switch { name } => return resolve_and_switch_namespace(&ws, name),
+        NamespaceAction::Switch { name } => return resolve_and_switch_namespace(ws, name),
         NamespaceAction::Tasks { body, name } => {
             let target = match name {
                 Some(name) => name,
@@ -1031,8 +1004,7 @@ pub(crate) fn command_namespace(
     Ok(())
 }
 
-pub(crate) fn command_remote(dir: PathBuf, action: RemoteAction) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
+pub(crate) fn command_remote(ws: &Workspace, action: RemoteAction) -> Result<()> {
     match action {
         RemoteAction::Default => println!("{}", ws.default_remote()?),
         RemoteAction::SetDefault { name } => {
@@ -1043,8 +1015,7 @@ pub(crate) fn command_remote(dir: PathBuf, action: RemoteAction) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn command_queue(dir: PathBuf, action: QueueAction, headers: bool) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
+pub(crate) fn command_queue(ws: &Workspace, action: QueueAction, headers: bool) -> Result<()> {
     match action {
         QueueAction::List => {
             let queues = ws.list_queues()?;
@@ -1072,12 +1043,12 @@ pub(crate) fn command_queue(dir: PathBuf, action: QueueAction, headers: bool) ->
             }
             if deleted
                 && let Some(remote_arg) = remote
-                && let Some(r) = effective_remote(&ws, Some(remote_arg))?
+                && let Some(r) = effective_remote(ws, Some(remote_arg))?
             {
                 ws.git_delete_queue(&r, &name)?;
             }
         }
-        QueueAction::Switch { name } => return resolve_and_switch_queue(&ws, name),
+        QueueAction::Switch { name } => return resolve_and_switch_queue(ws, name),
     }
     Ok(())
 }
@@ -1188,8 +1159,7 @@ fn read_hook_script(file: Option<String>, initial: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn command_hook(dir: PathBuf, action: HookAction, headers: bool) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
+pub(crate) fn command_hook(ws: &Workspace, action: HookAction, headers: bool) -> Result<()> {
     match action {
         HookAction::List => {
             let entries = ws.list_hooks()?;
@@ -1270,6 +1240,28 @@ mod tests {
     fn picker_marks_current_and_appends_sentinel() {
         let entries = picker_entries(&["alpha".to_string(), "tsk".to_string()], "tsk");
         assert_eq!(entries, vec!["  alpha", "* tsk", "<new>"]);
+    }
+
+    #[test]
+    fn preview_keeps_original_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let original = dir.path().join("nested 'directory");
+        std::fs::create_dir(&original).unwrap();
+        let ws = Workspace::configured(
+            original.clone(),
+            Some("selected".into()),
+            hooks::HookPolicy::Skip,
+        )
+        .unwrap();
+        assert_eq!(ws.dir(), original);
+        let args = task_search_args(ws.dir(), false, false).unwrap();
+        let preview =
+            args.windows(2).find(|pair| pair[0] == "--preview").unwrap()[1].to_string_lossy();
+        assert!(preview.contains(&format!(
+            "-C {} show",
+            shell_quote(&original.to_string_lossy())
+        )));
     }
 
     #[test]

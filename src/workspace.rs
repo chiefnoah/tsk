@@ -18,24 +18,6 @@ use git2::{Remote, Repository};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-/// Process-wide override for the active queue, set once by the CLI's
-/// `-q/--queue` flag. When `Some`, `Workspace::queue()` returns this
-/// value instead of reading `<git-dir>/tsk/queue`.
-static QUEUE_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
-
-/// Process-wide hook bypass flag set by the CLI's `--no-hooks` flag.
-static HOOKS_BYPASS: AtomicBool = AtomicBool::new(false);
-
-pub fn set_queue_override(q: Option<String>) {
-    let _ = QUEUE_OVERRIDE.set(q);
-}
-
-pub fn set_hook_policy(policy: HookPolicy) {
-    HOOKS_BYPASS.store(policy == HookPolicy::Skip, Ordering::Relaxed);
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueueEnd {
@@ -194,6 +176,9 @@ pub struct Workspace {
     pub path: PathBuf,
     /// The enclosing git repo's `.git` directory.
     pub git_dir: PathBuf,
+    /// Keep the invocation directory for picker preview subprocesses.
+    dir: PathBuf,
+    queue_override: Option<String>,
     hook_policy: HookPolicy,
 }
 
@@ -218,23 +203,32 @@ impl Workspace {
     }
 
     pub fn from_path(path: PathBuf) -> Result<Self> {
+        Self::configured(path, None, HookPolicy::Run)
+    }
+
+    pub(crate) fn configured(
+        path: PathBuf,
+        queue_override: Option<String>,
+        hook_policy: HookPolicy,
+    ) -> Result<Self> {
         let git_dir = find_git_dir(&path).ok_or(Error::Uninitialized)?;
         let state_dir = git_dir.join(STATE_DIR);
         if !state_dir.exists() {
             // Auto-bootstrap so `git tsk <anything>` works without an
             // explicit init step.
-            Self::init(path)?;
+            Self::init(path.clone())?;
         }
-        let hook_policy = if HOOKS_BYPASS.load(Ordering::Relaxed) {
-            HookPolicy::Skip
-        } else {
-            HookPolicy::Run
-        };
         Ok(Self {
             path: state_dir,
             git_dir,
+            dir: path,
+            queue_override,
             hook_policy,
         })
+    }
+
+    pub(crate) fn dir(&self) -> &std::path::Path {
+        &self.dir
     }
 
     fn repo(&self) -> Result<Repository> {
@@ -256,7 +250,7 @@ impl Workspace {
     }
 
     pub fn queue(&self) -> Result<String> {
-        if let Some(Some(q)) = QUEUE_OVERRIDE.get() {
+        if let Some(q) = &self.queue_override {
             queue::validate_name(q)?;
             return Ok(q.clone());
         }

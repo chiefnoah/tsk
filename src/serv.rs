@@ -39,11 +39,10 @@ struct ServeCli {
 pub fn run() -> Result<()> {
     let cli = ServeCli::parse();
     let dir = cli.dir.unwrap_or(std::env::current_dir()?);
-    serve(dir, cli.args)
+    serve(Workspace::from_path(dir)?, cli.args)
 }
 
-pub fn serve(dir: PathBuf, args: ServeArgs) -> Result<()> {
-    let ws = Workspace::from_path(dir)?;
+pub fn serve(ws: Workspace, args: ServeArgs) -> Result<()> {
     let bind = format!("{}:{}", args.host, args.port);
     let listener = TcpListener::bind(&bind)?;
     eprintln!("Serving tsk read-only browser at http://{bind}/");
@@ -1319,6 +1318,24 @@ mod tests {
             render_markdown(&ws, &repo, "`[[jira-1]]`").unwrap(),
             "<p><code>[[jira-1]]</code></p>\n"
         );
+    }
+
+    #[test]
+    fn root_uses_workspace_queue() {
+        let (dir, default) = fresh_workspace();
+        let selected = Workspace::configured(
+            dir.path().to_path_buf(),
+            Some("selected".into()),
+            crate::hooks::HookPolicy::Run,
+        )
+        .unwrap();
+
+        for (ws, queue) in [(&selected, "selected"), (&default, "tsk")] {
+            let Rendered::Redirect(location) = render_path(ws, "/").unwrap() else {
+                panic!("expected queue redirect");
+            };
+            assert_eq!(location, format!("/queues/{queue}"));
+        }
     }
 
     fn create_git_commit(dir: &std::path::Path, message: &str) -> String {

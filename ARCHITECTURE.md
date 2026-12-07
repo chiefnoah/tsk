@@ -98,9 +98,9 @@ That path can be a linked-worktree Git directory, not a literal `.git` directory
 | `refs/tsk-fetched/<remote>/*` | Local fetched snapshots for reconciliation and remote queue-deletion detection |
 
 Neither selectors nor approvals travel with `refs/tsk/*`.
-The queue override uses a process-wide `OnceLock`.
-CLI hook bypass uses a process-wide flag that each new workspace captures.
-These entry points do not provide independent contexts for repeated embedded CLI calls.
+Each invocation passes its queue override and hook policy to its workspace.
+One invocation cannot change the defaults for a later invocation in the same process.
+An MCP child receives the server queue. Its own CLI arguments determine its hook policy.
 
 ## Lifecycle, links, and derived data
 
