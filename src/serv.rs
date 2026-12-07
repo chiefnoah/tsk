@@ -1,7 +1,8 @@
 use crate::errors::Result;
+use crate::id::Id;
 use crate::object::{self, StableId};
 use crate::presentation::format_unix;
-use crate::workspace::{CLOSED_ON_KEY, Id, LogCommit, Workspace};
+use crate::workspace::{CLOSED_ON_KEY, LogCommit, Workspace};
 use crate::{namespace, queue};
 use clap::{Args, Parser};
 use git2::{Oid, Patch, Repository};

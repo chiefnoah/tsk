@@ -1,9 +1,9 @@
 use crate::errors::Result;
+use crate::id::Id;
 use crate::namespace;
 use crate::object::{self, StableId, Task};
 use crate::properties;
 use crate::task::{self, ParsedLink};
-use crate::workspace::Id;
 use git2::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 

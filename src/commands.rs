@@ -1,8 +1,9 @@
 use crate::errors::{self, Result};
 use crate::hooks::{self, HookId};
+use crate::id::Id;
 use crate::parse_id;
 use crate::presentation::format_unix;
-use crate::workspace::{self, Id, InboxItem, LogCommit, QueueEnd, TaskIdentifier, Workspace};
+use crate::workspace::{self, InboxItem, LogCommit, QueueEnd, TaskIdentifier, Workspace};
 use crate::{
     HookAction, LogTarget, NamespaceAction, PropAction, QueueAction, RemoteAction, TaskId,
     TaskPickScope, Title,

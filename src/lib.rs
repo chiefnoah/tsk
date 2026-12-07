@@ -2,6 +2,7 @@ mod commands;
 pub mod errors;
 mod fzf;
 mod hooks;
+mod id;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod merge;
@@ -20,11 +21,12 @@ mod workspace;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use errors::Result;
+use id::Id;
 use std::env::current_dir;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::str::FromStr as _;
-use workspace::{Id, TaskIdentifier, Workspace};
+use workspace::{TaskIdentifier, Workspace};
 
 fn default_dir() -> Result<PathBuf> {
     Ok(current_dir()?)

@@ -3,7 +3,7 @@
 use std::{collections::HashSet, str::FromStr};
 use url::Url;
 
-use crate::workspace::Id;
+use crate::id::Id;
 use colored::Colorize;
 
 /// Returns true if the character is a word boundary (whitespace or punctuation)

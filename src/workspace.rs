@@ -10,6 +10,7 @@ use crate::hooks::{
     self, HookEntry, HookId, HookPhase, HookPolicy, IndexContext, IndexOp, PropContext, PropOp,
     RefSnapshot,
 };
+use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
 use crate::patch;
 use crate::{merge, namespace, properties, queue, references};
@@ -17,7 +18,6 @@ use git2::{Remote, Repository};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -80,35 +80,6 @@ pub const CLOSED_ON_KEY: &str = "closed-on";
 /// by the enclosing repo (the `.git/` directory is by definition not in the
 /// working tree). Each clone gets its own active namespace + queue.
 const STATE_DIR: &str = "tsk";
-
-/// A human-readable task identifier (`tsk-N`). Always namespace-scoped: the
-/// integer N has no meaning without the namespace it was minted in.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub struct Id(pub u32);
-
-impl FromStr for Id {
-    type Err = Error;
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        let upper = s.to_uppercase();
-        let s = upper
-            .trim()
-            .strip_prefix("TSK-")
-            .ok_or(Self::Err::Parse(format!("expected tsk- prefix. Got {s}")))?;
-        Ok(Self(s.parse()?))
-    }
-}
-
-impl Display for Id {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "tsk-{}", self.0)
-    }
-}
-
-impl From<u32> for Id {
-    fn from(v: u32) -> Self {
-        Id(v)
-    }
-}
 
 fn prune_orphan_queue_entries(repo: &Repository, message: &str) -> Result<QueuePruneReport> {
     let mut report = QueuePruneReport::default();

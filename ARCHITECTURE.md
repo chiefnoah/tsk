@@ -56,6 +56,7 @@ workspace.rs -> object, namespace, queue, properties
 - `src/merge.rs` owns data-aware reconciliation. `src/patch.rs` owns offline transfer.
 - `src/hooks.rs` owns hook trees, approvals, execution context, and ref snapshots.
 - `src/task.rs` parses terminal markup and links. `src/fzf.rs` wraps the external picker.
+- `src/id.rs` owns the namespace-scoped `tsk-N` type. The domain boundary test compiles the text parser without workspace or storage.
 - `src/serv.rs` owns HTML, Markdown, routes, and direct read-side Git inspection.
 
 This is a responsibility map, not a strict dependency ladder.
