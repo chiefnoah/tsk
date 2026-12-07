@@ -88,6 +88,67 @@ fn checked_tsk(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
     output
 }
 
+#[test]
+fn queued_content_and_pre_hook() {
+    // Each CLI process owns its script writes and execs, outside multithreaded libtest.
+    for op in ["push", "append"] {
+        for (body, expected) in [
+            ("", "title"),
+            (" \t\n", "title\n\n"),
+            (" \n body text \t\n", "title\n\nbody text"),
+            (" \n needs [> child <] \t\n", "title\n\nneeds [> child <]"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            init_git_repo(tmp.path());
+            let script = r#"#!/bin/sh
+set -e
+[ -e "$TSK_ROOT/pre-content" ] && exit 0
+cat > "$TSK_ROOT/pre-content"
+printf '%s' "$TSK_STABLE_ID" > "$TSK_ROOT/pre-stable"
+"#;
+            checked_tsk(
+                tmp.path(),
+                &["hook", "create", &format!("pre/index/{op}"), "-f", "-"],
+                Some(script),
+            );
+            // Explicit -b preserves the empty/whitespace body distinction at the CLI boundary.
+            checked_tsk(tmp.path(), &[op, "-b", body, "--", " \t title \n"], None);
+            let repo = git2::Repository::open(tmp.path()).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(repo.path().join("pre-content")).unwrap(),
+                expected
+            );
+            let birth = repo.blob(expected.as_bytes()).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(repo.path().join("pre-stable")).unwrap(),
+                birth.to_string()
+            );
+            let stable = checked_tsk(tmp.path(), &["show", "-t", "1", "-i"], None);
+            assert_eq!(
+                String::from_utf8_lossy(&stable.stdout).trim(),
+                birth.to_string()
+            );
+            let tree = repo
+                .find_reference(&format!("refs/tsk/tasks/{birth}"))
+                .unwrap()
+                .peel_to_tree()
+                .unwrap();
+            let content = tree.get_name("content").unwrap();
+            let blob = repo.find_blob(content.id()).unwrap();
+            assert_eq!(
+                blob.content(),
+                expected.replace("[> child <]", "[[tsk-2]]").as_bytes()
+            );
+            let queue = checked_tsk(tmp.path(), &["list", "-i"], None);
+            assert!(
+                String::from_utf8_lossy(&queue.stdout)
+                    .lines()
+                    .any(|id| id == "tsk-1")
+            );
+        }
+    }
+}
+
 fn prop_payload(action: &str, old: &[&str], new: &[&str]) -> String {
     let mut payload = format!("{action}|{}|{}\n", old.len(), new.len());
     for value in old {

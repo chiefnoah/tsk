@@ -2245,8 +2245,9 @@ mod test {
     }
 
     #[test]
-    fn queued_content_and_pre_hook() {
-        for (end, op) in [(QueueEnd::Top, "push"), (QueueEnd::Bottom, "append")] {
+    fn queued_content_at_birth() {
+        // Keep raw whitespace coverage here; hook subprocess coverage lives in tests/hooks.rs.
+        for end in [QueueEnd::Top, QueueEnd::Bottom] {
             for (body, expected) in [
                 ("", "title"),
                 (" \t\n", "title\n\n"),
@@ -2254,24 +2255,9 @@ mod test {
                 (" \n needs [> child <] \t\n", "title\n\nneeds [> child <]"),
             ] {
                 let (_dir, ws) = fresh_workspace();
-                let hook = HookId::parse(&format!("pre/index/{op}")).unwrap();
-                ws.create_hook(
-                    &hook,
-                    b"#!/bin/sh\n[ -e \"$TSK_ROOT/pre-content\" ] && exit 0\ncat > \"$TSK_ROOT/pre-content\"\nprintf '%s' \"$TSK_STABLE_ID\" > \"$TSK_ROOT/pre-stable\"\n",
-                )
-                .unwrap();
-
                 let task = ws
                     .create_and_queue(" \t title \n".into(), body.into(), end)
                     .unwrap();
-                assert_eq!(
-                    std::fs::read_to_string(ws.git_dir.join("pre-content")).unwrap(),
-                    expected
-                );
-                assert_eq!(
-                    std::fs::read_to_string(ws.git_dir.join("pre-stable")).unwrap(),
-                    task.stable.0
-                );
                 let repo = ws.repo().unwrap();
                 assert_eq!(
                     task.stable.0,

@@ -801,7 +801,8 @@ mod invocation_tests {
         let ws = Workspace::from_path(dir.path().to_path_buf()).unwrap();
         let hook = hooks::HookId::index(hooks::HookPhase::Pre, hooks::IndexOp::Push);
         ws.create_hook(&hook, b"#!/bin/sh\nexit 1\n").unwrap();
-        ws.trust_hook(&hook).unwrap();
+        // Test policy reset without script execution in multithreaded libtest.
+        ws.untrust_hook(&hook).unwrap();
 
         let invoke = |args: &[&str]| {
             let cli = Cli::try_parse_from(
@@ -820,14 +821,21 @@ mod invocation_tests {
         assert_eq!(ws.queue().unwrap(), "tsk");
         assert!(ws.read_stack().unwrap().is_empty());
 
-        // A fresh workspace and a later invocation must run hooks again.
+        // A fresh workspace and a later invocation must enforce hook trust again.
         let fresh = Workspace::from_path(dir.path().to_path_buf()).unwrap();
         assert!(
             fresh
                 .create_and_queue("Blocked".into(), String::new(), workspace::QueueEnd::Top)
-                .is_err()
+                .unwrap_err()
+                .to_string()
+                .contains("not trusted")
         );
-        assert!(invoke(&["push", "Blocked"]).is_err());
+        assert!(
+            invoke(&["push", "Blocked"])
+                .unwrap_err()
+                .to_string()
+                .contains("not trusted")
+        );
         assert!(ws.read_stack().unwrap().is_empty());
     }
 }
