@@ -2,14 +2,16 @@
 bin:git-tsk -> tsk_cli
 bin:tsk -> tsk_cli
 bin:tsk-serv -> tsk_cli
-tsk_cli -> tsk_cli::commands tsk_cli::errors tsk_cli::hooks tsk_cli::id tsk_cli::mcp tsk_cli::serv tsk_cli::workspace
-tsk_cli::commands -> tsk_cli tsk_cli::errors tsk_cli::fzf tsk_cli::hooks tsk_cli::id tsk_cli::merge tsk_cli::presentation tsk_cli::task tsk_cli::workspace
+tsk_cli -> tsk_cli::cli::dispatch
+tsk_cli::cli -> tsk_cli::hooks tsk_cli::id tsk_cli::serv
+tsk_cli::cli::dispatch -> tsk_cli::cli tsk_cli::cli::mcp tsk_cli::commands tsk_cli::errors tsk_cli::hooks tsk_cli::serv tsk_cli::workspace
+tsk_cli::cli::mcp -> tsk_cli::cli tsk_cli::errors
+tsk_cli::commands -> tsk_cli::cli tsk_cli::errors tsk_cli::fzf tsk_cli::hooks tsk_cli::id tsk_cli::merge tsk_cli::presentation tsk_cli::task tsk_cli::workspace
 tsk_cli::errors ->
 tsk_cli::fzf -> tsk_cli::errors
 tsk_cli::hooks -> tsk_cli::errors tsk_cli::object tsk_cli::ref_store
 tsk_cli::id -> tsk_cli::errors
 tsk_cli::markup -> tsk_cli::task_link
-tsk_cli::mcp -> tsk_cli tsk_cli::errors
 tsk_cli::merge -> tsk_cli::errors tsk_cli::namespace tsk_cli::object tsk_cli::properties tsk_cli::queue tsk_cli::ref_store tsk_cli::references
 tsk_cli::name -> tsk_cli::errors
 tsk_cli::namespace -> tsk_cli::errors tsk_cli::name tsk_cli::object tsk_cli::ref_store

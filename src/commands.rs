@@ -1,17 +1,16 @@
+use crate::cli::{
+    HookAction, LogTarget, NamespaceAction, PropAction, QueueAction, RemoteAction, TaskId, Title,
+    parse_id,
+};
 use crate::errors::{self, Result};
 use crate::hooks::{self, HookId};
 use crate::id::Id;
-use crate::parse_id;
 use crate::presentation::format_unix;
 use crate::workspace::{self, InboxItem, LogCommit, QueueEnd, TaskIdentifier, Workspace};
-use crate::{
-    HookAction, LogTarget, NamespaceAction, PropAction, QueueAction, RemoteAction, TaskId,
-    TaskPickScope, Title,
-};
 use crate::{fzf, merge, task};
 use edit::edit as open_editor;
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, Stdio, exit};
 
 pub(crate) fn clean(ws: &Workspace) -> Result<()> {
@@ -308,7 +307,98 @@ fn task_search_args(dir: &std::path::Path, body: bool, multi: bool) -> Result<Ve
     Ok(args)
 }
 
-pub(crate) fn select_task_ids(
+enum TaskPickScope {
+    Namespace,
+    ActiveQueue,
+    Queue(String),
+}
+
+impl TaskId {
+    /// True when the user passed none of `-t`, `-T`, `-r`, `-f`, or `-F`.
+    /// Commands with fuzzy default behavior use this to decide whether to
+    /// prompt; commands that prefer "top of stack" treat this as `Relative(0)`.
+    fn is_empty(&self) -> bool {
+        !self.has_id_selector() && !self.is_fuzzy()
+    }
+
+    fn resolve(
+        self,
+        dir: &std::path::Path,
+        ws: &Workspace,
+        scope: TaskPickScope,
+    ) -> Result<TaskIdentifier> {
+        self.resolve_inner(dir, ws, scope, false, false)
+    }
+
+    fn resolve_or_pick(
+        self,
+        dir: &std::path::Path,
+        ws: &Workspace,
+        scope: TaskPickScope,
+        body: bool,
+    ) -> Result<TaskIdentifier> {
+        self.resolve_inner(dir, ws, scope, body, true)
+    }
+
+    fn resolve_inner(
+        self,
+        dir: &std::path::Path,
+        ws: &Workspace,
+        scope: TaskPickScope,
+        default_body: bool,
+        pick_when_empty: bool,
+    ) -> Result<TaskIdentifier> {
+        if self.has_id_selector() {
+            return Ok(self.into());
+        }
+        if !self.is_fuzzy() && !pick_when_empty {
+            return Ok(TaskIdentifier::Relative(0));
+        }
+        if !task_picker_allowed() {
+            return Err(errors::Error::Parse(
+                "task selection requires an interactive terminal".into(),
+            ));
+        }
+        let entries = match scope {
+            TaskPickScope::Namespace => ws.list_namespace_tasks(&ws.namespace()?)?,
+            TaskPickScope::ActiveQueue => ws.read_stack()?,
+            TaskPickScope::Queue(queue) => ws.read_queue_stack(&queue)?,
+        };
+        if entries.is_empty() {
+            return Err(errors::Error::NoTasks);
+        }
+        let include_body = self.fuzzy_body || (pick_when_empty && default_body);
+        let id = select_task_ids(dir, ws, entries, include_body, false)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| errors::Error::Parse("No task selected".into()))?;
+        Ok(TaskIdentifier::Id(id))
+    }
+
+    fn has_id_selector(&self) -> bool {
+        self.id.is_some() || self.tsk_id.is_some() || self.relative_id.is_some()
+    }
+
+    fn is_fuzzy(&self) -> bool {
+        self.fuzzy || self.fuzzy_body
+    }
+}
+
+fn task_picker_allowed() -> bool {
+    io::stdin().is_terminal() || std::env::var_os("TSK_TEST_ALLOW_FZF").is_some()
+}
+
+impl From<TaskId> for TaskIdentifier {
+    fn from(v: TaskId) -> Self {
+        if let Some(id) = v.id.map(Id::from).or(v.tsk_id) {
+            TaskIdentifier::Id(id)
+        } else {
+            TaskIdentifier::Relative(v.relative_id.unwrap_or(0))
+        }
+    }
+}
+
+fn select_task_ids(
     dir: &std::path::Path,
     ws: &Workspace,
     entries: Vec<workspace::TaskRow>,

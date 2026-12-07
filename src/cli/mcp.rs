@@ -1,5 +1,5 @@
+use super::{Cli, parse_id};
 use crate::errors::{Error, Result};
-use crate::{Cli, parse_id};
 use clap::{CommandFactory, Parser};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,

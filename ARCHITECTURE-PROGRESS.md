@@ -44,6 +44,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-149 | `workspace/task_queries.rs` owns stack, namespace, and open-task listings. | Against `8b92862`, 483 ordinary comparisons and 477 missing-data, corruption, and selector comparisons matched for output and exit status. No refs changed. |
 | tsk-150 | `workspace/task_edit.rs` owns the save workflow. Creation uses the same write path for updates to existing task refs. | Against `c6be92b`, 267 checkpoints matched for task histories, property indices, and backlinks. Ten fault-and-retry cases matched for partial writes. |
 | tsk-152 | Generated a graph of 44 source modules and 183 local edges. Corrected the CLI and page-query dependencies in the responsibility map. | CI checks graph drift and compiles seven storage modules without dispatch. In disposable copies, the library compiled with forbidden imports; the boundary check rejected them. |
+| tsk-153 | The command handlers, MCP adapter, and dispatcher import one Clap schema. Interactive task selection belongs to the handlers. | Against `da7987f`, 1,192 help, completion, and parse comparisons matched. All 38 MCP tool definitions and 20 protocol responses matched. |
 
 ## Scope of review
 
@@ -120,6 +121,7 @@ After tsk-148, 269 tests passed with default features and 263 without them. Both
 After tsk-149, 270 tests passed with default features and 264 without them. Both configurations passed strict Clippy.
 After tsk-150, 271 tests passed with default features and 265 without them. Both configurations passed strict Clippy.
 After tsk-152, 272 tests passed with default features and 266 without them. Both configurations passed strict Clippy and the storage boundary check.
+After tsk-153, 273 tests passed with default features and 267 without them. Both configurations passed strict Clippy and the CLI import-direction test.
 
 Compared with binaries built from `b8b10b1`:
 
@@ -140,3 +142,4 @@ Compared with binaries built from `b8b10b1`:
 - **tsk-130:** A closed output pipe can produce a panic. Specify silent success or a pipe-related exit status before changing the CLI output path.
 - **tsk-137:** For `before [[tsk-1]](https://example.org) after`, `fd0d8cd` stores no reference with color disabled and `[[tsk-1]]` with color forced. Choose one persistence rule before removing the compatibility check.
 - **tsk-151:** If backlink removal fails after the source commit, repeating the edit can leave the old backlink intact. `clean` repairs it. Both versions exhibited this behavior.
+- **tsk-154:** Define typed inputs and results for MCP tools and a migration path for clients that pass CLI arguments.

@@ -3,19 +3,19 @@
 `tsk` stores task state in Git objects and `refs/tsk/*` inside an enclosing repository.
 It does not store task files in the worktree.
 Local selectors and hook approvals remain outside the shared refs.
-The command reference lives in `src/lib.rs` and `tsk --help`.
+The command reference lives in `src/cli.rs` and `tsk --help`.
 `readme`, `AGENTS.md`, and `SKILL.md` serve users and agents.
 
 ## Public surfaces
 
 | Surface | Contract and implementation |
 | --- | --- |
-| `tsk`, `git tsk` | `src/bin/tsk.rs` and `src/bin/git-tsk.rs` call the same `tsk_cli::run()`. Clap definitions and dispatch live in `src/lib.rs`. |
+| `tsk`, `git tsk` | Both binaries call `tsk_cli::run()`. `src/cli.rs` defines the Clap schema; `src/cli/dispatch.rs` dispatches the parsed command. |
 | CLI operations | Tasks, lifecycle, queue order, namespaces, properties, assignments, inboxes, history, hooks, repair, Git sync, and offline transfer. `src/commands.rs` owns command behavior and output. |
 | Invocation context | `-C` / `TSK_ROOT` selects a repository location. Global `-q` overrides the active queue. `--headers` adds table headers. |
 | Generated guidance | `completion` uses the Clap command model. `skill` emits the compiled-in `SKILL.md`. |
 | HTTP | `tsk serv` and `tsk-serv` use `src/serv.rs`. The default address is `127.0.0.1:7935`. |
-| MCP | Default Cargo feature `mcp` adds `tsk mcp`. `src/mcp.rs` serves tools over stdio. |
+| MCP | Default Cargo feature `mcp` adds `tsk mcp`. `src/cli/mcp.rs` serves tools over stdio. |
 | Rust library | `src/lib.rs` exports `run()`, `run_serv()`, and `errors`. Storage modules and `Workspace` are private modules, not an external domain API. |
 | Deployment | `flake.nix` exports the package, development environment, and modules. `module.nix` configures `services.tsk-serv`. `nix/home-manager/tsk.nix` installs `programs.tsk` and optional agent guidance. |
 
@@ -47,16 +47,15 @@ The generator follows module declarations from the library and binaries. It incl
 Each edge points to the module named in a `use`, reexport, or explicit code path.
 It does not expand macros, trace aliases to their definitions, or infer method calls and subprocess invocations.
 
-Two groups have paths in both directions in the source graph:
-
-- `lib`, `commands`, and `mcp`: the root dispatches commands, while both adapters import the root CLI schema.
-- `workspace`, `dependencies`, `inbox`, and `repair`: the parent reexports child types, and the children import parent types or constants.
+Dispatch, command handlers, and MCP import the schema directly. The schema has no import path back to those consumers.
+One group still has paths in both directions: `workspace`, `dependencies`, `inbox`, and `repair`. The parent reexports child types; the children import parent types or constants.
 
 ```text
-tsk, git-tsk -> lib (Clap, dispatch) -> commands, hooks, id, workspace, serv, mcp
-tsk-serv     -> lib -> serv
-mcp          -> Clap model, child CLI
-commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
+tsk, git-tsk -> lib -> cli::dispatch -> cli (Clap schema), commands, hooks, workspace, serv, cli::mcp
+tsk-serv     -> lib -> cli::dispatch -> serv
+cli          -> hooks (help text), id, serv (ServeArgs)
+cli::mcp     -> cli, child CLI
+commands     -> cli, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
 workspace    -> commit, creation, dependencies, hook_admin, inbox, lifecycle, namespace_page, offline_transfer, property_mutation, property_page, queue_order, queue_page, task_edit, task_page, task_queries, repair, sync, hooks, namespace, object, properties, queue, id
 creation     -> dependencies, hooks, id, namespace, object, properties, queue, references, task_edit
@@ -123,7 +122,7 @@ object       -> propvalue, ref_store
 - `src/serv.rs` owns HTML, Markdown, and routes. For commit pages it escapes metadata and renders one file change at a time.
 
 The responsibility map omits shared `errors` imports and external Rust crates.
-The CLI handlers and MCP refer back to the Clap schema in `lib.rs`. Storage and domain code do not depend on dispatch.
+`commands` owns interactive task selection. MCP uses the Clap schema for tool descriptions and argument validation. Storage and domain code do not depend on dispatch.
 Storage modules use `git2` directly.
 Browser routes read repository data through workspace queries. The renderer uses stable IDs and property names but has no Git handle.
 Workspace sync uses the external `git` executable for transport.
@@ -134,7 +133,7 @@ New task mutations belong in workspace orchestration, not in HTTP or MCP.
 
 CI compiles `hooks`, `namespace`, `object`, `patch`, `properties`, `queue`, and `ref_store` with only their local support modules: `errors`, `name`, and `propvalue`.
 The fixture in `tests/architecture/storage_boundary.rs` has no CLI schema, dispatch module, or workspace.
-A storage reference to `crate::commands` or a root CLI type such as `crate::Cli` fails name resolution.
+A storage reference to `crate::commands` or `crate::cli` fails name resolution.
 The example target compiles production code with MCP on and off. It does not run the storage tests twice.
 
 ```sh
