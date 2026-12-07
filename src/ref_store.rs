@@ -1,9 +1,128 @@
 //! Shared Git ref storage mechanics.
 
-use crate::errors::Result;
-use git2::{Oid, Repository, Signature};
+use crate::errors::{Error, Result};
+use git2::{ErrorCode, Oid, Repository, Signature, Transaction};
 
 pub(crate) const BACKLINK_REPAIR_PREFIX: &str = "refs/tsk-local/backlink-removals/";
+
+/// Change one blob in the tree at an observed direct ref. Preserve all other entries.
+pub(crate) struct EntryEdit {
+    name: String,
+    tip: Option<Oid>,
+    next: Option<Oid>,
+}
+
+pub(crate) enum EmptyTree {
+    Keep,
+    DeleteRef,
+}
+
+fn direct_tip(repo: &Repository, name: &str) -> Result<Option<Oid>> {
+    match repo.find_reference(name) {
+        Ok(r) => r
+            .target()
+            .map(Some)
+            .ok_or_else(|| Error::Parse(format!("expected direct ref {name}"))),
+        Err(e) if e.code() == ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl EntryEdit {
+    pub(crate) fn observe(repo: &Repository, name: String) -> Result<Self> {
+        let tip = direct_tip(repo, &name)?;
+        Ok(Self {
+            name,
+            tip,
+            next: tip,
+        })
+    }
+
+    pub(crate) fn tip(&self) -> Option<Oid> {
+        self.tip
+    }
+
+    pub(crate) fn entry(&self, repo: &Repository, key: &str) -> Result<Option<Oid>> {
+        let Some(tip) = self.tip else {
+            return Ok(None);
+        };
+        let tree = repo.find_commit(tip)?.tree()?;
+        Ok(tree.get_name(key).map(|entry| entry.id()))
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        repo: &Repository,
+        key: &str,
+        blob: Option<Oid>,
+        message: &str,
+        empty: EmptyTree,
+    ) -> Result<()> {
+        let parent = self.tip.map(|oid| repo.find_commit(oid)).transpose()?;
+        let tree = parent.as_ref().map(|p| p.tree()).transpose()?;
+        let mut builder = repo.treebuilder(tree.as_ref())?;
+        if builder.get(key)?.map(|entry| entry.id()) == blob {
+            if builder.is_empty() && matches!(empty, EmptyTree::DeleteRef) {
+                self.next = None;
+            }
+            return Ok(());
+        }
+        if let Some(blob) = blob {
+            builder.insert(key, blob, 0o100644)?;
+        } else {
+            builder.remove(key)?;
+        }
+        if builder.is_empty() && matches!(empty, EmptyTree::DeleteRef) {
+            self.next = None;
+        } else {
+            let sig = signature(repo);
+            let parents: Vec<_> = parent.iter().collect();
+            self.next = Some(repo.commit(
+                None,
+                &sig,
+                &sig,
+                message,
+                &repo.find_tree(builder.write()?)?,
+                &parents,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn changed(&self) -> bool {
+        self.tip != self.next
+    }
+
+    pub(crate) fn lock(&self, repo: &Repository, tx: &mut Transaction<'_>) -> Result<()> {
+        tx.lock_ref(&self.name).map_err(|e| {
+            if e.code() == ErrorCode::Locked {
+                Error::Parse(format!(
+                    "backlink conflict: {} locked; retry ({e})",
+                    self.name
+                ))
+            } else {
+                e.into()
+            }
+        })?;
+        if direct_tip(repo, &self.name)? != self.tip {
+            return Err(Error::Parse(format!(
+                "backlink conflict: {} changed; retry",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage(&self, tx: &mut Transaction<'_>, message: &str) -> Result<()> {
+        if self.changed() {
+            match self.next {
+                Some(oid) => tx.set_target(&self.name, oid, None, message)?,
+                None => tx.remove(&self.name)?,
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Use the local Git identity, or the existing `tsk@local` fallback.
 pub(crate) fn signature(repo: &Repository) -> Signature<'static> {

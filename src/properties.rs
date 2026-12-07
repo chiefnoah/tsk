@@ -95,6 +95,9 @@ pub fn set(
     values: &[String],
     message: &str,
 ) -> Result<()> {
+    if matches!(key, REFERENCES_KEY | REFERENCED_BY_KEY) {
+        return set_relation(repo, key, stable, values, message, None);
+    }
     let mut entries = read(repo, key)?;
     if values.is_empty() {
         entries.remove(stable);
@@ -102,6 +105,54 @@ pub fn set(
         entries.insert(stable.clone(), values.to_vec());
     }
     write_index(repo, key, &entries, message)
+}
+
+fn set_relation(
+    repo: &Repository,
+    key: &str,
+    stable: &StableId,
+    values: &[String],
+    message: &str,
+    task: Option<&ref_store::EntryEdit>,
+) -> Result<()> {
+    let mut edit = ref_store::EntryEdit::observe(repo, refname(key))?;
+    edit.prepare(
+        repo,
+        &stable.0,
+        values_blob(repo, values)?,
+        message,
+        ref_store::EmptyTree::DeleteRef,
+    )?;
+    if !edit.changed() {
+        return Ok(());
+    }
+    let mut tx = repo.transaction()?;
+    edit.lock(repo, &mut tx)?;
+    if let Some(task) = task {
+        task.lock(repo, &mut tx)?;
+    }
+    edit.stage(&mut tx, message)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn observed_values(
+    repo: &Repository,
+    task: &ref_store::EntryEdit,
+    key: &str,
+) -> Result<Vec<String>> {
+    let Some(oid) = task.entry(repo, key)? else {
+        return Ok(Vec::new());
+    };
+    let blob = repo.find_blob(oid)?;
+    Ok(propvalue::decode(blob.content()))
+}
+
+pub(crate) fn values_blob(repo: &Repository, values: &[String]) -> Result<Option<Oid>> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(repo.blob(&propvalue::encode(values))?))
 }
 
 /// Every property key currently indexed in this repo.
@@ -143,14 +194,27 @@ pub fn reindex_task(
     use std::collections::BTreeSet;
     let known: BTreeSet<String> = list_keys(repo)?.into_iter().collect();
     let current: BTreeSet<String> = properties.keys().cloned().collect();
-    // Update keys the task currently has.
-    for key in &current {
-        let values = properties.get(key).cloned().unwrap_or_default();
-        set(repo, key, stable, &values, "reindex")?;
-    }
-    // Drop the task from indices it no longer participates in.
-    for key in known.difference(&current) {
-        set(repo, key, stable, &[], "reindex-remove")?;
+    for key in current.iter().chain(known.difference(&current)) {
+        let values = properties.get(key);
+        let message = if values.is_some() {
+            "reindex"
+        } else {
+            "reindex-remove"
+        };
+        if matches!(key.as_str(), REFERENCES_KEY | REFERENCED_BY_KEY) {
+            // A backlink writer can change the task after the caller captured its properties.
+            let task = ref_store::EntryEdit::observe(repo, stable.refname())?;
+            let live = observed_values(repo, &task, key)?;
+            set_relation(repo, key, stable, &live, message, Some(&task))?;
+        } else {
+            set(
+                repo,
+                key,
+                stable,
+                values.map(Vec::as_slice).unwrap_or_default(),
+                message,
+            )?;
+        }
     }
     Ok(())
 }

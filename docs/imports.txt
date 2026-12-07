@@ -3,7 +3,8 @@ bin:git-tsk -> tsk_cli
 bin:tsk -> tsk_cli
 bin:tsk-serv -> tsk_cli
 tsk_cli -> tsk_cli::cli::dispatch
-tsk_cli::backlink_repair -> tsk_cli::errors tsk_cli::object tsk_cli::properties tsk_cli::ref_store tsk_cli::references
+tsk_cli::backlink_repair -> tsk_cli::backlinks tsk_cli::errors tsk_cli::object tsk_cli::ref_store tsk_cli::references
+tsk_cli::backlinks -> tsk_cli::errors tsk_cli::object tsk_cli::properties tsk_cli::ref_store
 tsk_cli::cli -> tsk_cli::hooks tsk_cli::id tsk_cli::serv
 tsk_cli::cli::dispatch -> tsk_cli::cli tsk_cli::cli::mcp tsk_cli::commands tsk_cli::errors tsk_cli::hooks tsk_cli::serv tsk_cli::workspace
 tsk_cli::cli::mcp -> tsk_cli::cli tsk_cli::errors
@@ -25,7 +26,7 @@ tsk_cli::properties -> tsk_cli::errors tsk_cli::object tsk_cli::propvalue tsk_cl
 tsk_cli::propvalue ->
 tsk_cli::queue -> tsk_cli::errors tsk_cli::name tsk_cli::object tsk_cli::ref_store
 tsk_cli::ref_store -> tsk_cli::errors
-tsk_cli::references -> tsk_cli::errors tsk_cli::id tsk_cli::markup tsk_cli::namespace tsk_cli::object tsk_cli::properties tsk_cli::task tsk_cli::task_link
+tsk_cli::references -> tsk_cli::backlinks tsk_cli::errors tsk_cli::id tsk_cli::markup tsk_cli::namespace tsk_cli::object tsk_cli::properties tsk_cli::task tsk_cli::task_link
 tsk_cli::serv -> tsk_cli::errors tsk_cli::id tsk_cli::object tsk_cli::page tsk_cli::presentation tsk_cli::properties tsk_cli::task_link tsk_cli::workspace tsk_cli::workspace::commit tsk_cli::workspace::task_page
 tsk_cli::task -> tsk_cli::id tsk_cli::markup tsk_cli::task_link
 tsk_cli::task_link -> tsk_cli::id tsk_cli::name

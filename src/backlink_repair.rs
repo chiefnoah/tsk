@@ -1,9 +1,10 @@
 //! Clone-local write-ahead records for backlink removals. Normal tsk sync excludes these refs.
 
+use crate::backlinks::{self, Change};
 use crate::errors::{Error, Result};
-use crate::object::{self, StableId};
+use crate::object::StableId;
+use crate::ref_store;
 use crate::references::{self, Refresh};
-use crate::{properties, ref_store};
 use git2::{ErrorCode, Oid, Repository, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -170,34 +171,11 @@ impl<'repo> Pending<'repo> {
                         "pending backlink source {spelling} changed binding"
                     )));
                 }
-                remove(repo, target, spelling)?;
+                backlinks::apply(repo, target, spelling, Change::ReplayRemoval)?;
             }
         }
         replace(repo, &self.name, Some(self.tip), None)
     }
-}
-
-fn remove(repo: &Repository, stable: &StableId, spelling: &str) -> Result<()> {
-    let mut target = object::read(repo, stable)?
-        .ok_or_else(|| Error::Parse(format!("pending backlink target {stable} is missing")))?;
-    let key = properties::REFERENCED_BY_KEY;
-    if let Some(values) = target.properties.get_mut(key) {
-        let old_len = values.len();
-        values.retain(|value| value != spelling);
-        if values.len() != old_len {
-            if values.is_empty() {
-                target.properties.remove(key);
-            }
-            object::update(repo, stable, &target, "update-backlinks")?;
-        }
-    }
-    // A failed index write can leave the task correct. Copy the task values, not the stale index.
-    let values = target
-        .properties
-        .get(key)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    properties::set(repo, key, stable, values, "repair-backlink-index")
 }
 
 fn tip(repo: &Repository, name: &str) -> Result<Option<Oid>> {

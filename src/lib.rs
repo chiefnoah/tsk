@@ -1,4 +1,5 @@
 mod backlink_repair;
+mod backlinks;
 mod cli;
 mod commands;
 pub mod errors;
