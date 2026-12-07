@@ -165,6 +165,80 @@ fn editor_completes_and_colors_unsaved_links() {
 }
 
 #[test]
+fn hover_resolves_the_link_namespace() {
+    let project = tempfile::tempdir().unwrap();
+    git2::Repository::init(project.path()).unwrap();
+    task(project.path(), &["push", "Local task"]);
+    task(project.path(), &["namespace", "switch", "review"]);
+    task(project.path(), &["push", "Review *draft*"]);
+    task(project.path(), &["drop", "-T", "tsk-1"]);
+    task(project.path(), &["namespace", "switch", "tsk"]);
+
+    let doc = json!({"uri":"untitled:hover.tsk"});
+    let hover = |id, character| {
+        request(
+            id,
+            "textDocument/hover",
+            json!({
+                "textDocument":doc, "position":{"line":1,"character":character}
+            }),
+        )
+    };
+    let replies = exchange(
+        project.path(),
+        None,
+        vec![
+            request(0, "initialize", json!({"capabilities":{}})),
+            notification("initialized", json!({})),
+            notification(
+                "textDocument/didOpen",
+                json!({"textDocument":{
+                    "uri":doc["uri"], "languageId":"tsk", "version":1, "text":"draft"
+                }}),
+            ),
+            notification(
+                "textDocument/didChange",
+                json!({
+                    "textDocument":{"uri":doc["uri"],"version":2},
+                    "contentChanges":[{"text":"draft\r\n😀 [[tsk-1]] [[review/tsk-1]] [[jira-9]] [[tsk-2]] [[tsk-"}]
+                }),
+            ),
+            hover(1, 3),
+            hover(2, 28),
+            hover(3, 29),
+            hover(4, 35),
+            hover(5, 43),
+            hover(6, 54),
+            notification("textDocument/didClose", json!({"textDocument":doc})),
+            hover(7, 3),
+            request(8, "shutdown", Value::Null),
+            notification("exit", Value::Null),
+        ],
+    );
+    assert_eq!(replies[0]["result"]["capabilities"]["hoverProvider"], true);
+    let preview = |start, end, value| {
+        json!({
+            "contents":{"kind":"plaintext","value":value},
+            "range":{"start":{"line":1,"character":start},"end":{"line":1,"character":end}}
+        })
+    };
+    assert_eq!(
+        replies[1]["result"],
+        preview(3, 12, "Local task\nStatus: open")
+    );
+    assert_eq!(
+        replies[2]["result"],
+        preview(13, 29, "Review *draft*\nStatus: done")
+    );
+    for reply in &replies[3..=7] {
+        assert!(
+            reply["error"].is_null() && reply["result"].is_null(),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
 fn explicit_root_is_read_only() {
     let empty = tempfile::tempdir().unwrap();
     let repo = git2::Repository::init(empty.path()).unwrap();

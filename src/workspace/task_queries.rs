@@ -22,6 +22,20 @@ impl TaskRow {
 }
 
 impl Workspace {
+    /// Read the linked task without a queue or backlink query.
+    pub(crate) fn task_preview(&self, name: &str, id: Id) -> Result<Option<(String, Vec<String>)>> {
+        let repo = self.repo()?;
+        let Some(stable) = namespace::lookup(&repo, name, id.0)? else {
+            return Ok(None);
+        };
+        Ok(object::read(&repo, &stable)?.map(|mut task| {
+            (
+                task.title().to_owned(),
+                task.properties.remove(STATUS_KEY).unwrap_or_default(),
+            )
+        }))
+    }
+
     pub fn read_stack(&self) -> Result<Vec<TaskRow>> {
         self.read_queue_stack(&self.queue()?)
     }

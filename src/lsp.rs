@@ -8,10 +8,13 @@ use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Exit, Notification as _,
 };
-use lsp_types::request::{Completion, Request as LspRequest, SemanticTokensFullRequest};
+use lsp_types::request::{
+    Completion, HoverRequest, Request as LspRequest, SemanticTokensFullRequest,
+};
 use lsp_types::{
-    CompletionList, CompletionParams, CompletionResponse, InitializeParams, SemanticTokenType,
-    SemanticTokensResult, TextDocumentSyncKind, Url,
+    CompletionList, CompletionParams, CompletionResponse, Hover, HoverContents, HoverParams,
+    InitializeParams, MarkupContent, MarkupKind, SemanticTokenType, SemanticTokensResult,
+    TextDocumentSyncKind, Url,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -55,16 +58,7 @@ impl Session {
         }
     }
 
-    fn complete(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
-        let cursor = params.text_document_position;
-        let uri = &cursor.text_document.uri;
-        let Some(context) = self
-            .documents
-            .get(uri)
-            .and_then(|s| links::context(s, cursor.position))
-        else {
-            return Ok(None);
-        };
+    fn workspace(&self, uri: &Url) -> Result<Option<Workspace>> {
         // A task editor can use a temporary file outside the repository.
         let workspace = if let Some(dir) = &self.override_dir {
             Workspace::discover(dir.clone())
@@ -75,10 +69,59 @@ impl Session {
                 .map(Ok)
                 .unwrap_or_else(|| Workspace::discover(self.root.clone()))
         };
-        let ws = match workspace {
-            Ok(ws) => ws,
-            Err(Error::Uninitialized) => return Ok(None),
-            Err(e) => return Err(e),
+        match workspace {
+            Ok(ws) => Ok(Some(ws)),
+            Err(Error::Uninitialized) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
+        let cursor = params.text_document_position_params;
+        let uri = &cursor.text_document.uri;
+        let Some(link) = self
+            .documents
+            .get(uri)
+            .and_then(|s| links::link_at(s, cursor.position))
+        else {
+            return Ok(None);
+        };
+        let Some(ws) = self.workspace(uri)? else {
+            return Ok(None);
+        };
+        let namespace = match link.namespace {
+            Some(name) => name.to_owned(),
+            None => ws.namespace()?,
+        };
+        let Some((title, statuses)) = ws.task_preview(&namespace, link.id)? else {
+            return Ok(None);
+        };
+        let status = if statuses.is_empty() {
+            "unset".to_owned()
+        } else {
+            statuses.join(", ")
+        };
+        Ok(Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::PlainText,
+                value: format!("{title}\nStatus: {status}"),
+            }),
+            range: Some(link.range),
+        }))
+    }
+
+    fn complete(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
+        let cursor = params.text_document_position;
+        let uri = &cursor.text_document.uri;
+        let Some(context) = self
+            .documents
+            .get(uri)
+            .and_then(|s| links::context(s, cursor.position))
+        else {
+            return Ok(None);
+        };
+        let Some(ws) = self.workspace(uri)? else {
+            return Ok(None);
         };
         let namespace = match context.namespace {
             Some(name) => name.to_owned(),
@@ -98,6 +141,7 @@ impl Session {
 
     fn request(&self, req: Request) -> Response {
         match req.method.as_str() {
+            HoverRequest::METHOD => respond::<HoverRequest>(req, |p| self.hover(p)),
             Completion::METHOD => respond::<Completion>(req, |p| self.complete(p)),
             SemanticTokensFullRequest::METHOD => respond::<SemanticTokensFullRequest>(req, |p| {
                 Ok(self
@@ -132,6 +176,7 @@ pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<
             "positionEncoding": "utf-16",
             "textDocumentSync": {"openClose": true, "change": TextDocumentSyncKind::FULL},
             "completionProvider": {"triggerCharacters": ["[", "/"]},
+            "hoverProvider": true,
             "semanticTokensProvider": {
                 "legend": {"tokenTypes": [SemanticTokenType::VARIABLE], "tokenModifiers": []},
                 "full": true

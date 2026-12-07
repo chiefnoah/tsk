@@ -28,34 +28,62 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+pub(super) struct Link<'a> {
+    pub(super) namespace: Option<&'a str>,
+    pub(super) id: Id,
+    pub(super) range: Range,
+}
+
+fn internal_links(line: &str, line_no: u32) -> impl Iterator<Item = Link<'_>> {
+    let mut scanner = Scanner::new();
+    let mut column = 0;
+    line.char_indices().filter_map(move |(byte, c)| {
+        let span = scanner.step(line, byte, c, column);
+        column += c.len_utf16();
+        let Span::Bracket(mark, _, target) = span? else {
+            return None;
+        };
+        let (namespace, id) = match target {
+            Target::Internal(id) => (None, id),
+            Target::Namespaced { namespace, id } => (Some(namespace), id),
+            Target::Foreign { .. } => return None,
+        };
+        // The scanner marks the second opening bracket. Include both in the range.
+        let start = Position::new(line_no, (mark - 1) as u32);
+        let end = Position::new(line_no, column as u32);
+        Some(Link {
+            namespace,
+            id,
+            range: Range::new(start, end),
+        })
+    })
+}
+
+pub(super) fn link_at(text: &str, cursor: Position) -> Option<Link<'_>> {
+    let line = lines(text).nth(cursor.line as usize)?;
+    internal_links(line, cursor.line)
+        .find(|link| (link.range.start..link.range.end).contains(&cursor))
+}
+
 pub(super) fn tokens(text: &str) -> SemanticTokens {
     let mut data = Vec::new();
     let mut previous = Position::default();
     for (line_no, line) in lines(text).enumerate() {
-        let mut scanner = Scanner::new();
-        let mut column = 0;
-        for (byte, c) in line.char_indices() {
-            let span = scanner.step(line, byte, c, column);
-            column += c.len_utf16();
-            if let Some(Span::Bracket(mark, _, Target::Internal(_) | Target::Namespaced { .. })) =
-                span
-            {
-                // The scanner marks the second opening bracket; color the whole link.
-                let start = Position::new(line_no as u32, (mark - 1) as u32);
-                let delta_line = start.line - previous.line;
-                data.push(SemanticToken {
-                    delta_line,
-                    delta_start: if delta_line == 0 {
-                        start.character - previous.character
-                    } else {
-                        start.character
-                    },
-                    length: column as u32 - start.character,
-                    token_type: 0, // First entry in the server's semantic-token legend.
-                    token_modifiers_bitset: 0,
-                });
-                previous = start;
-            }
+        for link in internal_links(line, line_no as u32) {
+            let start = link.range.start;
+            let delta_line = start.line - previous.line;
+            data.push(SemanticToken {
+                delta_line,
+                delta_start: if delta_line == 0 {
+                    start.character - previous.character
+                } else {
+                    start.character
+                },
+                length: link.range.end.character - start.character,
+                token_type: 0, // First entry in the server's semantic-token legend.
+                token_modifiers_bitset: 0,
+            });
+            previous = start;
         }
     }
     SemanticTokens {
