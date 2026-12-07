@@ -150,7 +150,7 @@ pub fn assign_id(repo: &Repository, name: &str, stable: StableId, message: &str)
     Ok(human)
 }
 
-#[allow(dead_code)] // kept for future "tsk forget" / hard-delete command
+#[cfg(test)]
 pub fn unassign_id(repo: &Repository, name: &str, human: u32, message: &str) -> Result<()> {
     let mut ns = read(repo, name)?;
     if ns.mapping.remove(&human).is_some() {

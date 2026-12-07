@@ -156,9 +156,7 @@ pub struct OpenTaskEntry {
 /// Each property holds zero or more text values.
 #[derive(Debug)]
 pub struct Task {
-    #[allow(dead_code)] // exposed for callers; constructed by workspace
     pub id: Id,
-    #[allow(dead_code)] // exposed for callers; constructed by workspace
     pub stable: StableId,
     pub title: String,
     pub body: String,
@@ -1055,19 +1053,7 @@ impl Workspace {
     }
 
     pub fn push_task(&self, task: Task) -> Result<()> {
-        self.queue_existing_task(task, QueueEnd::Top)
-    }
-
-    #[allow(dead_code)] // kept for direct library callers with an existing Task
-    pub fn append_task(&self, task: Task) -> Result<()> {
-        self.queue_existing_task(task, QueueEnd::Bottom)
-    }
-
-    fn queue_existing_task(&self, task: Task, end: QueueEnd) -> Result<()> {
-        let op = match end {
-            QueueEnd::Top => IndexOp::Push,
-            QueueEnd::Bottom => IndexOp::Append,
-        };
+        let op = IndexOp::Push;
         let id = task.id;
         let stable = task.stable.clone();
         let queue_name = self.queue()?;
@@ -1085,12 +1071,7 @@ impl Workspace {
             })
         })?;
         let msg = self.queue_task_message(op.as_str(), id, &stable)?;
-        match end {
-            QueueEnd::Top => queue::push_top(&self.repo()?, &queue_name, stable.clone(), &msg)?,
-            QueueEnd::Bottom => {
-                queue::push_bottom(&self.repo()?, &queue_name, stable.clone(), &msg)?
-            }
-        }
+        queue::push_top(&self.repo()?, &queue_name, stable.clone(), &msg)?;
         let reloaded = self.task(TaskIdentifier::Id(id))?;
         self.run_index_hook(IndexContext {
             phase: HookPhase::Post,
@@ -1274,14 +1255,6 @@ impl Workspace {
         hooks::untrust_hook(&self.path, id)
     }
 
-    /// Export a task as an mbox-format patch series. With `bind=true`, the
-    /// root entry carries the active namespace's human id so the recipient
-    /// can opt in to mirroring the binding on import.
-    #[allow(dead_code)] // single-task wrapper, kept for callers that don't care about batch
-    pub fn export_task(&self, identifier: TaskIdentifier, bind: bool) -> Result<String> {
-        self.export_tasks(&[identifier], bind)
-    }
-
     /// Export multiple tasks as a single concatenated mbox stream.
     /// Each task's full commit chain is emitted in order; the importer
     /// groups them back by stable id.
@@ -1302,7 +1275,7 @@ impl Workspace {
         Ok(out)
     }
 
-    /// Import a task from an mbox patch series produced by `export_task`.
+    /// Import tasks from an mbox patch series produced by `export_tasks`.
     /// On `bind=true`, also bind the imported stable id into the active
     /// namespace (reusing the existing human id if already bound).
     pub fn import_task(&self, mbox: &str, bind: bool) -> Result<Vec<ImportOutcome>> {
@@ -2041,12 +2014,6 @@ impl Workspace {
         {
             return Err(Error::Parse("git push failed".into()));
         }
-        Ok(())
-    }
-
-    #[allow(dead_code)] // CLI calls git_pull_with_strategy directly; kept for API symmetry.
-    pub fn git_pull(&self, remote: &str) -> Result<()> {
-        self.git_pull_with_strategy(remote, merge::Strategy::default())?;
         Ok(())
     }
 

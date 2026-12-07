@@ -78,8 +78,8 @@ pub fn fetched_prefix(remote: &str) -> String {
 /// Reconcile every `refs/tsk/tasks/*` against its fetched counterpart at
 /// `refs/tsk-fetched/<remote>/tasks/*`. Returns one entry per task that
 /// existed in either side.
-#[allow(dead_code)] // kept for callers that do not have a workspace namespace.
-pub fn reconcile_task_refs(
+#[cfg(test)]
+fn reconcile_task_refs(
     repo: &Repository,
     remote: &str,
     strategy: Strategy,
@@ -207,7 +207,7 @@ fn merge_strategy_inner(
         };
         let sig = object::signature(repo);
         let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];
-        let short = &stable.0[..12.min(stable.0.len())];
+        let short = stable.short();
         let mut message = format!("merge-conflict tsk-{short}");
         if !resolution.property_logs.is_empty() {
             message.push_str("\n\n");
@@ -230,7 +230,7 @@ fn merge_strategy_inner(
     let local_commit = repo.find_commit(local)?;
     let remote_commit = repo.find_commit(remote)?;
     let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];
-    let short = &stable.0[..12.min(stable.0.len())];
+    let short = stable.short();
     let merge_oid = repo.commit(
         None,
         &sig,

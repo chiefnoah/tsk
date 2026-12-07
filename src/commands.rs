@@ -50,7 +50,7 @@ pub(crate) fn git_pull(dir: PathBuf, remote: Option<String>, rebase: bool) -> Re
     let outcome = ws.git_pull_with_strategy(&r, strategy)?;
     for rec in &outcome.tasks {
         if !matches!(rec.kind, merge::ReconKind::Unchanged) {
-            let short = &rec.stable.0[..12.min(rec.stable.0.len())];
+            let short = rec.stable.short();
             println!("{:?} {short}", rec.kind);
         }
     }

@@ -28,7 +28,6 @@ impl StableId {
     pub fn refname(&self) -> String {
         format!("{TASK_REF_PREFIX}{}", self.0)
     }
-    #[allow(dead_code)] // used by upcoming display layer
     pub fn short(&self) -> &str {
         &self.0[..12.min(self.0.len())]
     }
@@ -164,15 +163,6 @@ pub fn read(repo: &Repository, id: &StableId) -> Result<Option<Task>> {
     Ok(Some(task))
 }
 
-#[allow(dead_code)] // exposed for cleanup tooling / future commands
-pub fn delete(repo: &Repository, id: &StableId) -> Result<()> {
-    if let Ok(mut r) = repo.find_reference(&id.refname()) {
-        r.delete()?;
-    }
-    Ok(())
-}
-
-#[allow(dead_code)] // exposed for cleanup tooling / future commands
 pub fn list_all(repo: &Repository) -> Result<Vec<StableId>> {
     let mut out = Vec::new();
     for r in repo.references_glob(&format!("{TASK_REF_PREFIX}*"))? {

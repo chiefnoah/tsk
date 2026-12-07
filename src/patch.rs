@@ -201,8 +201,8 @@ pub struct ImportResult {
 
 /// Convenience wrapper for the single-task path: parse the mbox, expect
 /// exactly one task's chain, import it.
-#[allow(dead_code)] // kept for tests and external callers that want strict single-task semantics
-pub fn import_task(repo: &Repository, mbox: &str) -> Result<ImportResult> {
+#[cfg(test)]
+fn import_task(repo: &Repository, mbox: &str) -> Result<ImportResult> {
     let mut all = import_mbox(repo, mbox)?;
     if all.len() > 1 {
         return Err(Error::Parse(format!(
