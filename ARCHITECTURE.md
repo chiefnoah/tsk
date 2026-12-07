@@ -50,8 +50,9 @@ queue_page   -> page, queue, namespace_page, object
 task_page    -> namespace_page, namespace, object, id
 repair       -> namespace, object, properties, queue, references
 merge        -> namespace, object, properties, queue, references, ref_store
-references   -> namespace, object, properties, task, id
-task         -> task_link, id
+references   -> namespace, object, properties, markup, task_link, id, task (legacy input acceptance)
+task         -> markup, task_link, id
+markup       -> task_link
 task_link    -> id
 hooks, namespace, patch, queue -> object, ref_store
 properties   -> object, propvalue, ref_store
@@ -74,7 +75,8 @@ object       -> propvalue, ref_store
 - `src/references.rs` owns link resolution, calculated references, backlinks, and binding selection.
 - `src/merge.rs` owns data-aware reconciliation. `src/patch.rs` owns offline transfer.
 - `src/hooks.rs` owns hook trees, approvals, execution context, and ref snapshots.
-- `src/task.rs` parses terminal markup and links. `src/fzf.rs` wraps the external picker.
+- `src/markup.rs` recognizes task delimiters and emits source spans for stored references and terminal output.
+- `src/task.rs` formats those spans, numbers links, and resolves external URL text for the CLI. `src/fzf.rs` wraps the external picker.
 - `src/task_link.rs` classifies bracket targets. The terminal and browser retain different delimiter rules and output escaping.
 - `src/presentation.rs` supplies relative timestamps to both adapters.
 - `src/id.rs` owns the namespace-scoped `tsk-N` type. The domain boundary test compiles the text parser without workspace or storage.
@@ -142,6 +144,8 @@ It binds a globally unbound task.
 It rejects a task bound only in another namespace, with guidance to share or reopen it.
 
 Task text owns the calculated `references` and `referenced-by` properties.
+Ordinary reference extraction reads source targets without formatting terminal output.
+Legacy Markdown reads rendered byte offsets. For overlapping markup or non-ASCII closing boundaries, reference extraction retains the old whole-input acceptance check (tsk-137).
 Reference repair resolves links through namespace bindings.
 Its canonical-binding selection prefers the active namespace, so repair context matters for ambiguous bindings.
 `[>title<]` placeholders create queued dependency tasks and become task links.

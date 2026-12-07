@@ -29,6 +29,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-133 | Queue pages read task previews, bindings, pull policy, and the ordered inbox through one workspace query. | All 134 GET and HEAD responses matched `76ea2a6` byte for byte, including empty queues, page limits, missing tasks, and ordered inboxes. |
 | tsk-134 | Property details and key listings use one workspace traversal of bound task trees. Detail pages filter matches before pagination. | All 60 GET and HEAD responses matched `82b8e60` byte for byte, including missing tasks, duplicate bindings, stale indices, and corrupt off-page tasks. |
 | tsk-135 / tsk-126 | Stable-task detail, history, and link resolution use a read-only workspace handle. No production browser renderer opens Git or reads refs. | All 210 GET and HEAD responses matched `f95b2b9` byte for byte, including missing, symbolic, and corrupt tasks and a 110-commit first-parent history. |
+| tsk-136 | Stored references and terminal output use the same source scanner. Ordinary extraction does not build terminal text. | Against `fd0d8cd`, 27 inputs in each of two write color modes matched for CLI output, exit status, task property blobs, and backlinks. |
 
 ## Scope of review
 
@@ -77,6 +78,9 @@ Use key presence in the task tree. The global property index can be stale and ca
 **ADR 10: Resolve browser links on demand.** One read-only task reader owns the repository handle for a request.
 The renderer decides which text is a link. Only unqualified task links consult the active namespace selector.
 
+**ADR 11: Separate recognized targets from input acceptance.** `markup` owns delimiter order and bracket recognition; the CLI supplies output bookmarks and formatting.
+Stored references use source bookmarks. Only potentially render-dependent offsets trigger the legacy check. A failed check discards all references, as before.
+
 ## Compatibility checks
 
 At `a494503`, `cargo test --locked` passed 233 tests. Without default features, 227 passed.
@@ -86,6 +90,8 @@ After tsk-132, 239 tests passed with default features and 233 without them. Both
 After tsk-133, 244 tests passed with default features and 238 without them. Both configurations passed strict Clippy.
 After tsk-134, 248 tests passed with default features and 242 without them. Both configurations passed strict Clippy.
 After tsk-135, 252 tests passed with default features and 246 without them. Both configurations passed strict Clippy.
+After tsk-136, 258 tests passed with default features and 252 without them. Both configurations passed strict Clippy.
+Across 80,000 generated comparisons, terminal output, link order, stored targets, and parse outcomes matched `fd0d8cd`.
 
 Compared with binaries built from `b8b10b1`:
 
@@ -104,3 +110,4 @@ Compared with binaries built from `b8b10b1`:
 - **tsk-120:** A two-clone pull lost a `prop find` result while the task retained its property. `clean` restored the result.
   Candidate `79bc38d` did not pass independent review. It kept empty index refs that ordinary writes delete. Decide how remote index deletion propagates before adopting a repair.
 - **tsk-130:** A closed output pipe can produce a panic. Specify silent success or a pipe-related exit status before changing the CLI output path.
+- **tsk-137:** For `before [[tsk-1]](https://example.org) after`, `fd0d8cd` stores no reference with color disabled and `[[tsk-1]]` with color forced. Choose one persistence rule before removing the compatibility check.

@@ -3,6 +3,7 @@ pub mod errors;
 mod fzf;
 mod hooks;
 mod id;
+mod markup;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod merge;

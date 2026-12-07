@@ -1,11 +1,16 @@
 use crate::errors::Result;
 use crate::id::Id;
+use crate::markup;
 use crate::namespace;
 use crate::object::{self, StableId, Task};
 use crate::properties;
-use crate::task::{self, ParsedLink};
+use crate::task;
+use crate::task_link::Target;
 use git2::Repository;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+mod tests;
 
 pub type BindingMap = BTreeMap<StableId, Vec<(String, Id)>>;
 
@@ -51,22 +56,20 @@ pub fn resolve_human_ref(repo: &Repository, value: &str) -> Result<Option<Stable
 
 pub fn linked_refs(active_namespace: &str, content: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let Some(parsed) = task::parse(content) else {
-        return out;
-    };
-    for link in parsed.links {
-        match link {
-            ParsedLink::Internal(id) => {
-                out.insert(human_ref(active_namespace, id));
-            }
-            ParsedLink::Foreign { prefix, id } => {
-                out.insert(human_ref(&prefix, Id(id)));
-            }
-            ParsedLink::Namespaced { namespace, id } => {
-                out.insert(human_ref(&namespace, id));
-            }
-            ParsedLink::External(_) => {}
-        }
+    let accepted = markup::visit_targets(
+        content,
+        |target| {
+            let (name, id) = match target {
+                Target::Internal(id) => (active_namespace, id),
+                Target::Namespaced { namespace, id } => (namespace, id),
+                Target::Foreign { prefix, id } => (prefix, Id(id)),
+            };
+            out.insert(human_ref(name, id));
+        },
+        || task::parse(content).is_some(),
+    );
+    if !accepted {
+        out.clear();
     }
     out
 }

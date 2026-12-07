@@ -1,37 +1,9 @@
 use url::Url;
 
 use crate::id::Id;
-use crate::task_link::{self, Target};
+use crate::markup::{Scanner, Span, Style};
+use crate::task_link::Target;
 use colored::Colorize;
-
-/// Returns true if the character is a word boundary (whitespace or punctuation)
-fn is_boundary(c: char) -> bool {
-    c.is_whitespace() || c.is_ascii_punctuation()
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Copy)]
-enum ParserState {
-    // Started by ` =`, terminated by `=
-    Highlight(usize, usize),
-    // Started by ` [`, terminated by `](`
-    Linktext(usize, usize),
-    // Started by `](`, terminated by `) `, must immedately follow a Linktext
-    Link(usize, usize),
-    RawLink(usize, usize),
-    // Started by ` [[`, terminated by `]] `
-    InternalLink(usize, usize),
-    // Started by ` *`, terminated by `* `
-    Italics(usize, usize),
-    // Started by ` !`, termianted by `!`
-    Bold(usize, usize),
-    // Started by ` _`, terminated by `_ `
-    Underline(usize, usize),
-    // Started by ` -`, terminated by `- `
-    Strikethrough(usize, usize),
-
-    // Started by ` ``, terminated by `` ` or `\n`
-    InlineBlock(usize, usize),
-}
 
 #[derive(Debug, Eq, PartialEq, Clone)]
 pub(crate) enum ParsedLink {
@@ -54,174 +26,63 @@ pub(crate) struct ParsedTask {
 }
 
 pub(crate) fn parse(s: &str) -> Option<ParsedTask> {
-    let mut state: Vec<ParserState> = Vec::new();
+    let mut scanner = Scanner::new();
     let mut out = String::with_capacity(s.len());
-    let mut stream = s.char_indices().peekable();
     let mut links = Vec::new();
-    let mut last = '\0';
-    use ParserState::*;
-    loop {
-        let state_last = state.last().cloned();
-        match stream.next() {
-            // there will always be an op code in the stack
-            Some((char_pos, c)) => {
-                out.push(c);
-                let end = out.len() - 1;
-                match (last, c, state_last) {
-                    ('[', '[', _) => {
-                        state.push(InternalLink(end, char_pos));
-                    }
-                    (']', ']', Some(InternalLink(il, s_pos))) => {
-                        state.pop();
-                        let contents = s.get(s_pos + 1..char_pos - 1)?;
-                        if let Some(target) = task_link::parse(contents) {
-                            let number = super_num(links.len() + 1);
-                            let linktext = match target {
-                                Target::Internal(_) => {
-                                    format!("{}{}", contents.purple(), number.purple())
-                                }
-                                _ => format!("{}{}", contents.cyan(), number.cyan()),
-                            };
-                            out.replace_range(il - 1..out.len(), &linktext);
-                            links.push(match target {
-                                Target::Internal(id) => ParsedLink::Internal(id),
-                                Target::Namespaced { namespace, id } => ParsedLink::Namespaced {
-                                    namespace: namespace.to_string(),
-                                    id,
-                                },
-                                Target::Foreign { prefix, id } => ParsedLink::Foreign {
-                                    prefix: prefix.to_string(),
-                                    id,
-                                },
-                            });
-                        }
-                        // If the bracketed text isn't a valid id, leave it in
-                        // the output as-is (no link registered, no panic).
-                    }
-                    (last, '[', _) if is_boundary(last) => {
-                        state.push(Linktext(end, char_pos));
-                    }
-                    (']', '(', Some(Linktext(_, _))) => {
-                        state.push(Link(end, char_pos));
-                    }
-                    (')', c, Some(Link(_, _))) if is_boundary(c) => {
-                        // TODO: this needs to be updated to use `s` instead of `out` for position
-                        // parsing
-                        let linkpos = if let Link(lp, _) = state.pop().unwrap() {
-                            lp
-                        } else {
-                            // remove the linktext state, it is always present.
-                            state.pop();
-                            continue;
-                        };
-                        let linktextpos = if let Linktext(lt, _) = state.pop().unwrap() {
-                            lt
-                        } else {
-                            continue;
-                        };
-                        let linktext = format!(
-                            "{}{}",
-                            out.get(linktextpos + 1..linkpos - 1)?.blue(),
-                            super_num(links.len() + 1).purple()
-                        );
-                        let link = out.get(linkpos + 1..end - 1)?;
-                        if let Ok(url) = Url::parse(link) {
-                            links.push(ParsedLink::External(url));
-                            out.replace_range(linktextpos..end, &linktext);
-                        }
-                    }
-                    ('>', c, Some(RawLink(hl, s_pos)))
-                        if is_boundary(c) && s_pos != char_pos - 1 =>
-                    {
-                        state.pop();
-                        let link = s.get(s_pos + 1..char_pos - 1)?;
-                        if let Ok(url) = Url::parse(link) {
-                            let linktext =
-                                format!("{}{}", link.blue(), super_num(links.len() + 1).purple());
-                            links.push(ParsedLink::External(url));
-                            out.replace_range(hl..end, &linktext);
-                        }
-                    }
-                    (last, '<', _) if is_boundary(last) => {
-                        state.push(RawLink(end, char_pos));
-                    }
-                    ('=', c, Some(Highlight(hl, s_pos)))
-                        if is_boundary(c) && s_pos != char_pos - 1 =>
-                    {
-                        state.pop();
-                        out.replace_range(
-                            hl..end,
-                            &s.get(s_pos + 1..char_pos - 1)?.reversed().to_string(),
-                        );
-                    }
-                    (last, '=', _) if is_boundary(last) => {
-                        state.push(Highlight(end, char_pos));
-                    }
-                    (last, '*', _) if is_boundary(last) => {
-                        state.push(Italics(end, char_pos));
-                    }
-                    ('*', c, Some(Italics(il, s_pos)))
-                        if is_boundary(c) && s_pos != char_pos - 1 =>
-                    {
-                        state.pop();
-                        out.replace_range(
-                            il..end,
-                            &s.get(s_pos + 1..char_pos - 1)?.italic().to_string(),
-                        );
-                    }
-                    (last, '!', _) if is_boundary(last) => {
-                        state.push(Bold(end, char_pos));
-                    }
-                    ('!', c, Some(Bold(il, s_pos))) if is_boundary(c) && s_pos != char_pos - 1 => {
-                        state.pop();
-                        out.replace_range(
-                            il..end,
-                            &s.get(s_pos + 1..char_pos - 1)?.bold().to_string(),
-                        );
-                    }
-                    (last, '_', _) if is_boundary(last) => {
-                        state.push(Underline(end, char_pos));
-                    }
-                    ('_', c, Some(Underline(il, s_pos)))
-                        if is_boundary(c) && s_pos != char_pos - 1 =>
-                    {
-                        state.pop();
-                        out.replace_range(
-                            il..end,
-                            &s.get(s_pos + 1..char_pos - 1)?.underline().to_string(),
-                        );
-                    }
-                    (last, '~', _) if is_boundary(last) => {
-                        state.push(Strikethrough(end, char_pos));
-                    }
-                    ('~', c, Some(Strikethrough(il, s_pos)))
-                        if is_boundary(c) && s_pos != char_pos - 1 =>
-                    {
-                        state.pop();
-                        out.replace_range(
-                            il..end,
-                            &s.get(s_pos + 1..char_pos - 1)?.strikethrough().to_string(),
-                        );
-                    }
-                    ('`', c, Some(InlineBlock(hl, s_pos)))
-                        if is_boundary(c) && s_pos != char_pos - 1 =>
-                    {
-                        out.replace_range(
-                            hl..end,
-                            &s.get(s_pos + 1..char_pos - 1)?.green().to_string(),
-                        );
-                    }
-                    (last, '`', _) if is_boundary(last) => {
-                        state.push(InlineBlock(end, char_pos));
-                    }
-                    _ => (),
-                }
-                if c == '\n' || c == '\r' {
-                    state.clear();
-                }
-                last = c;
+    for (at, c) in s.char_indices() {
+        out.push(c);
+        let end = out.len() - 1;
+        match scanner.step(s, at, c, end)? {
+            Span::Literal => (),
+            Span::Bracket(start, label, target) => {
+                let number = super_num(links.len() + 1);
+                let styled = match target {
+                    Target::Internal(_) => format!("{}{}", label.purple(), number.purple()),
+                    _ => format!("{}{}", label.cyan(), number.cyan()),
+                };
+                out.replace_range(start - 1.., &styled);
+                links.push(match target {
+                    Target::Internal(id) => ParsedLink::Internal(id),
+                    Target::Namespaced { namespace, id } => ParsedLink::Namespaced {
+                        namespace: namespace.to_owned(),
+                        id,
+                    },
+                    Target::Foreign { prefix, id } => ParsedLink::Foreign {
+                        prefix: prefix.to_owned(),
+                        id,
+                    },
+                });
             }
-            None => break,
+            Span::Markdown { label, url } => {
+                // Legacy Markdown uses the rendered label and URL, including nested styles.
+                let styled = format!(
+                    "{}{}",
+                    out.get(label + 1..url - 1)?.blue(),
+                    super_num(links.len() + 1).purple()
+                );
+                if let Ok(target) = Url::parse(out.get(url + 1..end - 1)?) {
+                    links.push(ParsedLink::External(target));
+                    out.replace_range(label..end, &styled);
+                }
+            }
+            Span::RawUrl(start, text) => {
+                if let Ok(url) = Url::parse(text) {
+                    let styled = format!("{}{}", text.blue(), super_num(links.len() + 1).purple());
+                    links.push(ParsedLink::External(url));
+                    out.replace_range(start..end, &styled);
+                }
+            }
+            Span::Styled(start, style, text) => {
+                let styled = match style {
+                    Style::Highlight => text.reversed(),
+                    Style::Italic => text.italic(),
+                    Style::Bold => text.bold(),
+                    Style::Underline => text.underline(),
+                    Style::Strike => text.strikethrough(),
+                    Style::Code => text.green(),
+                };
+                out.replace_range(start..end, &styled.to_string());
+            }
         }
     }
     Some(ParsedTask {

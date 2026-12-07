@@ -265,6 +265,32 @@ fn auto_sync_paths_skip_cleanly_without_git_remote() {
 }
 
 #[test]
+fn overlapping_label_keeps_legacy_refs() {
+    for (color, accepted) in [("0", false), ("1", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo_with_commit(dir.path());
+        tsk_ok(dir.path(), &["push", "target"]);
+        let (code, _, error) = run(Command::new(tsk_bin())
+            .current_dir(dir.path())
+            .env_remove("NO_COLOR")
+            .env("CLICOLOR", color)
+            .env("CLICOLOR_FORCE", color)
+            .args([
+                "push",
+                "source",
+                "-b",
+                "before [[tsk-1]](https://example.org) after",
+            ]));
+        assert_eq!(code, 0, "{error}");
+
+        let source = tsk_ok(dir.path(), &["show", "-T", "tsk-2", "-x", "-R"]);
+        let target = tsk_ok(dir.path(), &["show", "-T", "tsk-1", "-x", "-R"]);
+        assert_eq!(source.contains("references: \"[[tsk-1]]\""), accepted);
+        assert_eq!(target.contains("referenced-by: \"[[tsk-2]]\""), accepted);
+    }
+}
+
+#[test]
 fn assign_to_other_queue_visible_after_push_pull() {
     let (_dir, alice, bob) = setup_two_clones();
 
