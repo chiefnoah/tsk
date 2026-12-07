@@ -213,6 +213,11 @@ pub fn inbox_key(src_queue: &str, src_seq: u32) -> String {
     format!("{src_queue}-{src_seq}")
 }
 
+/// Split at the last hyphen. Keep the stored suffix verbatim for return assignments.
+pub(crate) fn split_inbox_key(key: &str) -> Option<(&str, &str)> {
+    key.rsplit_once('-')
+}
+
 pub fn add_to_inbox(
     repo: &Repository,
     name: &str,

@@ -72,6 +72,7 @@ object       -> propvalue, ref_store
 - `src/namespace.rs` owns human-ID allocation and namespace trees.
 - `src/name.rs` defines the nonempty name rule for namespaces, queues, and link prefixes: Unicode alphanumerics, `-`, or `_`. It does not trim or normalize input.
 - `src/queue.rs` owns ordered worklists, inboxes, and pull policy.
+  It splits stored inbox keys at the last hyphen. A return assignment preserves the suffix verbatim.
 - `src/properties.rs` owns property indices, protected keys, and task-update/reindex coordination.
 - `src/propvalue.rs` owns the shared property codec.
 - `src/references.rs` owns link resolution, calculated references, backlinks, and binding selection.

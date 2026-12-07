@@ -732,15 +732,12 @@ pub(crate) fn command_reject(
     remote: Option<String>,
 ) -> Result<()> {
     let key = pick_inbox_key(ws, key)?;
-    ws.reject_inbox(&key)?;
-    let source = key.rsplit_once('-').map(|(s, _)| s.to_string());
-    match &source {
-        Some(src) => println!("Rejected {key} (returned to '{src}' inbox)"),
-        None => println!("Rejected {key}"),
-    }
-    if let Some(src) = source {
-        auto_push_refs(ws, remote, ws.refs_for_reject_inbox(&src)?)?;
-    }
+    let Some(source) = ws.reject_inbox(&key)? else {
+        println!("Rejected {key}");
+        return Ok(());
+    };
+    println!("Rejected {key} (returned to '{source}' inbox)");
+    auto_push_refs(ws, remote, ws.refs_for_reject_inbox(source)?)?;
     Ok(())
 }
 

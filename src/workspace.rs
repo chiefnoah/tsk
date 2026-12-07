@@ -1585,14 +1585,11 @@ impl Workspace {
         let mut out = Vec::new();
         let q = queue::read(&repo, &self.queue()?)?;
         for (key, stable) in q.ordered_inbox() {
-            let source_queue = key
-                .rsplit_once('-')
-                .map(|(s, _)| s.to_string())
-                .unwrap_or_else(|| key.to_owned());
+            let source_queue = queue::split_inbox_key(key).map_or(key, |(source, _)| source);
             let title = Self::title_for(&repo, stable)?;
             out.push(InboxItem {
                 key: key.to_owned(),
-                source_queue,
+                source_queue: source_queue.to_owned(),
                 stable: stable.clone(),
                 title,
             });
@@ -1639,11 +1636,9 @@ impl Workspace {
         Ok(Id(human))
     }
 
-    /// Reject an inbox item: remove it from the active queue's inbox and
-    /// bounce it back to the sender's inbox so they see the return. The
-    /// source queue is recovered from the key (`<src>-<seq>`); the return
-    /// key is `<active>-<seq>` so each round-trip is uniquely identified.
-    pub fn reject_inbox(&self, key: &str) -> Result<()> {
+    /// Remove the item. If its key names another queue, send it back with the original suffix.
+    /// Report the source from the key, even if it equals the active queue.
+    pub fn reject_inbox<'a>(&self, key: &'a str) -> Result<Option<&'a str>> {
         let repo = self.repo()?;
         let active_queue = self.queue()?;
         let stable = queue::read(&repo, &active_queue)?
@@ -1654,15 +1649,15 @@ impl Workspace {
         let reject_msg = format!("reject {key} {stable}");
         let stable = queue::take_from_inbox(&repo, &active_queue, key, &reject_msg)?
             .ok_or_else(|| Error::Parse(format!("Inbox item '{key}' not found")))?;
-        if let Some((src, seq)) = key.rsplit_once('-') {
-            let cur = active_queue;
-            if src != cur {
-                let return_key = format!("{cur}-{seq}");
-                let return_msg = format!("reject-return {return_key} {stable}");
-                queue::add_to_inbox(&repo, src, return_key, stable, &return_msg)?;
-            }
+        let Some((source, suffix)) = queue::split_inbox_key(key) else {
+            return Ok(None);
+        };
+        if source != active_queue {
+            let return_key = format!("{active_queue}-{suffix}");
+            let return_msg = format!("reject-return {return_key} {stable}");
+            queue::add_to_inbox(&repo, source, return_key, stable, &return_msg)?;
         }
-        Ok(())
+        Ok(Some(source))
     }
 
     /// Pull a task from a foreign queue's index into the active queue's
@@ -2490,6 +2485,55 @@ mod test {
         assert_eq!(returned.len(), 1, "rejected item must land in sender inbox");
         assert_eq!(returned[0].source_queue, "review");
         assert_eq!(returned[0].stable, stable);
+    }
+
+    #[test]
+    fn stored_key_policies() {
+        const RECEIVER: &str = "review";
+        enum Rejection {
+            Remove(Option<&'static str>),
+            Return(&'static str),
+            Invalid,
+        }
+        use Rejection::*;
+
+        let (_dir, ws) = fresh_workspace();
+        let stable = ws.new_task("fixture".into(), "".into()).unwrap().stable;
+        ws.switch_queue(RECEIVER).unwrap();
+        let repo = ws.repo().unwrap();
+
+        // Existing queue trees can contain keys that assign never generates.
+        for (key, listed_source, rejection) in [
+            ("sender", "sender", Remove(None)),
+            ("review-1", RECEIVER, Remove(Some(RECEIVER))),
+            ("sender-text", "sender", Return("review-text")),
+            ("sender-", "sender", Return("review-")),
+            ("-1", "", Invalid),
+            ("bad.name-1", "bad.name", Invalid),
+            ("team-blue-1", "team-blue", Return("review-1")),
+        ] {
+            queue::add_to_inbox(&repo, RECEIVER, key.into(), stable.clone(), "fixture").unwrap();
+            let items = ws.list_inbox().unwrap();
+            assert_eq!(items[0].key, key);
+            assert_eq!(items[0].source_queue, listed_source);
+
+            let result = ws.reject_inbox(key);
+            match rejection {
+                Invalid => assert!(matches!(result, Err(Error::Parse(_))), "{key}"),
+                Remove(source) => assert_eq!(result.unwrap(), source),
+                Return(return_key) => {
+                    assert_eq!(result.unwrap(), Some(listed_source));
+                    let returned = queue::read(&repo, listed_source).unwrap();
+                    assert_eq!(returned.ordered_inbox().next(), Some((return_key, &stable)));
+                }
+            }
+            // Even an invalid sender loses its entry before the return fails.
+            assert!(queue::read(&repo, RECEIVER).unwrap().inbox.is_empty());
+        }
+        assert_eq!(
+            queue::list_names(&repo).unwrap(),
+            [RECEIVER, "sender", "team-blue"]
+        );
     }
 
     #[test]

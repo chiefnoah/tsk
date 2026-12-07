@@ -31,6 +31,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-135 / tsk-126 | Stable-task detail, history, and link resolution use a read-only workspace handle. No production browser renderer opens Git or reads refs. | All 210 GET and HEAD responses matched `f95b2b9` byte for byte, including missing, symbolic, and corrupt tasks and a 110-commit first-parent history. |
 | tsk-136 | Stored references and terminal output use the same source scanner. Ordinary extraction does not build terminal text. | Against `fd0d8cd`, 27 inputs in each of two write color modes matched for CLI output, exit status, task property blobs, and backlinks. |
 | tsk-138 | Namespace names, queue names, and link prefixes use one name predicate. Namespace and queue errors retain their original labels. | All 380 command comparisons matched `5df4ae6`. All 202 rejected commands preserved refs and selectors. |
+| tsk-139 | The queue module owns inbox key parsing. Rejection reports the source to the CLI for its message and scoped push. | 48 listing and rejection cases matched `fde8bf4` for output, exit status, and stored trees. Five explicit-remote cases matched for ordered push refspecs. |
 
 ## Scope of review
 
@@ -94,6 +95,7 @@ After tsk-135, 252 tests passed with default features and 246 without them. Both
 After tsk-136, 258 tests passed with default features and 252 without them. Both configurations passed strict Clippy.
 Across 80,000 generated comparisons, terminal output, link order, stored targets, and parse outcomes matched `fd0d8cd`.
 After tsk-138, 259 tests passed with default features and 253 without them. Both configurations passed strict Clippy.
+After tsk-139, 260 tests passed with default features and 254 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 
