@@ -1,5 +1,6 @@
 use crate::errors::Result;
 use crate::object::{self, StableId};
+use crate::presentation::format_unix;
 use crate::workspace::{CLOSED_ON_KEY, Id, LogCommit, Workspace};
 use crate::{namespace, queue};
 use clap::{Args, Parser};
@@ -307,19 +308,8 @@ struct PropertyRow {
 }
 
 fn render_properties(ws: &Workspace, page_num: usize) -> Result<String> {
-    let repo = repo(ws)?;
     let namespace_name = ws.namespace()?;
-    let ns = namespace::read(&repo, &namespace_name)?;
-    let mut keys = BTreeSet::new();
-    for (_human, stable) in ns.mapping {
-        let Some(task) = object::read(&repo, &stable)? else {
-            continue;
-        };
-        for key in task.properties.into_keys() {
-            keys.insert(key);
-        }
-    }
-    let entries: Vec<_> = keys.into_iter().collect();
+    let entries = ws.namespace_property_keys(&namespace_name)?;
 
     let page_slice = paginate(&entries, page_num);
     let mut items = String::new();
@@ -1137,37 +1127,6 @@ h2{font-size:1.25rem}\
 }\
 </style>";
 
-fn format_unix(ts: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let delta = now - ts;
-    if delta < 0 {
-        return "in the future".to_string();
-    }
-    relative_time(delta as u64)
-}
-
-fn relative_time(secs: u64) -> String {
-    const M: u64 = 60;
-    const H: u64 = 60 * M;
-    const D: u64 = 24 * H;
-    if secs < M {
-        format!("{secs}s ago")
-    } else if secs < H {
-        format!("{}m ago", secs / M)
-    } else if secs < D {
-        format!("{}h ago", secs / H)
-    } else if secs < 30 * D {
-        format!("{}d ago", secs / D)
-    } else if secs < 365 * D {
-        format!("{}mo ago", secs / (30 * D))
-    } else {
-        format!("{}y ago", secs / (365 * D))
-    }
-}
-
 fn h(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -1472,6 +1431,60 @@ mod tests {
             !html.contains("owner") && !html.contains("alpha task"),
             "properties page should only show active namespace tasks: {html}"
         );
+    }
+
+    #[test]
+    fn property_keys_follow_namespace() {
+        let (_dir, ws) = fresh_workspace();
+        let first = ws.new_task("unqueued task".into(), "".into()).unwrap();
+        ws.add_property_value(first.id.into(), "zeta", "one")
+            .unwrap();
+        ws.add_property_value(first.id.into(), "alpha", "two")
+            .unwrap();
+        let second = ws
+            .new_task("second unqueued task".into(), "".into())
+            .unwrap();
+        ws.add_property_value(second.id.into(), "alpha", "three")
+            .unwrap();
+
+        // The page reads task trees, not the derived global property index.
+        let repo = repo(&ws).unwrap();
+        repo.find_reference("refs/tsk/properties/alpha")
+            .unwrap()
+            .delete()
+            .unwrap();
+        let missing = StableId("0000000000000000000000000000000000000000".into());
+        namespace::assign_id(&repo, "tsk", missing, "missing task").unwrap();
+        ws.switch_queue("empty").unwrap();
+
+        let html = render_properties(&ws, 1).unwrap();
+        let expected = "<ul><li><a href=\"/properties/alpha\"><code>alpha</code></a></li>\
+            <li><a href=\"/properties/status\"><code>status</code></a></li>\
+            <li><a href=\"/properties/zeta\"><code>zeta</code></a></li></ul>";
+        assert!(html.contains(expected), "{html}");
+        assert!(html.contains("Namespace <code>tsk</code>"), "{html}");
+        assert_eq!(
+            ws.namespace_property_keys("tsk").unwrap(),
+            ["alpha", "status", "zeta"]
+        );
+
+        ws.switch_namespace("other").unwrap();
+        let other = ws.new_task("other task".into(), "".into()).unwrap();
+        ws.add_property_value(other.id.into(), "owner", "other")
+            .unwrap();
+        let html = render_properties(&ws, 1).unwrap();
+        assert!(html.contains("Namespace <code>other</code>"), "{html}");
+        assert!(html.contains("/properties/owner"), "{html}");
+        assert!(!html.contains("/properties/alpha"), "{html}");
+        assert!(!html.contains("/properties/zeta"), "{html}");
+        assert_eq!(
+            ws.namespace_property_keys("tsk").unwrap(),
+            ["alpha", "status", "zeta"]
+        );
+
+        ws.switch_namespace("empty").unwrap();
+        let html = render_properties(&ws, 1).unwrap();
+        assert!(html.contains("<li><em>No properties</em></li>"), "{html}");
     }
 
     #[test]

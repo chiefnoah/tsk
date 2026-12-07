@@ -1,6 +1,7 @@
 use crate::errors::{self, Result};
 use crate::hooks::{self, HookId};
 use crate::parse_id;
+use crate::presentation::format_unix;
 use crate::workspace::{self, Id, InboxItem, LogCommit, QueueEnd, TaskIdentifier, Workspace};
 use crate::{
     HookAction, LogTarget, NamespaceAction, PropAction, QueueAction, RemoteAction, TaskId,
@@ -854,37 +855,6 @@ pub(crate) fn command_log(dir: PathBuf, target: LogTarget) -> Result<()> {
     Ok(())
 }
 
-fn format_unix(ts: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let delta = now - ts;
-    if delta < 0 {
-        return "in the future".to_string();
-    }
-    relative_time(delta as u64)
-}
-
-fn relative_time(secs: u64) -> String {
-    const M: u64 = 60;
-    const H: u64 = 60 * M;
-    const D: u64 = 24 * H;
-    if secs < M {
-        format!("{secs}s ago")
-    } else if secs < H {
-        format!("{}m ago", secs / M)
-    } else if secs < D {
-        format!("{}h ago", secs / H)
-    } else if secs < 30 * D {
-        format!("{}d ago", secs / D)
-    } else if secs < 365 * D {
-        format!("{}mo ago", secs / (30 * D))
-    } else {
-        format!("{}y ago", secs / (365 * D))
-    }
-}
-
 pub(crate) fn command_prop(dir: PathBuf, action: PropAction, headers: bool) -> Result<()> {
     let ws = Workspace::from_path(dir.clone())?;
     match action {
@@ -1294,19 +1264,6 @@ pub(crate) fn command_hook(dir: PathBuf, action: HookAction, headers: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn relative_time_breakpoints() {
-        assert_eq!(relative_time(0), "0s ago");
-        assert_eq!(relative_time(59), "59s ago");
-        assert_eq!(relative_time(60), "1m ago");
-        assert_eq!(relative_time(3599), "59m ago");
-        assert_eq!(relative_time(3600), "1h ago");
-        assert_eq!(relative_time(86_399), "23h ago");
-        assert_eq!(relative_time(86_400), "1d ago");
-        assert_eq!(relative_time(30 * 86_400), "1mo ago");
-        assert_eq!(relative_time(365 * 86_400), "1y ago");
-    }
 
     #[test]
     fn picker_marks_current_and_appends_sentinel() {
