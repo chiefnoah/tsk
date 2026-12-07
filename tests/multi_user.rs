@@ -1714,16 +1714,11 @@ fn check_removal_retry(fault: LockedWrite) {
     );
     let source_after = tip(&source);
     let target_after = tip(&target);
-    match fault {
-        LockedWrite::Target => {
-            assert_eq!(target_after, target_before);
-            assert_eq!(backlinks(), "[[tsk-2]]\n[[tsk-3]]\n");
-        }
-        LockedWrite::Index => {
-            assert_ne!(target_after, target_before);
-            assert_eq!(backlinks(), "[[tsk-3]]\n");
-        }
-    }
+    assert_eq!(
+        target_after, target_before,
+        "neither ref can move if either lock fails"
+    );
+    assert_eq!(backlinks(), "[[tsk-2]]\n[[tsk-3]]\n");
     assert_eq!(tip(INDEX), index_before);
     assert_eq!(indexed(), "tsk-1\ttarget\n");
     let partial = all_tips();
@@ -1736,10 +1731,7 @@ fn check_removal_retry(fault: LockedWrite) {
     assert_eq!(tip(&source), source_after);
     assert_eq!(backlinks(), "[[tsk-3]]\n");
     assert_eq!(indexed(), "");
-    assert_eq!(
-        tip(&target) != target_after,
-        matches!(fault, LockedWrite::Target)
-    );
+    assert_ne!(tip(&target), target_after);
     assert_ne!(tip(INDEX), index_before);
     let repaired = all_tips();
     tsk_ok(path, &args);
