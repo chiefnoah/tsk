@@ -13,6 +13,7 @@ use crate::hooks::{
 use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
 use crate::patch;
+use crate::properties::{CLOSED_ON_KEY, STATUS_KEY};
 use crate::{merge, namespace, properties, queue, references};
 use git2::{Remote, Repository};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,13 +53,9 @@ const NAMESPACE_FILE: &str = "namespace";
 const QUEUE_FILE: &str = "queue";
 const REMOTE_FILE: &str = "remote";
 pub const DEFAULT_REMOTE: &str = "origin";
-/// Auto-managed property holding the task's lifecycle state. Set to
-/// `STATUS_OPEN` on creation and flipped to `STATUS_DONE` by [`Workspace::drop`].
-/// Queue membership is independent worklist placement, not lifecycle state.
-pub const STATUS_KEY: &str = "status";
+// Lifecycle is independent of queue membership.
 pub const STATUS_OPEN: &str = "open";
 pub const STATUS_DONE: &str = "done";
-pub const CLOSED_ON_KEY: &str = "closed-on";
 /// User-local state lives under `<git-dir>/<STATE_DIR>/` so it isn't tracked
 /// by the enclosing repo (the `.git/` directory is by definition not in the
 /// working tree). Each clone gets its own active namespace + queue.
@@ -2377,7 +2374,14 @@ mod test {
         let task = ws.new_task("task".into(), "".into()).unwrap();
         let id = task.id;
 
-        for key in properties::PROTECTED_KEYS {
+        for key in [
+            "status",
+            "closed-on",
+            "references",
+            "referenced-by",
+            "depends-on",
+            "blocks",
+        ] {
             let err = ws
                 .set_property(TaskIdentifier::Id(id), key, vec!["x".into()])
                 .expect_err("protected property should reject user mutation");

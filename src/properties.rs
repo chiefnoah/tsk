@@ -14,6 +14,8 @@ use git2::{Oid, Repository};
 use std::collections::BTreeMap;
 
 pub const PROP_REF_PREFIX: &str = "refs/tsk/properties/";
+pub const STATUS_KEY: &str = "status";
+pub const CLOSED_ON_KEY: &str = "closed-on";
 pub const REFERENCES_KEY: &str = "references";
 pub const REFERENCED_BY_KEY: &str = "referenced-by";
 pub const DEPENDS_ON_KEY: &str = "depends-on";
@@ -21,9 +23,9 @@ pub const BLOCKS_KEY: &str = "blocks";
 
 /// Properties managed by tsk itself. User-facing property mutation commands
 /// reject these keys; internal workspace operations may still update them.
-pub const PROTECTED_KEYS: &[&str] = &[
-    "status",
-    "closed-on",
+const PROTECTED_KEYS: &[&str] = &[
+    STATUS_KEY,
+    CLOSED_ON_KEY,
     REFERENCES_KEY,
     REFERENCED_BY_KEY,
     DEPENDS_ON_KEY,
