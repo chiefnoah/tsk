@@ -32,6 +32,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-136 | Stored references and terminal output use the same source scanner. Ordinary extraction does not build terminal text. | Against `fd0d8cd`, 27 inputs in each of two write color modes matched for CLI output, exit status, task property blobs, and backlinks. |
 | tsk-138 | Namespace names, queue names, and link prefixes use one name predicate. Namespace and queue errors retain their original labels. | All 380 command comparisons matched `5df4ae6`. All 202 rejected commands preserved refs and selectors. |
 | tsk-139 | The queue module owns inbox key parsing. Rejection reports the source to the CLI for its message and scoped push. | 48 listing and rejection cases matched `fde8bf4` for output, exit status, and stored trees. Five explicit-remote cases matched for ordered push refspecs. |
+| tsk-140 | `workspace/inbox.rs` owns the inbox workflows and their ref selection behind the existing `Workspace` API. | All 21 sync cases matched `974ea2d` for Git arguments, exit status, stdout, and local ref trees. A locked queue preserved the new namespace binding in both versions. |
 
 ## Scope of review
 
@@ -96,6 +97,7 @@ After tsk-136, 258 tests passed with default features and 252 without them. Both
 Across 80,000 generated comparisons, terminal output, link order, stored targets, and parse outcomes matched `fd0d8cd`.
 After tsk-138, 259 tests passed with default features and 253 without them. Both configurations passed strict Clippy.
 After tsk-139, 260 tests passed with default features and 254 without them. Both configurations passed strict Clippy.
+After tsk-140, 261 tests passed with default features and 255 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 

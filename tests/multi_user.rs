@@ -1085,6 +1085,28 @@ fn accept_task_id_assigns_unqueued_task_to_active_queue() {
 }
 
 #[test]
+fn accept_binds_before_queue_write() {
+    const QUEUE_REF: &str = "refs/tsk/queues/review";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_repo_with_commit(path);
+    tsk_ok(path, &["push", "offered task"]);
+    tsk_ok(path, &["assign", "review", "-R", ""]);
+    tsk_ok(path, &["namespace", "switch", "recipient"]);
+    let before = git(path, &["rev-parse", QUEUE_REF]);
+
+    // Block only the queue update. The earlier namespace binding persists.
+    std::fs::write(path.join(".git/refs/tsk/queues/review.lock"), b"").unwrap();
+    let (code, _, _) = tsk(path, &["--queue", "review", "accept", "tsk-1", "-R", ""]);
+    assert_ne!(code, 0);
+    assert_eq!(git(path, &["rev-parse", QUEUE_REF]), before);
+    assert_eq!(
+        git(path, &["show", "refs/tsk/namespaces/recipient:ids/1"]),
+        git(path, &["show", &format!("{QUEUE_REF}:inbox/tsk-1")]),
+    );
+}
+
+#[test]
 fn bare_accept_takes_top_inbox_item() {
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());

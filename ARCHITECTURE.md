@@ -43,7 +43,8 @@ tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
-workspace    -> commit, namespace_page, property_page, queue_page, task_page, repair, hooks, merge, namespace, object, patch, properties, queue, references, id
+workspace    -> commit, inbox, namespace_page, property_page, queue_page, task_page, repair, hooks, merge, namespace, object, patch, properties, queue, references, id
+inbox        -> namespace, object (StableId), properties, queue, id
 namespace_page -> page, namespace, references, object
 property_page -> page, namespace, object
 queue_page   -> page, queue, namespace_page, object
@@ -61,6 +62,7 @@ object       -> propvalue, ref_store
 ```
 
 - `src/workspace.rs` owns operation order, identifier resolution, lifecycle, dependency expansion, hook policy, repair, and sync coordination.
+- `src/workspace/inbox.rs` owns assignment, listing, acceptance, rejection, and the Git refs each operation needs. The CLI requests transport separately.
 - `src/object.rs` owns task trees and task birth. `src/ref_store.rs` owns Git signatures, sorted ref names, and linear commits.
 - `src/workspace/repair.rs` prunes orphan refs and repairs derived data. Interactive operations do not depend on its internals.
 - `src/workspace/commit.rs` reads host commits for the browser. It lists all parents and compares the tree against the first parent.
