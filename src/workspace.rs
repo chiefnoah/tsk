@@ -19,6 +19,7 @@ mod queue_order;
 mod queue_page;
 mod repair;
 mod sync;
+mod task_edit;
 pub(crate) mod task_page;
 mod task_queries;
 
@@ -31,7 +32,7 @@ use crate::hooks::{self, HookPhase, HookPolicy, IndexContext, IndexOp, RefSnapsh
 use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
 use crate::properties::STATUS_KEY;
-use crate::{namespace, properties, queue, references};
+use crate::{namespace, properties, queue};
 use git2::Repository;
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -337,60 +338,6 @@ impl Workspace {
             .ok_or_else(|| Error::Parse(format!("Task {name}/{id} not found in namespace")))?;
         let obj = Self::read_task_obj(&repo, &stable)?;
         Ok(Self::make_task(id, stable, obj))
-    }
-
-    fn refresh_reference_properties(
-        &self,
-        repo: &Repository,
-        task: &mut TaskObj,
-        source_id: Id,
-        source_stable: &StableId,
-    ) -> Result<references::Refresh> {
-        let active_namespace = self.namespace()?;
-        references::refresh_task(repo, &active_namespace, task, source_id, source_stable)
-    }
-
-    fn update_task_and_sync_refs(
-        &self,
-        repo: &Repository,
-        stable: &StableId,
-        task: &mut TaskObj,
-        source_id: Id,
-        message: &str,
-    ) -> Result<bool> {
-        let refresh = self.refresh_reference_properties(repo, task, source_id, stable)?;
-        let wrote = properties::update_task(repo, stable, task, message)?;
-        references::sync_referenced_by(
-            repo,
-            stable,
-            &refresh.source_ref,
-            &refresh.old_refs,
-            &refresh.new_refs,
-        )?;
-        Ok(wrote)
-    }
-
-    /// Persist any in-memory edits to a task. Returns `true` when the
-    /// underlying `object::update` actually wrote a new commit (i.e. the
-    /// resulting tree differs from the current tip); `false` on a no-op.
-    pub fn save_task(&self, task: &Task) -> Result<bool> {
-        Ok(self.save_task_with_outcome(task)?.wrote)
-    }
-
-    pub fn save_task_with_outcome(&self, task: &Task) -> Result<SaveTaskOutcome> {
-        let repo = self.repo()?;
-        let content = Self::task_content(&task.title, &task.body);
-        let mut task_obj = TaskObj {
-            content,
-            properties: task.attributes.clone(),
-        };
-        let created_dependencies = dependencies::expand(self, &mut task_obj, task.id)?;
-        let wrote =
-            self.update_task_and_sync_refs(&repo, &task.stable, &mut task_obj, task.id, "edit")?;
-        Ok(SaveTaskOutcome {
-            wrote,
-            created_dependencies,
-        })
     }
 
     fn with_pre_rollback<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {

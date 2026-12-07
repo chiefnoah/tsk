@@ -43,8 +43,8 @@ tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
-workspace    -> commit, creation, dependencies, hook_admin, inbox, lifecycle, namespace_page, offline_transfer, property_mutation, property_page, queue_order, queue_page, task_page, task_queries, repair, sync, hooks, namespace, object, properties, queue, references, id
-creation     -> dependencies, hooks, id, namespace, object, properties, queue, references
+workspace    -> commit, creation, dependencies, hook_admin, inbox, lifecycle, namespace_page, offline_transfer, property_mutation, property_page, queue_order, queue_page, task_edit, task_page, task_queries, repair, sync, hooks, namespace, object, properties, queue, id
+creation     -> dependencies, hooks, id, namespace, object, properties, queue, references, task_edit
 dependencies -> Workspace task creation, save, and push; id, object, properties, references
 hook_admin   -> hooks, Workspace ref history
 offline_transfer -> namespace, patch, Workspace task resolution
@@ -58,6 +58,7 @@ property_mutation -> hooks, properties, Workspace task load/save
 queue_page   -> page, queue, namespace_page, object
 task_page    -> namespace_page, namespace, object, id
 task_queries -> namespace, object, properties (STATUS_KEY), queue, id
+task_edit    -> dependencies, id, object, properties, references
 repair       -> namespace, object, properties, queue, references
 merge        -> namespace, object, properties, queue, references, ref_store
 references   -> namespace, object, properties, markup, task_link, id, task (legacy input acceptance)
@@ -70,7 +71,8 @@ properties   -> object, propvalue, ref_store
 object       -> propvalue, ref_store
 ```
 
-- `src/workspace.rs` owns identifier resolution, task edits, and shared hook execution.
+- `src/workspace.rs` owns identifier resolution and shared hook execution.
+- `src/workspace/task_edit.rs` expands dependencies, saves the source task and its property indices, then updates backlinks on target tasks.
 - `src/workspace/hook_admin.rs` manages shared hook scripts and clone-local approvals. Create and edit approve the blob only after the Git write succeeds.
 - `src/workspace/property_mutation.rs` owns add, set, and unset. It checks protected keys and applies the requested change again after the pre-hook.
 - `src/workspace/creation.rs` owns task birth, duplicate binding decisions, and the hook sequence for push and append.

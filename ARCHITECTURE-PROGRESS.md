@@ -42,6 +42,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-147 | `workspace/hook_admin.rs` owns hook administration. Create and edit share the script-write and local-approval sequence. | All 32 CLI cases matched `f952921` for output, history, scripts, and approval files. Two-clone transfers preserved blob-specific trust and execution behavior. |
 | tsk-148 | `workspace/offline_transfer.rs` owns workspace mbox export and import. Recipient binding starts after all task histories import. | Against `18e368d`, 12 exports matched byte for byte and 48 cross-import paths matched for histories, bindings, and re-exports. All 52 partial-failure and selector cases matched. |
 | tsk-149 | `workspace/task_queries.rs` owns stack, namespace, and open-task listings. | Against `8b92862`, 483 ordinary comparisons and 477 missing-data, corruption, and selector comparisons matched for output and exit status. No refs changed. |
+| tsk-150 | `workspace/task_edit.rs` owns the save workflow. Creation uses the same write path for updates to existing task refs. | Against `c6be92b`, 267 checkpoints matched for task histories, property indices, and backlinks. Ten fault-and-retry cases matched for partial writes. |
 
 ## Scope of review
 
@@ -116,6 +117,7 @@ After tsk-146, 267 tests passed with default features and 261 without them. Both
 After tsk-147, 268 tests passed with default features and 262 without them. Both configurations passed strict Clippy.
 After tsk-148, 269 tests passed with default features and 263 without them. Both configurations passed strict Clippy.
 After tsk-149, 270 tests passed with default features and 264 without them. Both configurations passed strict Clippy.
+After tsk-150, 271 tests passed with default features and 265 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 
@@ -135,3 +137,4 @@ Compared with binaries built from `b8b10b1`:
   Candidate `79bc38d` did not pass independent review. It kept empty index refs that ordinary writes delete. Decide how remote index deletion propagates before adopting a repair.
 - **tsk-130:** A closed output pipe can produce a panic. Specify silent success or a pipe-related exit status before changing the CLI output path.
 - **tsk-137:** For `before [[tsk-1]](https://example.org) after`, `fd0d8cd` stores no reference with color disabled and `[[tsk-1]]` with color forced. Choose one persistence rule before removing the compatibility check.
+- **tsk-151:** If backlink removal fails after the source commit, repeating the edit can leave the old backlink intact. `clean` repairs it. Both versions exhibited this behavior.

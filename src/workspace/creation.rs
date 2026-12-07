@@ -1,6 +1,8 @@
 //! Task birth, duplicate bindings, and admission to the active queue.
 
-use super::{QueueEnd, STATUS_DONE, STATUS_OPEN, Task, TaskIdentifier, Workspace, dependencies};
+use super::{
+    QueueEnd, STATUS_DONE, STATUS_OPEN, Task, TaskIdentifier, Workspace, dependencies, task_edit,
+};
 use crate::errors::{Error, Result};
 use crate::hooks::{HookPhase, IndexContext, IndexOp};
 use crate::id::Id;
@@ -48,9 +50,17 @@ impl Workspace {
         if dependencies::has_placeholders(&obj.content) {
             write_birth(repo, &obj, &stable, &msg)?;
             dependencies::expand(self, &mut obj, id)?;
-            self.update_task_and_sync_refs(repo, &stable, &mut obj, id, "expand-dependencies")?;
+            task_edit::persist(
+                repo,
+                &self.namespace()?,
+                &stable,
+                &mut obj,
+                id,
+                "expand-dependencies",
+            )?;
         } else {
-            let refresh = self.refresh_reference_properties(repo, &mut obj, id, &stable)?;
+            let refresh =
+                references::refresh_task(repo, &self.namespace()?, &mut obj, id, &stable)?;
             write_birth(repo, &obj, &stable, &msg)?;
             properties::reindex_task(repo, &stable, &obj.properties)?;
             references::sync_referenced_by(
@@ -88,7 +98,7 @@ impl Workspace {
             } else {
                 "expand-dependencies".to_string()
             };
-            self.update_task_and_sync_refs(repo, &stable, &mut obj, id, &msg)?;
+            task_edit::persist(repo, &self.namespace()?, &stable, &mut obj, id, &msg)?;
         }
         Ok(Self::make_task(id, stable, obj))
     }
@@ -113,8 +123,9 @@ impl Workspace {
         let mut obj = Self::read_task_obj(repo, &stable)?;
         let human = namespace::assign_id(repo, active_ns, stable.clone(), "assign-id")?;
         if !dependencies::expand(self, &mut obj, Id(human))?.is_empty() {
-            self.update_task_and_sync_refs(
+            task_edit::persist(
                 repo,
+                &self.namespace()?,
                 &stable,
                 &mut obj,
                 Id(human),

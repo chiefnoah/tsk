@@ -1602,6 +1602,53 @@ fn assign_without_target_uses_fzf_queue_picker() {
 }
 
 #[test]
+fn retry_repairs_missing_backlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_repo_with_commit(path);
+    for title in ["old target", "new target", "source"] {
+        tsk_ok(path, &["push", title]);
+    }
+    tsk_ok(path, &["edit", "-t", "3", "-b", "[[tsk-1]]"]);
+    let task_ref = |id| {
+        let stable = tsk_ok(path, &["show", "-t", id, "-i"]);
+        format!("refs/tsk/tasks/{}", stable.trim())
+    };
+    let source = task_ref("3");
+    let lock = path.join(".git").join(format!("{}.lock", task_ref("2")));
+
+    // The source and its index advance before the new target accepts the backlink.
+    std::fs::write(&lock, b"").unwrap();
+    let args = ["edit", "-t", "3", "-b", "[[tsk-2]]"];
+    assert_ne!(tsk(path, &args).0, 0);
+    let tip = git(path, &["rev-parse", &source]);
+    assert_eq!(
+        tsk_ok(path, &["prop", "get", "-t", "3", "references"]),
+        "[[tsk-2]]\n"
+    );
+    assert_eq!(
+        tsk_ok(path, &["prop", "values", "references"]),
+        "[[tsk-2]]\n"
+    );
+    for id in ["1", "2"] {
+        assert_ne!(tsk(path, &["prop", "get", "-t", id, "referenced-by"]).0, 0);
+    }
+
+    // The retry writes the missing backlink without a second source commit.
+    std::fs::remove_file(lock).unwrap();
+    tsk_ok(path, &args);
+    assert_eq!(git(path, &["rev-parse", &source]), tip);
+    assert_eq!(
+        tsk_ok(path, &["prop", "get", "-t", "2", "referenced-by"]),
+        "[[tsk-3]]\n"
+    );
+    assert_eq!(
+        tsk_ok(path, &["prop", "values", "referenced-by"]),
+        "[[tsk-3]]\n"
+    );
+}
+
+#[test]
 fn edit_body_flag_replaces_body_without_editor() {
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
