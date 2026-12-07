@@ -1,251 +1,260 @@
 # Architecture
 
-`tsk` is a task tracker that stores everything in git refs under
-`refs/tsk/*` of an enclosing repository. There are no working-tree
-files — pushing the host repo's refs carries the task state along
-with it. This document is a tour of the moving pieces; the user-
-facing crib sheet lives in [AGENTS.md](AGENTS.md).
+`tsk` stores task state in Git objects and `refs/tsk/*` inside an enclosing repository.
+It does not store task files in the worktree.
+Local selectors and hook approvals remain outside the shared refs.
+The command reference lives in `src/lib.rs` and `tsk --help`.
+`readme`, `AGENTS.md`, and `SKILL.md` serve users and agents.
 
-## On-disk layout
+## Public surfaces
 
-Everything lives inside the host repo's `.git` directory. Two
-classes:
+| Surface | Contract and implementation |
+| --- | --- |
+| `tsk`, `git tsk` | `src/bin/tsk.rs` and `src/bin/git-tsk.rs` call the same `tsk_cli::run()`. Clap definitions and dispatch live in `src/lib.rs`. |
+| CLI operations | Tasks, lifecycle, queue order, namespaces, properties, assignments, inboxes, history, hooks, repair, Git sync, and offline transfer. `src/commands.rs` owns command behavior and output. |
+| Invocation context | `-C` / `TSK_ROOT` selects a repository location. Global `-q` overrides the active queue. `--headers` adds table headers. |
+| Generated guidance | `completion` uses the Clap command model. `skill` emits the compiled-in `SKILL.md`. |
+| HTTP | `tsk serv` and `tsk-serv` use `src/serv.rs`. The default address is `127.0.0.1:7935`. |
+| MCP | Default Cargo feature `mcp` adds `tsk mcp`. `src/mcp.rs` serves tools over stdio. |
+| Rust library | `src/lib.rs` exports `run()`, `run_serv()`, and `errors`. Storage modules and `Workspace` are private modules, not an external domain API. |
+| Deployment | `flake.nix` exports the package, development environment, and modules. `module.nix` configures `services.tsk-serv`. `nix/home-manager/tsk.nix` installs `programs.tsk` and optional agent guidance. |
 
-- **Shared, pushed**: `refs/tsk/*` — the actual task data. Visible
-  to every clone via standard `git push` / `git fetch` once the
-  refspec is set up.
-- **Per-clone, not pushed**: `<git-dir>/tsk/{namespace,queue}` —
-  two tiny text files holding the active selectors. Each clone
-  picks its own.
+HTTP accepts only GET and HEAD.
+Routes expose queues, namespaces, properties, tasks by stable ID, their histories, and commit details.
+The server uses a synchronous TCP loop, not a general HTTP framework.
+It provides no authentication or TLS.
+Its read-only contract concerns task operations.
+`Workspace::from_path` can still create local selector files on first use.
 
-```
-<git-dir>/
-├── refs/
-│   └── tsk/
-│       ├── tasks/<stable-id>          # one ref per task; commit chain = task history
-│       ├── namespaces/<name>          # tree: { next, ids/<human-id> → <stable-id> }
-│       ├── queues/<name>              # tree: { index, can-pull, inbox/<key> → <stable-id> }
-│       └── properties/<key>           # tree: { <stable-id> → blob of values }
-└── tsk/
-    ├── namespace                      # active namespace (defaults to "tsk")
-    ├── queue                          # active queue     (defaults to "tsk")
-    └── remote                         # default git remote for sync (defaults to "origin")
-```
+MCP generates one tool per top-level CLI command, except `mcp` and `serv`.
+Each tool accepts `args: string[]` and optional `stdin: string`.
+It runs the current executable as a subprocess with the selected repository and queue.
+It returns captured stdout and stderr, with an error result for unsuccessful commands.
+It disables editors and interactive selectors.
+Its task-ID normalization can insert `-T` for a bare `tsk-N`.
+MCP is a writable CLI adapter, not a separate storage API or security sandbox.
+`--no-default-features` removes MCP and its optional dependencies.
 
-Every category except `tasks` is a tree; per-task histories are
-their own commit chain so each task's edit log stands on its own.
+## Boundaries and responsibilities
 
-## Identifiers
+```text
+bin/tsk, bin/git-tsk -> lib.rs -> commands.rs -> workspace.rs
+bin/tsk-serv         -> lib.rs -> serv.rs
+tsk mcp              -> mcp.rs -> child tsk -> CLI path
 
-Two layers of id, related but distinct:
-
-- **Stable id** = SHA-1 of the task's initial `content` blob. Same
-  body → same id, on every clone, forever. Used as the ref name
-  (`refs/tsk/tasks/<stable-id>`) and as the cross-namespace handle.
-- **Human id** = `tsk-<N>`. A small integer minted per-namespace by
-  the namespace's `next` counter. Always namespace-scoped: `tsk-5`
-  in namespace `alpha` is unrelated to `tsk-5` in namespace `tsk`.
-
-A namespace is essentially `human → stable` plus the `next` counter.
-
-```
-namespace tsk         namespace claude
-┌─ tsk-1 → 8f77…  ┐   ┌─ tsk-1 → 5c43…  ┐
-├─ tsk-2 → 2a09…  │   ├─ tsk-2 → 8f77…  │   ← same stable, different humans
-├─ tsk-3 → 0a2d…  │   └────────────────┘
-└─ next: 4        ┘
+workspace.rs -> object, namespace, queue, properties
+             -> references, merge, patch, hooks
 ```
 
-## Module map
+- `src/workspace.rs` owns operation order, identifier resolution, lifecycle, dependency expansion, hook policy, repair, and sync coordination.
+- `src/object.rs` owns task trees and task commits. Its `signature()` helper supplies Git identities to storage writers.
+- `src/namespace.rs` owns human-ID allocation and namespace trees.
+- `src/queue.rs` owns ordered worklists, inboxes, and pull policy.
+- `src/properties.rs` owns property indices, protected keys, and task-update/reindex coordination.
+- `src/propvalue.rs` owns the shared property codec.
+- `src/references.rs` owns link resolution, calculated references, backlinks, and binding selection.
+- `src/merge.rs` owns data-aware reconciliation. `src/patch.rs` owns offline transfer.
+- `src/hooks.rs` owns hook trees, approvals, execution context, and ref snapshots.
+- `src/task.rs` parses terminal markup and links. `src/fzf.rs` wraps the external picker.
+- `src/serv.rs` owns HTML, Markdown, routes, and direct read-side Git inspection.
 
-```mermaid
-graph TD
-    bin[bin/tsk + bin/git-tsk] --> lib[lib.rs<br/>CLI dispatch]
-    lib --> workspace
-    lib --> task[task.rs<br/>rich-text parser]
-    lib --> fzf[fzf.rs<br/>picker wrapper]
-    lib --> errors
+This is a responsibility map, not a strict dependency ladder.
+Storage modules use `git2` directly.
+HTTP reads some storage modules directly.
+Workspace sync uses the external `git` executable for transport.
+Command adapters also use external editors, `fzf`, and link openers.
+New task mutations belong in workspace orchestration, not in HTTP or MCP.
 
-    workspace --> object[object.rs<br/>task tree<br/>+ shared signature()]
-    workspace --> namespace[namespace.rs<br/>human ↔ stable]
-    workspace --> queue[queue.rs<br/>index + inbox]
-    workspace --> properties[properties.rs<br/>per-key indices]
-    workspace --> patch[patch.rs<br/>mbox export/import]
-    workspace --> merge[merge.rs<br/>3-way reconcile]
+## State ownership
 
-    object --> propvalue[propvalue.rs<br/>length-prefix codec]
-    properties --> propvalue
-    merge --> namespace
-    merge --> queue
-    merge --> object
-    patch --> object
+All shared categories point to commits.
+Their trees hold the following data:
+
+| Ref | Tree contents | Owner |
+| --- | --- | --- |
+| `refs/tsk/tasks/<stable-id>` | `content` plus one blob per property | Canonical task content, lifecycle, and stored properties |
+| `refs/tsk/namespaces/<name>` | `next`, `ids/<human-number>` → stable ID | Canonical human-ID bindings and allocation counter |
+| `refs/tsk/queues/<name>` | `index`, `can-pull`, `inbox-index`, `inbox/<key>` | Canonical queue order, inbox order, assignments, and pull policy |
+| `refs/tsk/properties/<key>` | `<stable-id>` → encoded values | Derived lookup index, not the owner of task properties |
+| `refs/tsk/hooks` | `pre/index/<op>`, `post/index/<op>`, `pre/prop/<key>`, `post/prop/<key>` | Shared executable hook scripts |
+
+`content` contains the full text.
+Its first line owns the title.
+The stable ID equals the Git blob OID of the initial normalized content.
+It remains unchanged after edits.
+Human IDs such as `tsk-5` identify bindings inside the active namespace.
+The same task can have different human IDs in different namespaces.
+
+Local files live under the repository path that `git2::Repository::discover` returns, followed by `tsk/`.
+That path can be a linked-worktree Git directory, not a literal `.git` directory.
+
+| Local state | Purpose |
+| --- | --- |
+| `namespace`, `queue` | Active selectors, both default to `tsk` |
+| `remote` | Optional default remote name. Without this file, `origin` applies only if that remote exists. |
+| `trusted-hooks` | Local approvals for exact hook identities and blob OIDs |
+| Git configuration | Existing remotes, identities, and optional refspecs from `git-setup` |
+| `refs/tsk-fetched/<remote>/*` | Local fetched snapshots for reconciliation and remote queue-deletion detection |
+
+Neither selectors nor approvals travel with `refs/tsk/*`.
+The queue override uses a process-wide `OnceLock`.
+CLI hook bypass uses a process-wide flag that each new workspace captures.
+These entry points do not provide independent contexts for repeated embedded CLI calls.
+
+## Lifecycle, links, and derived data
+
+`status` owns lifecycle independently of queue membership.
+Creation sets `open`.
+`drop` removes the task from the active queue and sets `done`, but retains history and namespace bindings.
+`drop -x` also records the enclosing repository HEAD in `closed-on`.
+`abandon` removes only active-queue membership.
+`reopen` sets `open` and normally queues the task.
+`reopen --no-queue` changes only lifecycle.
+`open` lists open tasks in the active namespace, including tasks without queue membership.
+
+Duplicate birth content does not overwrite an existing task.
+`Workspace::new_task` reuses an active-namespace binding and reopens a done task.
+It binds a globally unbound task.
+It rejects a task bound only in another namespace, with guidance to share or reopen it.
+
+Task text owns the calculated `references` and `referenced-by` properties.
+Reference repair resolves links through namespace bindings.
+Its canonical-binding selection prefers the active namespace, so repair context matters for ambiguous bindings.
+`[>title<]` placeholders create queued dependency tasks and become task links.
+That operation adds `depends-on` and reciprocal `blocks` values.
+Those values record dependency relationships, not merely every link in the body.
+
+User property commands reject `status`, `closed-on`, `references`, `referenced-by`, `depends-on`, and `blocks`.
+Internal operations maintain these protected keys.
+
+`tsk clean` is the repair entry point.
+It prunes missing-task entries from queue indices, property indices, and namespace bindings.
+It removes empty non-default queues.
+It rebuilds references and backlinks from content, then updates task trees and property indices.
+For legacy tasks without an open/done value, it infers status from membership in any queue.
+It preserves an existing open/done value.
+It does not reconstruct dependency intent from ordinary links or discard task histories.
+See `Workspace::clean`, `Workspace::gc_refs`, and `properties::update_task`.
+
+## Mutation and hook behavior
+
+A normal push follows this sequence in `Workspace::create_and_queue` and `Workspace::new_task`:
+
+```text
+pre/index/push
+  -> allocate namespace binding
+  -> create task commit
+  -> update property indices and backlinks
+  -> update queue
+  -> post/index/push
 ```
 
-`object.rs` is the choke point for git plumbing — every other
-storage module reuses its `signature()` helper so all writes carry
-the same author/committer.
+Dependency placeholders add further task and queue writes.
+These operations do not form one atomic multi-ref transaction.
+Repair handles specific partial-write states, not every possible interruption.
 
-## Task lifecycle
+Hooks cover the named index operations and explicit property mutations.
+They are not universal callbacks for every internal write or imported change.
+Hook context uses stdin and `TSK_*` environment variables.
+`src/hooks.rs` defines the exact context and recursion limit.
+Pre-hook failure aborts the operation and attempts to restore the snapshot of `refs/tsk/*`.
+Post-hook failure reports an error after the mutation, without rollback.
+Ref restoration does not reverse external script effects.
+`--no-hooks` and its alias `--no-verify` bypass hook execution.
 
-```
-            tsk push                tsk drop                tsk reopen
-no refs ──► open ─────────────────► done ─────────────────► open
-              │                      │                       │
-              │ tsk push <same body> │                       │
-              └──────────────────────┘ (reopen-on-duplicate)
-```
+## Sync and offline transfer
 
-`status` is an auto-managed property: `open` on creation, flipped to
-`done` on `tsk drop`. The task ref's commit chain is **never**
-deleted — `done` is just a property and the binding stays addressable
-(`tsk show -T tsk-N` keeps working). `tsk reopen` flips status back
-and re-pushes onto the active queue.
+`git-push` explicitly pushes `refs/tsk/*:refs/tsk/*`.
+`git-pull` fetches into `refs/tsk-fetched/<remote>/*` with `--prune --refmap=`.
+The empty refmap prevents configured fetch rules from overwriting local state before reconciliation.
 
-Pushing a body whose stable id already exists short-circuits to a
-reopen instead of clobbering — see `Workspace::new_task`.
+| Ref class | Reconciliation in `src/merge.rs` |
+| --- | --- |
+| Tasks | Fast-forward where possible. Divergence uses a three-way tree merge by default. |
+| Task content conflict | An editor receives conflict markers. A nonempty result creates a two-parent commit. Cancellation leaves the task ref unchanged. |
+| Task property conflict | The newer tip timestamp wins. The remote wins ties. The merge message records the choice. |
+| Tasks with `--rebase` | Replay local first-parent commits onto the remote tip and preserve authors. A conflict leaves the task ref unchanged. |
+| Namespaces | Data-aware merge. Remote bindings win collisions, and local bindings receive fresh human IDs. |
+| Queues | Three-way membership/map/policy reconciliation, with ordered index and inbox reconstruction. Previously fetched remote queue deletions also propagate. |
+| Other refs | Fetched refs force-update local counterparts, including property indices and hooks. No three-way merge applies. |
 
-## Operation flow: `tsk push "..."`
+The pull sequence reconciles tasks, namespaces, and queues before it copies other refs.
+It does not run `clean` as a final consistency pass.
+Fetched property indices can therefore replace locally refreshed indices.
+An absent remote task does not itself delete a local task.
 
-```
-new_task(title, body)
-        │
-        ▼  ① compute stable id (= SHA of content blob)
-        ▼  ② object::create   → refs/tsk/tasks/<sha>
-        ▼  ③ properties::reindex_task → refs/tsk/properties/status
-        ▼  ④ namespace::assign_id    → refs/tsk/namespaces/<active>
-push_task(task)
-        ▼  ⑤ queue::push_top         → refs/tsk/queues/<active>
-```
+`git-setup` adds fetch and push refspecs to Git configuration.
+Its push refspec changes plain `git push`: configured pushes carry task refs, not an implicit branch.
+Branches require an explicit branch refspec.
+Plain `git fetch` can force-overwrite task refs through the configured fetch rule.
+Use `tsk git-pull` for reconciliation.
 
-The order matters: a crash between any two steps leaves recoverable
-state because the most-derived ref (queue) is written last.
-`tsk fix-up` (see `Workspace::gc_refs`) is the idempotent cleanup
-pass that drops orphan property entries, ghost namespace bindings,
-empty queues, and dangling queue index entries.
+Assignment, acceptance, rejection, and inbox commands use scoped automatic sync in `src/commands.rs`.
+They select relevant refs rather than always syncing the whole tracker.
+`-R ""` disables these automatic paths.
+Automatic pushes are best-effort, not proof of remote delivery.
 
-## Trust model
+`export` and `import` use the custom mbox format in `src/patch.rs`, not `git am`.
+Headers include the stable ID, parent, and optional namespace binding.
+The body contains length-prefixed tree files and mboxrd escaping.
+Export follows first-parent history, not the full merge DAG.
+Import validates birth content against the claimed stable ID.
+`--bind` opts into namespace bindings.
 
-`tsk` borrows git's trust grain: if you accept a remote, you accept
-its bytes. The stable id is the SHA-1 of the **birth** content blob —
-the thing the task started life as — not a promise of immutability.
-`object::update` rewrites the content blob whenever someone runs
-`tsk edit`, and `git-pull` propagates those edits like any other
-commit. A teammate with push access to your shared origin can
-rewrite a task's body and the next pull will accept it. That's the
-feature, not a bug.
+## Compatibility, history, and trust
 
-What stable id *does* guarantee:
+Git history records the transition from filesystem tasks to ref-backed state.
+`a90f08e` introduced per-task histories.
+`804f08b` moved local selectors into the Git directory.
+`b7f430f` removed the legacy `.tsk/` migration.
+The current workspace opener requires an enclosing Git repository.
 
-- The same content always hashes to the same id, on every clone,
-  forever. That's why `new_task` short-circuits to a reopen on
-  duplicate content (`Workspace::new_task`).
-- An mbox patch series carries `X-Tsk-Stable-Id` and the receiver
-  verifies that the **first** commit's content blob hashes to it
-  (`patch::import_one_chain`). Tampered birth content is rejected.
-- Per-namespace human ids (`tsk-N`) are minted client-side and can
-  collide across clones; `git-pull` resolves collisions by
-  renumbering local bindings (see the reconciliation matrix below).
+`febcda7` removed the redundant title cache.
+Readers ignore old `title` blobs, and task writes omit them.
+`6b89838` added length-prefixed property values.
+`src/propvalue.rs` still reads legacy nonempty lines, but new writes use `size: N` blocks.
+The API uses strings and lossy UTF-8 decoding, not arbitrary-byte preservation.
+`5455356` folded the old `fix-up` repairs into `clean`.
+`9804c16` made status authoritative instead of equating lifecycle with queue membership.
+`b8b10b1` split hooks into pre and post phases.
 
-What it does *not* guarantee:
+Stable IDs identify birth content, not immutable current bodies or authenticated authors.
+Git identities remain self-asserted.
+The client does not sign or verify edits.
+Offline birth validation does not authenticate later edits.
 
-- Immutability of the body after birth. Edits are commits on the
-  task ref's chain; `object::read` returns the tip's tree.
-- Authenticity of the editor. Git author/committer fields are
-  self-asserted; tsk does not sign or verify them.
-- Server-side enforcement. None of the common hosts (GitHub,
-  Forgejo, Tangled, GitLab) expose per-refspace permissions —
-  branch/tag protection only covers `refs/heads/*` and
-  `refs/tags/*`. Any stronger integrity story has to live in the
-  tsk client.
+Remote data also includes executable hooks.
+Local hook creation and edits approve the new blob automatically.
+Pulled or changed hooks require local approval and fail closed without it.
+Approval covers the script bytes, not a sandbox.
+Approved scripts run with the process user's permissions.
+Neither task text nor a trusted remote grants hook approval.
 
-If your project needs body-level immutability or signed edits,
-build it on top: pin a property like `signature: <sig>` on every
-write and reject pulls that don't carry one. The current code base
-deliberately doesn't.
+The HTTP browser has no access-control layer.
+An external bind address exposes readable tracker data to reachable clients.
+MCP access grants the CLI operations that its tools expose, including mutations and sync.
 
-## Sync flow: `tsk git-pull`
+## Development verification
 
-```mermaid
-sequenceDiagram
-    participant Local
-    participant Remote
+1. For a bug, add a regression test before the fix.
+2. Observe the test failure.
+3. After the fix, run the same test.
+4. Run the CI checks from `.tangled/workflows/ci.yaml`:
 
-    Local->>Remote: git fetch --refmap= +refs/tsk/*:refs/tsk-fetched/<remote>/*
-    Note over Local: local refs/tsk/* untouched
+   ```sh
+   cargo check --locked
+   cargo build --locked
+   cargo test --locked
+   cargo test --locked --no-default-features
+   ```
 
-    loop tasks
-        Local->>Local: reconcile_task_refs<br/>(merge or rebase strategy)
-    end
-    loop namespaces
-        Local->>Local: reconcile_namespace_refs<br/>(remote-wins; auto-renumber on collision)
-    end
-    loop queues
-        Local->>Local: reconcile_queue_refs<br/>(3-way set/map merge)
-    end
-    Local->>Local: fast_forward_non_task_refs<br/>(properties, etc.)
-```
+5. Run `cargo fmt --check`.
+6. Run `cargo clippy --all-targets --all-features`.
+7. After a release rebuild, use `./target/release/tsk`, not an older installed binary.
 
-Why the shadow `refs/tsk-fetched/<remote>/*` namespace? So the local
-`refs/tsk/*` aren't clobbered before the reconcile pass gets a
-chance to run. `--refmap=` disables the configured fetch refspec so
-git doesn't sneakily perform the default mapping behind our back.
-
-Reconciliation per ref-class:
-
-| Ref class      | Strategy                                                         |
-| -------------- | ---------------------------------------------------------------- |
-| `tasks/*`      | git2 `merge_trees` 3-way; clean → merge commit, conflict → abort that task. `--rebase` replays local commits onto remote tip preserving authorship. |
-| `namespaces/*` | data-aware: remote wins on `human → stable` collision, local binding renumbered to a fresh id past `max(local.next, remote.next)`. |
-| `queues/*`     | per-stable 3-way set merge for `index`, per-key 3-way map merge for `inbox`, 3-way bool for `can_pull`. Empty base when no common ancestor. |
-| everything else (`properties/*`) | force-update from fetched (concurrent edits on the same key/task are rare and `tsk fix-up` reindexes anyway). |
-
-## Wire formats
-
-Two ways to ship state between repos:
-
-- **Standard git transport** (`tsk git-push` / `tsk git-pull`,
-  configured via `tsk git-setup`). Carries every `refs/tsk/*`
-  alongside ordinary branches.
-- **mbox patch series** (`tsk export` / `tsk import`). Each task
-  commit becomes one mbox entry: standard `From <sha>` separator,
-  RFC-822 headers including `X-Tsk-Stable-Id`, `X-Tsk-Parent`,
-  and an optional `X-Tsk-Namespace` binding hint, then a
-  size-prefixed dump of every file in the task tree between
-  `---tsk-tree---` and `---end---`. Survives strict mbox parsers
-  via standard mboxrd `From `-mangling. Stable id is verified on
-  import — tampered patches are rejected.
-
-## Per-clone overrides
-
-The active selectors live in `<git-dir>/tsk/{namespace,queue}`. Two
-ways to override per-invocation:
-
-- `tsk -q <queue> <command>` — global flag. A `OnceLock` set in
-  `dispatch` is consulted by `Workspace::queue()` before falling
-  back to the file.
-- `tsk switch <ns>` / `tsk queue switch <q>` — persists by
-  rewriting the file.
-
-## Property values
-
-Each property is a list of bytes-strings. Storage is length-prefixed
-blocks (`size: N\n<N bytes>\n`) inside the per-key blob, mirroring
-the patch wire format. This means values can contain anything,
-including newlines. The reader still tolerates the legacy
-line-split format and `tsk fix-up` migrates blobs on next save.
-
-## Reconciliation matrix
-
-| Drift class                                            | Detected by         | Fixed by                    |
-| ------------------------------------------------------ | ------------------- | --------------------------- |
-| Empty non-default queue                                | `gc_refs`           | delete the ref              |
-| Property index entry → missing task ref                | `gc_refs`           | `properties::set(empty)`    |
-| Namespace binding → missing task ref ("ghost")         | `gc_refs`           | rewrite namespace tree      |
-| Queue index entry → missing task ref ("orphan")        | `gc_refs`           | rewrite queue tree          |
-| Two clones diverged on the same task ref               | `git-pull` (tasks)  | merge or rebase             |
-| Two clones allocated the same human id                 | `git-pull` (ns)     | auto-renumber local         |
-| Two clones edited the same queue concurrently          | `git-pull` (queues) | 3-way set/map merge         |
-| Property blob in legacy line-split format              | `tsk fix-up`        | re-save with new codec      |
-
-`tsk fix-up` is the umbrella command that runs every one-shot
-migration plus `gc_refs`; safe to run repeatedly.
+Module-local tests cover codecs, storage, repair, parser behavior, merge conflicts, MCP, and HTML.
+`tests/multi_user.rs` covers CLI behavior across repositories and worktrees, sync, and transfer.
+`tests/hooks.rs` covers hook context, trust, rejection, rollback, and bypass behavior.
+Both integration suites use temporary repositories and built binaries.
+`flake.nix` also configures Clippy, rustfmt, and nixfmt pre-commit hooks.
+Architecture changes require tests at the affected boundary, not only storage-unit tests.

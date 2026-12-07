@@ -1,0 +1,36 @@
+# Architecture progress
+
+Start: `b8b10b1`. Branch: `refactor/architecture-audit`. The architecture map is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+The optimization queue lives in Git refs. Run `tsk --queue claude list -a` to see all open tasks.
+Each implementation commit names its task. The `closed-on` property identifies the verified commit.
+
+| Batch | Result | Evidence |
+| --- | --- | --- |
+| tsk-107 | Removed four unused dependencies. Kept the versions and checksums of all remaining packages. | Lockfile: 191 → 178 packages. Default tests: 193 passed before and after. Without MCP: 188 passed after. |
+
+## Scope of review
+
+| Area | Existing contract or deviation | Disposition |
+| --- | --- | --- |
+| CLI, MCP, HTTP | MCP derives its schema from Clap. HTTP duplicates some reads and presentation rules. | Reuse matching queries and parsers. Keep terminal styling and HTML escaping separate. |
+| Task identity and links | Exact birth bytes determine identity. Parsed links feed calculated references. | Keep byte-level and cross-renderer behavior tests. |
+| Storage and cleanup | Task trees own properties. Index refs support searches. Queue membership repairs only legacy status. | Consolidate identical writes and scans. Preserve tree formats. |
+| Configuration and hooks | CLI options use process-wide mutable state. Hook scripts use the local trust file. | Isolate invocation options. Preserve hook trust, error order, and rollback behavior. |
+| Build and tests | The published crate supports two feature sets. | CI runs the locked test suite for both. |
+| Errors and observability | Explicit sync reports errors. Automatic sync is best effort. CLI, HTTP, and MCP expose different error formats. | Preserve adapter contracts. Track the automatic sync decision in tsk-121. |
+| Authorization | Git transport supplies remote access control. The HTTP browser has no authentication. | Track remote access scope in tsk-119. |
+| Concurrent writes | One operation can update several refs. Hook children can update the same refs. | Track the required guarantees in tsk-118. |
+| Sync | Inbox refresh can replace local queue edits. Full pull can replace locally refreshed property indices. | Investigate with two-clone fixtures in tsk-117 and tsk-120. |
+
+## Decision records
+
+**ADR 1: Keep one command implementation.** MCP runs the CLI rather than calling storage or duplicating command dispatch.
+The subprocess preserves the CLI argument, output, exit, and editor contracts. Keep the read-only HTTP adapter separate.
+
+**ADR 2: Preserve compatibility at the data boundary.** Read legacy property values, title caches, and inbox formats from existing repositories.
+Write the current format. Keep the mbox reader and Git transport: they serve distinct transfer contracts.
+Remove private wrappers and dependencies only after caller checks and tests.
+
+**ADR 3: Preserve operation-specific failure semantics.** A failed pre-hook attempts rollback. A failed post-hook preserves the write.
+Share sequencing only where operations have the same contract. Do not introduce a global transaction or retry policy without the tsk-118 decision.
