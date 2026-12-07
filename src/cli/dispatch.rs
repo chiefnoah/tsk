@@ -2,9 +2,9 @@
 
 #[cfg(feature = "mcp")]
 use super::mcp;
-use super::{Cli, Commands};
+use super::{Cli, Commands, HookAction, NamespaceAction, PropAction, QueueAction, RemoteAction};
 use crate::errors::Result;
-use crate::workspace::Workspace;
+use crate::workspace::{Access, Workspace};
 use crate::{commands, hooks, serv, workspace};
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
@@ -14,6 +14,52 @@ use std::path::PathBuf;
 
 fn default_dir() -> Result<PathBuf> {
     Ok(current_dir()?)
+}
+
+fn access(command: &Commands) -> Access {
+    // Unknown operations default to writers. Inbox can pull even when it only lists entries.
+    match command {
+        Commands::List { .. }
+        | Commands::Open
+        | Commands::Find { .. }
+        | Commands::Show { .. }
+        | Commands::Follow { edit: false, .. }
+        | Commands::Log { .. }
+        | Commands::Export { .. }
+        | Commands::Serv { .. }
+        | Commands::Remote {
+            action: RemoteAction::Default | RemoteAction::SetDefault { .. },
+        }
+        | Commands::GitSetup { .. }
+        | Commands::Namespace {
+            action:
+                NamespaceAction::List { .. }
+                | NamespaceAction::Current { .. }
+                | NamespaceAction::Switch { .. }
+                | NamespaceAction::Tasks { .. }
+                | NamespaceAction::Props { .. },
+        }
+        | Commands::Switch { .. }
+        | Commands::Queue {
+            action: QueueAction::List | QueueAction::Current,
+        }
+        | Commands::Hook {
+            action:
+                HookAction::List
+                | HookAction::Show { .. }
+                | HookAction::Trust { .. }
+                | HookAction::Untrust { .. },
+        }
+        | Commands::Prop {
+            action:
+                PropAction::List { .. }
+                | PropAction::Get { .. }
+                | PropAction::Keys { .. }
+                | PropAction::Values { .. }
+                | PropAction::Find { .. },
+        } => Access::Read,
+        _ => Access::Write,
+    }
 }
 
 fn dispatch(cli: Cli) -> Result<()> {
@@ -27,7 +73,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         None => default_dir()?,
     };
     // Open only for repository commands; completion, skill, and MCP stay lazy.
-    let open = || Workspace::configured(dir.clone(), cli.queue.clone(), hook_policy);
+    let access = access(&cli.command);
+    let open = || Workspace::configured(dir.clone(), cli.queue.clone(), hook_policy, access);
     match cli.command {
         Commands::Init => Workspace::init(dir),
         Commands::Push { edit, body, title } => {
@@ -153,7 +200,7 @@ mod invocation_tests {
         let mut config = repo.config().unwrap();
         config.set_str("user.name", "Test").unwrap();
         config.set_str("user.email", "test@example.com").unwrap();
-        let ws = Workspace::from_path(dir.path().to_path_buf()).unwrap();
+        let ws = Workspace::from_path(dir.path().to_path_buf(), Access::Write).unwrap();
         let hook = hooks::HookId::index(hooks::HookPhase::Pre, hooks::IndexOp::Push);
         ws.create_hook(&hook, b"#!/bin/sh\nexit 1\n").unwrap();
         // Test policy reset without script execution in multithreaded libtest.
@@ -177,7 +224,7 @@ mod invocation_tests {
         assert!(ws.read_stack().unwrap().is_empty());
 
         // A fresh workspace and a later invocation must enforce hook trust again.
-        let fresh = Workspace::from_path(dir.path().to_path_buf()).unwrap();
+        let fresh = Workspace::from_path(dir.path().to_path_buf(), Access::Write).unwrap();
         assert!(
             fresh
                 .create_and_queue("Blocked".into(), String::new(), workspace::QueueEnd::Top)

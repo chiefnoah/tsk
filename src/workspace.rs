@@ -30,6 +30,7 @@ use crate::errors::{Error, Result};
 use crate::hooks::{self, HookPhase, HookPolicy, IndexContext, IndexOp, RefSnapshot};
 use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
+use crate::writer::{FAMILY_ENV, Writer};
 use crate::{namespace, properties, queue};
 use git2::Repository;
 use std::collections::BTreeMap;
@@ -161,6 +162,12 @@ pub struct LogCommit {
     pub summary: String,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Access {
+    Read,
+    Write,
+}
+
 pub struct Workspace {
     /// The user-local state directory: `<git-dir>/tsk/`. Holds the
     /// `namespace` and `queue` selectors — both per-clone, not pushed.
@@ -171,6 +178,7 @@ pub struct Workspace {
     dir: PathBuf,
     queue_override: Option<String>,
     hook_policy: HookPolicy,
+    writer: Option<Writer>,
 }
 
 impl Workspace {
@@ -193,14 +201,15 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn from_path(path: PathBuf) -> Result<Self> {
-        Self::configured(path, None, HookPolicy::Run)
+    pub(crate) fn from_path(path: PathBuf, access: Access) -> Result<Self> {
+        Self::configured(path, None, HookPolicy::Run, access)
     }
 
     pub(crate) fn configured(
         path: PathBuf,
         queue_override: Option<String>,
         hook_policy: HookPolicy,
+        access: Access,
     ) -> Result<Self> {
         let git_dir = find_git_dir(&path).ok_or(Error::Uninitialized)?;
         let state_dir = git_dir.join(STATE_DIR);
@@ -209,12 +218,19 @@ impl Workspace {
             // explicit init step.
             Self::init(path.clone())?;
         }
+        let writer = match access {
+            Access::Read => None,
+            Access::Write => Some(Writer::enter(
+                &Repository::open(&git_dir)?.commondir().join(STATE_DIR),
+            )?),
+        };
         Ok(Self {
             path: state_dir,
             git_dir,
             dir: path,
             queue_override,
             hook_policy,
+            writer,
         })
     }
 
@@ -353,21 +369,36 @@ impl Workspace {
     }
 
     fn with_pre_rollback<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let writer = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| Error::Parse("pre-hook requires write access".into()))?;
         let repo = self.repo()?;
         let snapshot = RefSnapshot::capture(&repo)?;
         match f() {
             Ok(val) => Ok(val),
             Err(err) => {
-                let _ = snapshot.restore(&repo);
+                if let Err(rollback) = writer.rollback(|| snapshot.restore(&repo)) {
+                    return Err(Error::HookRollback {
+                        hook: Box::new(err),
+                        rollback: Box::new(rollback),
+                    });
+                }
                 Err(err)
             }
         }
     }
 
     fn run_index_hook(&self, ctx: IndexContext) -> Result<()> {
-        let repo = self.repo()?;
         let spec = hooks::build_index_spec(&self.git_dir, &ctx);
-        hooks::run(&repo, &self.path, self.hook_policy, &spec)
+        self.run_hook(spec)
+    }
+
+    fn run_hook(&self, mut spec: hooks::HookSpec) -> Result<()> {
+        if let Some(writer) = &self.writer {
+            spec.env.insert(FAMILY_ENV.into(), writer.family().into());
+        }
+        hooks::run(&self.repo()?, &self.path, self.hook_policy, &spec)
     }
 
     pub fn property_keys(&self) -> Result<Vec<String>> {
@@ -618,7 +649,7 @@ mod test {
         let dir = tempfile::tempdir().unwrap();
         run_git_init(dir.path());
         Workspace::init(dir.path().to_path_buf()).unwrap();
-        let ws = Workspace::from_path(dir.path().to_path_buf()).unwrap();
+        let ws = Workspace::from_path(dir.path().to_path_buf(), Access::Write).unwrap();
         (dir, ws)
     }
 

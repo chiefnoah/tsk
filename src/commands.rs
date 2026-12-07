@@ -1335,6 +1335,7 @@ mod tests {
             original.clone(),
             Some("selected".into()),
             hooks::HookPolicy::Skip,
+            workspace::Access::Write,
         )
         .unwrap();
         assert_eq!(ws.dir(), original);

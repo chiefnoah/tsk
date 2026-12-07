@@ -18,6 +18,13 @@ pub enum Error {
     ParseId(#[from] std::num::ParseIntError),
     #[error("General parsing error: {0}")]
     Parse(String),
+    #[error("rollback conflict: another writer overlapped; retained current refs")]
+    RollbackConflict,
+    #[error("{hook}; {rollback}")]
+    HookRollback {
+        hook: Box<Error>,
+        rollback: Box<Error>,
+    },
     #[error("Error parsing bytes as utf-8: {0}")]
     FromUtf8(#[from] FromUtf8Error),
     #[error("No tasks on stack")]

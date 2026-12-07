@@ -223,9 +223,11 @@ Exit codes, output, and transactions:
   - Exit `0`: allows the operation. For existing-task operations (`drop`,
     `reopen`, `prop`), `tsk` reloads the task from git so child `tsk` edits made
     by the hook are preserved.
-  - Non-zero exit: prints the hook's `stderr`, restores `refs/tsk/*` to the
-    pre-hook snapshot (rolling back any child `tsk` writes), and cancels the
-    operation.
+  - Non-zero exit: cancels the operation and prints the hook error.
+    In isolation, `tsk` restores the snapshot, including the writes of synchronous hook children.
+    If an independent `tsk` writer overlaps the command, `tsk` instead reports a rollback conflict and exits `2`.
+    It keeps all current refs, including completed child writes. Inspect the task before retry.
+    This protection requires participating binaries. Direct Git writes and parallel or detached hook children do not get this protection.
 - **Post-hooks (`post/*`)**:
   - Run after the parent operation commits. On `post/index/push` and
     `post/index/append`, `TSK_TASK_ID` and `$3` contain the newly minted ID.

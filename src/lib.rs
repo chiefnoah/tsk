@@ -23,5 +23,6 @@ mod serv;
 mod task;
 mod task_link;
 mod workspace;
+mod writer;
 
 pub use cli::dispatch::{run, run_serv};
