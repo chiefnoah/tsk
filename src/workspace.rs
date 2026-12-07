@@ -5,6 +5,7 @@
 //! Two files select the active namespace and queue (defaults: `tsk` / `tsk`):
 //! `<git-dir>/tsk/namespace` and `<git-dir>/tsk/queue`.
 
+pub(crate) mod commit;
 mod repair;
 
 pub use repair::CleanReport;

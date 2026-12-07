@@ -43,7 +43,7 @@ tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, namespace, queue, object, properties, presentation, task_link, id
-workspace    -> repair, hooks, merge, namespace, object, patch, properties, queue, references, id
+workspace    -> commit, repair, hooks, merge, namespace, object, patch, properties, queue, references, id
 repair       -> namespace, object, properties, queue, references
 merge        -> namespace, object, properties, queue, references, ref_store
 references   -> namespace, object, properties, task, id
@@ -57,6 +57,7 @@ object       -> propvalue, ref_store
 - `src/workspace.rs` owns operation order, identifier resolution, lifecycle, dependency expansion, hook policy, repair, and sync coordination.
 - `src/object.rs` owns task trees and task birth. `src/ref_store.rs` owns Git signatures, sorted ref names, and linear commits.
 - `src/workspace/repair.rs` prunes orphan refs and repairs derived data. Interactive operations do not depend on its internals.
+- `src/workspace/commit.rs` reads host commits for the browser. It lists all parents and compares the tree against the first parent.
 - `src/namespace.rs` owns human-ID allocation and namespace trees.
 - `src/queue.rs` owns ordered worklists, inboxes, and pull policy.
 - `src/properties.rs` owns property indices, protected keys, and task-update/reindex coordination.
@@ -68,7 +69,7 @@ object       -> propvalue, ref_store
 - `src/task_link.rs` classifies bracket targets. The terminal and browser retain different delimiter rules and output escaping.
 - `src/presentation.rs` supplies relative timestamps to both adapters.
 - `src/id.rs` owns the namespace-scoped `tsk-N` type. The domain boundary test compiles the text parser without workspace or storage.
-- `src/serv.rs` owns HTML, Markdown, routes, and direct read-side Git inspection.
+- `src/serv.rs` owns HTML, Markdown, and routes. For commit pages it escapes metadata and renders one file change at a time.
 
 This is a responsibility map, not a strict dependency ladder.
 The graph omits shared `errors` imports and external crates.

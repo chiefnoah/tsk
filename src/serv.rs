@@ -4,10 +4,11 @@ use crate::object::{self, StableId};
 use crate::presentation::format_unix;
 use crate::properties::CLOSED_ON_KEY;
 use crate::task_link::{self, Target};
+use crate::workspace::commit::{CommitLookup, FileChange, LineKind};
 use crate::workspace::{LogCommit, Workspace};
 use crate::{namespace, queue};
 use clap::{Args, Parser};
-use git2::{Oid, Patch, Repository};
+use git2::{Oid, Repository};
 use pulldown_cmark::{CowStr, Event, Options, Parser as MarkdownParser, html};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -447,45 +448,43 @@ fn render_task_log(ws: &Workspace, stable: &str, page: usize) -> Result<String> 
 }
 
 fn render_commit(ws: &Workspace, oid: &str) -> Result<String> {
-    let repo = repo(ws)?;
-    let Ok(oid) = Oid::from_str(oid) else {
-        return page(
-            ws,
-            "Commit not found",
-            &format!("<h1>Commit not found</h1><p><code>{}</code></p>", h(oid)),
-        );
+    let mut diff = String::new();
+    let lookup = ws.read_commit(oid, |file| {
+        if diff.is_empty() {
+            diff.push_str("<div class=\"commit-diff\">");
+        }
+        render_file_change(&mut diff, file);
+    })?;
+    let commit = match lookup {
+        CommitLookup::Found(commit) => commit,
+        CommitLookup::Missing(label) => {
+            return page(
+                ws,
+                "Commit not found",
+                &format!("<h1>Commit not found</h1><p><code>{}</code></p>", h(&label)),
+            );
+        }
     };
-    let Ok(commit) = repo.find_commit(oid) else {
-        return page(
-            ws,
-            "Commit not found",
-            &format!(
-                "<h1>Commit not found</h1><p><code>{}</code></p>",
-                h(&oid.to_string())
-            ),
-        );
-    };
-    let author = commit.author();
-    let author_name = author.name().unwrap_or("unknown");
-    let author_email = author.email().unwrap_or("");
-    let summary = commit.summary().ok().flatten().unwrap_or("<no summary>");
-    let message = commit.message().unwrap_or("");
+    if diff.is_empty() {
+        diff.push_str("<p><em>No file changes.</em></p>");
+    } else {
+        diff.push_str("</div>");
+    }
+
     let mut parents = String::new();
-    for parent in commit.parents() {
-        let parent_oid = parent.id().to_string();
+    for parent_oid in &commit.parents {
         parents.push_str(&format!(
             "<li><a href=\"/commits/{0}\"><code>{1}</code></a></li>",
-            h(&parent_oid),
+            h(parent_oid),
             h(&parent_oid[..parent_oid.len().min(12)])
         ));
     }
     if parents.is_empty() {
         parents.push_str("<li><em>none</em></li>");
     }
-    let diff = render_commit_diff(&repo, &commit)?;
     page(
         ws,
-        &format!("Commit {}", &oid.to_string()[..12]),
+        &format!("Commit {}", &commit.oid[..12]),
         &format!(
             "<h1>Commit <code>{}</code></h1>\
              <p class=\"meta\">{} &lt;{}&gt; ({})</p>\
@@ -493,86 +492,55 @@ fn render_commit(ws: &Workspace, oid: &str) -> Result<String> {
              <pre>{}</pre>\
              <h2>Parents</h2><ul>{parents}</ul>\
              <h2>Changes</h2>{diff}",
-            h(&oid.to_string()),
-            h(author_name),
-            h(author_email),
-            h(&format_unix(commit.time().seconds())),
-            h(summary),
-            h(message)
+            h(&commit.oid),
+            h(&commit.author),
+            h(&commit.email),
+            h(&format_unix(commit.timestamp)),
+            h(&commit.summary),
+            h(&commit.message)
         ),
     )
 }
 
-fn render_commit_diff(repo: &Repository, commit: &git2::Commit<'_>) -> Result<String> {
-    let new_tree = commit.tree()?;
-    let old_tree = commit
-        .parent(0)
-        .ok()
-        .map(|parent| parent.tree())
-        .transpose()?;
-    let diff = repo.diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), None)?;
-    if diff.deltas().len() == 0 {
-        return Ok("<p><em>No file changes.</em></p>".to_string());
-    }
+fn render_file_change(out: &mut String, file: FileChange) {
+    out.push_str(&format!(
+        "<section class=\"diff-file\"><header><code>{}</code>",
+        h(&file.path)
+    ));
+    let Some(patch) = file.patch else {
+        out.push_str(
+            "</header><p class=\"diff-binary\"><em>Binary file changed</em></p></section>",
+        );
+        return;
+    };
 
-    let mut out = String::from("<div class=\"commit-diff\">");
-    for index in 0..diff.deltas().len() {
-        let delta = diff.get_delta(index).expect("diff delta index");
-        let old_path = delta.old_file().path().map(|p| p.to_string_lossy());
-        let new_path = delta.new_file().path().map(|p| p.to_string_lossy());
-        let display_path = new_path
-            .as_deref()
-            .or(old_path.as_deref())
-            .unwrap_or("unknown");
-        let patch = Patch::from_diff(&diff, index)?;
-        let stats = patch.as_ref().map(Patch::line_stats).transpose()?;
-        let stat = stats
-            .map(|(_, additions, deletions)| {
-                format!(
-                    "<span class=\"diff-stat\"><ins>+{additions}</ins> <del>-{deletions}</del></span>"
-                )
-            })
-            .unwrap_or_default();
+    out.push_str(&format!(
+        "<span class=\"diff-stat\"><ins>+{}</ins> <del>-{}</del></span></header>\
+         <div class=\"diff-scroll\"><table aria-label=\"File diff\"><tbody>",
+        patch.additions, patch.deletions
+    ));
+    for hunk in patch.hunks {
         out.push_str(&format!(
-            "<section class=\"diff-file\"><header><code>{}</code>{stat}</header>",
-            h(display_path)
+            "<tr class=\"diff-hunk\"><td colspan=\"3\"><code>{}</code></td></tr>",
+            h(&hunk.header)
         ));
-
-        let Some(patch) = patch else {
-            out.push_str("<p class=\"diff-binary\"><em>Binary file changed</em></p></section>");
-            continue;
-        };
-        out.push_str("<div class=\"diff-scroll\"><table aria-label=\"File diff\"><tbody>");
-        for hunk_index in 0..patch.num_hunks() {
-            let (hunk, line_count) = patch.hunk(hunk_index)?;
+        for line in hunk.lines {
+            let (class, marker) = match line.kind {
+                LineKind::Added => ("diff-add", "+"),
+                LineKind::Deleted => ("diff-del", "-"),
+                LineKind::Note => ("diff-note", "\\"),
+                LineKind::Context => ("diff-context", " "),
+            };
             out.push_str(&format!(
-                "<tr class=\"diff-hunk\"><td colspan=\"3\"><code>{}</code></td></tr>",
-                h(String::from_utf8_lossy(hunk.header()).trim_end())
+                "<tr class=\"{class}\"><td class=\"diff-line-no\">{}</td>\
+                 <td class=\"diff-line-no\">{}</td><td class=\"diff-code\"><code>{marker}{}</code></td></tr>",
+                line.old_number.map(|n| n.to_string()).unwrap_or_default(),
+                line.new_number.map(|n| n.to_string()).unwrap_or_default(),
+                h(&line.content)
             ));
-            for line_index in 0..line_count {
-                let line = patch.line_in_hunk(hunk_index, line_index)?;
-                let (class, marker) = match line.origin() {
-                    '+' => ("diff-add", "+"),
-                    '-' => ("diff-del", "-"),
-                    '\\' => ("diff-note", "\\"),
-                    _ => ("diff-context", " "),
-                };
-                let content = String::from_utf8_lossy(line.content());
-                let content = content.strip_suffix('\n').unwrap_or(&content);
-                let content = content.strip_suffix('\r').unwrap_or(content);
-                out.push_str(&format!(
-                    "<tr class=\"{class}\"><td class=\"diff-line-no\">{}</td>\
-                     <td class=\"diff-line-no\">{}</td><td class=\"diff-code\"><code>{marker}{}</code></td></tr>",
-                    line.old_lineno().map(|n| n.to_string()).unwrap_or_default(),
-                    line.new_lineno().map(|n| n.to_string()).unwrap_or_default(),
-                    h(content)
-                ));
-            }
         }
-        out.push_str("</tbody></table></div></section>");
     }
-    out.push_str("</div>");
-    Ok(out)
+    out.push_str("</tbody></table></div></section>");
 }
 
 fn render_log_page(
@@ -1207,6 +1175,8 @@ fn write_response(
 
 #[cfg(test)]
 mod tests {
+    mod commits;
+
     use super::*;
 
     fn run_git_init(p: &std::path::Path) {
