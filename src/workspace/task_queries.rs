@@ -1,6 +1,6 @@
 //! Read queue, namespace, and open-task listings for Workspace callers.
 
-use super::{OpenTaskEntry, TaskRow, Workspace, ns_reverse};
+use super::{OpenTaskEntry, TaskRow, TextCache, Workspace, ns_reverse};
 use crate::errors::Result;
 use crate::id::Id;
 use crate::object::{self, StableId};
@@ -113,18 +113,13 @@ impl Workspace {
             .collect()
     }
 
-    /// Read one namespace once. Release each task body before the next lookup.
     pub(crate) fn visit_namespace_text(
         &self,
         name: &str,
-        mut visit: impl FnMut(Id, &str, &str),
+        cache: &mut TextCache,
+        visit: impl FnMut(Id, &str, &str),
     ) -> Result<()> {
-        let repo = self.repo()?;
-        for (human, stable) in namespace::read(&repo, name)?.mapping {
-            let task = object::read(&repo, &stable)?.unwrap_or_default();
-            visit(Id(human), task.title(), task.body());
-        }
-        Ok(())
+        cache.visit(&self.repo()?, name, visit)
     }
 
     /// Every open task bound in the active namespace, annotated with queue

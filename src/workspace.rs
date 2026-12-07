@@ -23,8 +23,10 @@ mod task_edit;
 pub(crate) mod task_page;
 mod task_queries;
 mod task_write;
+mod text_cache;
 
 pub use repair::CleanReport;
+pub(crate) use text_cache::TextCache;
 
 use crate::errors::{Error, Result};
 use crate::hooks::{self, HookPhase, HookPolicy, IndexContext, IndexOp, RefSnapshot};

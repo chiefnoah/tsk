@@ -36,6 +36,10 @@ Its task-ID normalization can insert `-T` for a bare `tsk-N`.
 MCP is a writable CLI adapter, not a separate storage API or security sandbox.
 `--no-default-features` removes MCP and its optional dependencies.
 
+LSP completion keeps text for the four most recent repository and namespace pairs in memory.
+Each request checks the namespace ref for changed bindings and the bound task refs for changed text.
+The cache reads each changed task at the observed commit. It writes nothing to the repository.
+
 ## Boundaries and responsibilities
 
 The [source dependency graph](docs/imports.txt) lists local imports and explicit module paths across `src/`.

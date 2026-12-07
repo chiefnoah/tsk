@@ -119,12 +119,13 @@ pub(crate) fn read_title(repo: &Repository, id: &StableId) -> Result<Option<Stri
 }
 
 pub fn read(repo: &Repository, id: &StableId) -> Result<Option<Task>> {
-    let Ok(r) = repo.find_reference(&id.refname()) else {
+    let Some(target) = ref_store::direct_tip(repo, &id.refname()) else {
         return Ok(None);
     };
-    let Some(target) = r.target() else {
-        return Ok(None);
-    };
+    read_at_commit(repo, target).map(Some)
+}
+
+pub(crate) fn read_at_commit(repo: &Repository, target: Oid) -> Result<Task> {
     let commit = repo.find_commit(target)?;
     let tree = commit.tree()?;
     let mut task = Task::default();
@@ -141,7 +142,7 @@ pub fn read(repo: &Repository, id: &StableId) -> Result<Option<Task>> {
             }
         }
     }
-    Ok(Some(task))
+    Ok(task)
 }
 
 pub fn list_all(repo: &Repository) -> Result<Vec<StableId>> {

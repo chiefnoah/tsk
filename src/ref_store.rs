@@ -3,6 +3,11 @@
 use crate::errors::Result;
 use git2::{Oid, Repository, Signature};
 
+/// Task and namespace readers treat missing or symbolic refs as absent.
+pub(crate) fn direct_tip(repo: &Repository, name: &str) -> Option<Oid> {
+    repo.find_reference(name).ok()?.target()
+}
+
 /// Use the local Git identity, or the existing `tsk@local` fallback.
 pub(crate) fn signature(repo: &Repository) -> Signature<'static> {
     repo.signature()

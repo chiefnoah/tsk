@@ -34,13 +34,7 @@ pub struct Namespace {
 }
 
 pub fn read(repo: &Repository, name: &str) -> Result<Namespace> {
-    let Ok(r) = repo.find_reference(&refname(name)) else {
-        return Ok(Namespace {
-            next: 1,
-            mapping: BTreeMap::new(),
-        });
-    };
-    let Some(target) = r.target() else {
+    let Some(target) = ref_store::direct_tip(repo, &refname(name)) else {
         return Ok(Namespace {
             next: 1,
             mapping: BTreeMap::new(),

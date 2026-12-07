@@ -7,7 +7,7 @@ mod search;
 mod views;
 
 use crate::errors::{Error, Result};
-use crate::workspace::Workspace;
+use crate::workspace::{TextCache, Workspace};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Exit, Notification as _,
@@ -33,6 +33,7 @@ struct Session {
     override_dir: Option<PathBuf>,
     root: PathBuf,
     views: views::Views,
+    text: TextCache,
 }
 
 impl Session {
@@ -160,7 +161,7 @@ impl Session {
         }))
     }
 
-    fn complete(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
+    fn complete(&mut self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let cursor = params.text_document_position;
         let uri = &cursor.text_document.uri;
         let Some(context) = self
@@ -178,7 +179,7 @@ impl Session {
             None => ws.namespace()?,
         };
         let mut matches = Vec::new();
-        ws.visit_namespace_text(&namespace, |id, title, body| {
+        ws.visit_namespace_text(&namespace, &mut self.text, |id, title, body| {
             if let Some(item) = context.item(id, title, body) {
                 matches.push(item);
             }
@@ -271,6 +272,7 @@ pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<
         override_dir,
         root,
         views: views::Views::default(),
+        text: TextCache::default(),
     };
     for message in &connection.receiver {
         match message {
