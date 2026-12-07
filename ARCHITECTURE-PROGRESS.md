@@ -19,6 +19,9 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-116 | Removed unused private operations for append, export, pull, and hard deletion. Kept CLI append and batch export. | Caller audit and 193 passing tests. Cargo rejects new dead private code. |
 | tsk-122 | Scoped transfers share property-ref discovery. The CLI deletes remote queues by name. | Tests check exact ref selection and errors for unreadable indices. |
 | tsk-123 | The mbox importer no longer creates the obsolete title cache. | Import and export tests compare tree IDs and legacy blobs. Cross-version checks passed in both directions. |
+| tsk-124 | The parser and ID guard compiles without a second test harness. Removed unreachable parser states and the production dead-code exemption. | A workspace import fails to compile in the guard. Parser tests run once. |
+| tsk-125 | Hook tests execute real scripts through CLI subprocesses. In-process tests check invocation policy without executing scripts. | Before isolation: 7 failures in 24 parallel library runs. After: 0 in 24, then 48 mixed runs passed. |
+| tsk-128 | Lifecycle writes and user mutation guards share the same `status` and `closed-on` definitions. | Tests check literal CLI keys independently of the internal list. |
 
 ## Scope of review
 
@@ -51,3 +54,22 @@ They differ on nested delimiters, styling, and escaping. A shared renderer would
 
 **ADR 5: Share linear commits, not all Git writes.** Ordinary edits skip unchanged trees and append to the previous commit.
 Task birth starts a new history. Merge and import supply their own parents and authors. Keep those paths distinct.
+
+## Compatibility checks
+
+Compared with binaries built from `b8b10b1`:
+
+- All 73 CLI help pages matched byte for byte.
+- All 38 MCP tool schemas matched. A successful `show` call and a missing-task error returned the same responses.
+- Sixteen HTTP GET and HEAD responses matched in status, headers, redirects, and body bytes.
+- Old and new binaries exchanged mbox histories with multiline properties. Stable IDs, visible task data, and canonical tree entries matched.
+- The baseline importer adds a redundant `title` blob. The current importer omits it, as ordinary task creation does.
+- On one 64-task fixture, nine warm debug runs per command took at most 8.8 ms for `list`, `open`, `show`, and `namespace props`. This is a local measurement.
+
+## Pending contracts
+
+- **tsk-117:** In a two-clone fixture, `inbox` replaced an unpushed queue entry. The task remained readable by ID. Decide whether refresh merges, rejects divergence, or displays a snapshot.
+- **tsk-118 / tsk-121:** Define concurrent rollback and transfer guarantees separately from the exit status of best-effort sync. Automatic retries cannot safely replay an arbitrary hook.
+- **tsk-119 / tsk-126:** Decide which host commits remote browser users can read. Preserve missing-task rows and paginated reads when isolating browser queries.
+- **tsk-120:** A two-clone pull lost a `prop find` result while the task retained its property. `clean` restored the result.
+  Candidate `79bc38d` did not pass independent review. It kept empty index refs that ordinary writes delete. Decide how remote index deletion propagates before adopting a repair.
