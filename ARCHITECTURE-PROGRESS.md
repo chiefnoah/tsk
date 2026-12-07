@@ -8,6 +8,9 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | Batch | Result | Evidence |
 | --- | --- | --- |
 | tsk-107 | Removed four unused dependencies. Kept the versions and checksums of all remaining packages. | Lockfile: 191 → 178 packages. Default tests: 193 passed before and after. Without MCP: 188 passed after. |
+| tsk-109 | CLI and HTTP share history timestamps. The browser uses the namespace property query. | Tests cover missing indices, namespace isolation, and time boundaries. |
+| tsk-110 | Create, edit, and queue hooks use the same task-content bytes. | Tests compare the stable ID and hook stdin for empty, whitespace-only, and dependency bodies. |
+| tsk-116 | Removed unused private operations for append, export, pull, and hard deletion. Kept CLI append and batch export. | Caller audit and 193 passing tests. Cargo rejects new dead private code. |
 
 ## Scope of review
 

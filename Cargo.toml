@@ -10,6 +10,9 @@ homepage = "https://tsk.ngp.computer/"
 readme = "readme"
 authors = ["Noah Pederson <noah@packetlost.dev>"]
 
+[lints.rust]
+dead_code = "deny"
+
 [features]
 default = ["mcp"]
 mcp = ["dep:rmcp", "dep:serde_json", "dep:tokio"]
