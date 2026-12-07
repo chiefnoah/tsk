@@ -38,16 +38,23 @@ MCP is a writable CLI adapter, not a separate storage API or security sandbox.
 ## Boundaries and responsibilities
 
 ```text
-bin/tsk, bin/git-tsk -> lib.rs -> commands.rs -> workspace.rs
-bin/tsk-serv         -> lib.rs -> serv.rs
-tsk mcp              -> mcp.rs -> child tsk -> CLI path
-
-workspace.rs -> object, namespace, queue, properties
-             -> references, merge, patch, hooks
+tsk, git-tsk -> lib (Clap, dispatch) -> commands, workspace, serv, mcp
+tsk-serv     -> lib -> serv
+mcp          -> Clap model, child CLI
+commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
+serv         -> workspace, namespace, queue, object, presentation, task_link, id
+workspace    -> hooks, merge, namespace, object, patch, properties, queue, references, id
+merge        -> namespace, object, properties, queue, references
+references   -> namespace, object, properties, task, id
+task         -> task_link, id
+task_link    -> id
+hooks, namespace, patch, queue -> object
+properties   -> object, propvalue
+object       -> propvalue
 ```
 
 - `src/workspace.rs` owns operation order, identifier resolution, lifecycle, dependency expansion, hook policy, repair, and sync coordination.
-- `src/object.rs` owns task trees and task commits. Its `signature()` helper supplies Git identities to storage writers.
+- `src/object.rs` owns task trees and linear Git commits. Writers share its unchanged-tree check. Merge commits and task birth use distinct parent rules.
 - `src/namespace.rs` owns human-ID allocation and namespace trees.
 - `src/queue.rs` owns ordered worklists, inboxes, and pull policy.
 - `src/properties.rs` owns property indices, protected keys, and task-update/reindex coordination.
@@ -56,10 +63,14 @@ workspace.rs -> object, namespace, queue, properties
 - `src/merge.rs` owns data-aware reconciliation. `src/patch.rs` owns offline transfer.
 - `src/hooks.rs` owns hook trees, approvals, execution context, and ref snapshots.
 - `src/task.rs` parses terminal markup and links. `src/fzf.rs` wraps the external picker.
+- `src/task_link.rs` classifies bracket targets. The terminal and browser retain different delimiter rules and output escaping.
+- `src/presentation.rs` supplies relative timestamps to both adapters.
 - `src/id.rs` owns the namespace-scoped `tsk-N` type. The domain boundary test compiles the text parser without workspace or storage.
 - `src/serv.rs` owns HTML, Markdown, routes, and direct read-side Git inspection.
 
 This is a responsibility map, not a strict dependency ladder.
+The graph omits shared `errors` imports and external crates.
+The CLI handlers and MCP refer back to the Clap schema in `lib.rs`. Storage and domain code do not depend on dispatch.
 Storage modules use `git2` directly.
 HTTP reads some storage modules directly.
 Workspace sync uses the external `git` executable for transport.

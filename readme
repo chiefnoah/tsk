@@ -20,8 +20,7 @@ the former.
 Dependencies
 ------------
 
-tsk is written in Rust. To compile from source, a recent Rust toolchain is
-required. As of now, it is developed using Rust 1.81.0.
+Build `tsk` with a current stable Rust toolchain. The crate uses Rust 2024.
 
 Additionally, for fuzzy-finding functionality, the fzf command must be installed
 and in the shell's PATH.
@@ -69,13 +68,13 @@ Building
 --------
 
 ```sh
-cargo install --path .
+cargo install --locked --path .
 ```
 
-Build the optional MCP server with:
+The default build includes MCP. To install without MCP, run:
 
 ```sh
-cargo install --path . --features mcp
+cargo install --locked --path . --no-default-features
 ```
 
 Make sure ~/.cargo/bin is in your PATH.

@@ -8,9 +8,17 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | Batch | Result | Evidence |
 | --- | --- | --- |
 | tsk-107 | Removed four unused dependencies. Kept the versions and checksums of all remaining packages. | Lockfile: 191 → 178 packages. Default tests: 193 passed before and after. Without MCP: 188 passed after. |
+| tsk-108 | Moved namespace IDs below workspace orchestration. Removed the reverse dependencies from task markup and references. | The compiler checks the parser without the workspace module. |
 | tsk-109 | CLI and HTTP share history timestamps. The browser uses the namespace property query. | Tests cover missing indices, namespace isolation, and time boundaries. |
 | tsk-110 | Create, edit, and queue hooks use the same task-content bytes. | Tests compare the stable ID and hook stdin for empty, whitespace-only, and dependency bodies. |
+| tsk-111 | Property add, set, and unset use one hook sequence. | Tests cover pre-hook child edits, old and proposed values, no-ops, rollback, and post-hook failure. |
+| tsk-112 | Five storage writers share the linear commit operation. | History tests check parents, no-op writes, reflog messages, and non-commit refs. |
+| tsk-113 | Terminal and browser markup share bracket-target classification. | Tests distinguish namespaced and foreign links, malformed input, HTML escaping, and renderer-specific delimiters. |
+| tsk-114 | Cleanup reads each queue once. It validates all queues before deleting empty refs. | Review caught an early deletion on corrupt input. The new failure-order test failed before the correction and passed afterward. |
+| tsk-115 | Dispatch supplies invocation-local options. No queue or hook globals remain. | Same-process invocations select independent queues. A failed-input test caught premature bootstrap in both create commands. |
 | tsk-116 | Removed unused private operations for append, export, pull, and hard deletion. Kept CLI append and batch export. | Caller audit and 193 passing tests. Cargo rejects new dead private code. |
+| tsk-122 | Scoped transfers share property-ref discovery. The CLI deletes remote queues by name. | Tests check exact ref selection and errors for unreadable indices. |
+| tsk-123 | The mbox importer no longer creates the obsolete title cache. | Import and export tests compare tree IDs and legacy blobs. Cross-version checks passed in both directions. |
 
 ## Scope of review
 
@@ -19,7 +27,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | CLI, MCP, HTTP | MCP derives its schema from Clap. HTTP duplicates some reads and presentation rules. | Reuse matching queries and parsers. Keep terminal styling and HTML escaping separate. |
 | Task identity and links | Exact birth bytes determine identity. Parsed links feed calculated references. | Keep byte-level and cross-renderer behavior tests. |
 | Storage and cleanup | Task trees own properties. Index refs support searches. Queue membership repairs only legacy status. | Consolidate identical writes and scans. Preserve tree formats. |
-| Configuration and hooks | CLI options use process-wide mutable state. Hook scripts use the local trust file. | Isolate invocation options. Preserve hook trust, error order, and rollback behavior. |
+| Configuration and hooks | The workspace owns invocation options. Hook scripts use the local trust file. | Preserve hook trust, error order, and rollback behavior. |
 | Build and tests | The published crate supports two feature sets. | CI runs the locked test suite for both. |
 | Errors and observability | Explicit sync reports errors. Automatic sync is best effort. CLI, HTTP, and MCP expose different error formats. | Preserve adapter contracts. Track the automatic sync decision in tsk-121. |
 | Authorization | Git transport supplies remote access control. The HTTP browser has no authentication. | Track remote access scope in tsk-119. |
@@ -37,3 +45,9 @@ Remove private wrappers and dependencies only after caller checks and tests.
 
 **ADR 3: Preserve operation-specific failure semantics.** A failed pre-hook attempts rollback. A failed post-hook preserves the write.
 Share sequencing only where operations have the same contract. Do not introduce a global transaction or retry policy without the tsk-118 decision.
+
+**ADR 4: Share rules, not whole renderers.** Both adapters classify bracket contents and format elapsed time the same way.
+They differ on nested delimiters, styling, and escaping. A shared renderer would erase those differences or push them into callers.
+
+**ADR 5: Share linear commits, not all Git writes.** Ordinary edits skip unchanged trees and append to the previous commit.
+Task birth starts a new history. Merge and import supply their own parents and authors. Keep those paths distinct.
