@@ -53,8 +53,9 @@ merge        -> namespace, object, properties, queue, references, ref_store
 references   -> namespace, object, properties, markup, task_link, id, task (legacy input acceptance)
 task         -> markup, task_link, id
 markup       -> task_link
-task_link    -> id
+task_link    -> id, name
 hooks, namespace, patch, queue -> object, ref_store
+namespace, queue -> name
 properties   -> object, propvalue, ref_store
 object       -> propvalue, ref_store
 ```
@@ -69,6 +70,7 @@ object       -> propvalue, ref_store
 - `src/workspace/task_page.rs` reads stable tasks and first-parent history. The reader resolves task and commit links on demand with the same repository handle.
 - `src/page.rs` defines the page size and clamps page numbers for all browser lists.
 - `src/namespace.rs` owns human-ID allocation and namespace trees.
+- `src/name.rs` defines the nonempty name rule for namespaces, queues, and link prefixes: Unicode alphanumerics, `-`, or `_`. It does not trim or normalize input.
 - `src/queue.rs` owns ordered worklists, inboxes, and pull policy.
 - `src/properties.rs` owns property indices, protected keys, and task-update/reindex coordination.
 - `src/propvalue.rs` owns the shared property codec.

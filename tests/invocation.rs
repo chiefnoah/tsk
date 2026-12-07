@@ -66,6 +66,42 @@ fn invalid_input_skips_bootstrap() {
 }
 
 #[test]
+fn selector_name_contract() {
+    const SELECTED: &str = "équipe-東京_2";
+    const ERROR_EXIT: i32 = 2;
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path());
+    let run = |args: &[&str]| command(dir.path()).args(args).output().unwrap();
+
+    for (selector, kind) in [("namespace", "Namespace"), ("queue", "Queue")] {
+        assert_eq!(
+            success(run(&[selector, "switch", SELECTED])),
+            format!("Switched to {selector} '{SELECTED}'\n")
+        );
+
+        // A decomposed accent is not a Unicode alphanumeric character.
+        for invalid in ["", "bad/name", "e\u{301}"] {
+            let reason = if invalid.is_empty() {
+                format!("{kind} name cannot be empty")
+            } else {
+                format!("{kind} '{invalid}' must contain only alphanumerics, '-', or '_'")
+            };
+            let out = run(&[selector, "switch", invalid]);
+            assert_eq!(out.status.code(), Some(ERROR_EXIT));
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                out.stderr,
+                format!("General parsing error: {reason}\n").as_bytes()
+            );
+            assert_eq!(
+                success(run(&[selector, "current"])),
+                format!("{SELECTED}\n")
+            );
+        }
+    }
+}
+
+#[test]
 fn root_precedence() {
     let outside = tempfile::tempdir().unwrap();
     let first = tempfile::tempdir().unwrap();

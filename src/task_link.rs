@@ -16,25 +16,18 @@ pub(crate) fn parse(contents: &str) -> Option<Target<'_>> {
     }
 
     if let Some((namespace, rest)) = contents.split_once('/')
-        && valid_ident(namespace)
+        && crate::name::is_valid(namespace)
         && let Ok(id) = Id::from_str(rest)
     {
         return Some(Target::Namespaced { namespace, id });
     }
 
     if let Some((prefix, rest)) = contents.split_once('-')
-        && valid_ident(prefix)
+        && crate::name::is_valid(prefix)
         && let Ok(id) = rest.parse::<u32>()
     {
         return Some(Target::Foreign { prefix, id });
     }
 
     None
-}
-
-fn valid_ident(input: &str) -> bool {
-    !input.is_empty()
-        && input
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
 }

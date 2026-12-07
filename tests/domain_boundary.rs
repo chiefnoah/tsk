@@ -10,6 +10,9 @@ mod id;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/markup.rs"]
 mod markup;
+#[allow(dead_code)] // The parser needs the predicate but not the CLI diagnostic.
+#[path = "../src/name.rs"]
+mod name;
 #[path = "../src/task_link.rs"]
 mod task_link;
 #[allow(dead_code, unused_imports)]

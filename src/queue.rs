@@ -9,7 +9,7 @@
 //! Queues are pushed/shared (refspec `refs/tsk/*`). The active queue per-user
 //! is selected by `<git-dir>/tsk/queue`.
 
-use crate::errors::{Error, Result};
+use crate::errors::Result;
 use crate::object::StableId;
 use crate::ref_store;
 use git2::{Oid, Repository};
@@ -27,18 +27,7 @@ pub fn refname(name: &str) -> String {
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty() {
-        return Err(Error::Parse("Queue name cannot be empty".into()));
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err(Error::Parse(format!(
-            "Queue '{name}' must contain only alphanumerics, '-', or '_'"
-        )));
-    }
-    Ok(())
+    crate::name::validate("Queue", name)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

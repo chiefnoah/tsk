@@ -7,7 +7,7 @@
 //! The default namespace is `tsk`. Namespaces are self-contained (no
 //! cross-namespace references at this layer).
 
-use crate::errors::{Error, Result};
+use crate::errors::Result;
 use crate::object::StableId;
 use crate::ref_store;
 use git2::{Oid, Repository};
@@ -23,18 +23,7 @@ pub fn refname(name: &str) -> String {
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty() {
-        return Err(Error::Parse("Namespace name cannot be empty".into()));
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err(Error::Parse(format!(
-            "Namespace '{name}' must contain only alphanumerics, '-', or '_'"
-        )));
-    }
-    Ok(())
+    crate::name::validate("Namespace", name)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

@@ -7,6 +7,7 @@ mod markup;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod merge;
+mod name;
 mod namespace;
 mod object;
 mod page;
