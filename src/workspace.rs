@@ -7,6 +7,7 @@
 
 pub(crate) mod commit;
 mod namespace_page;
+mod property_page;
 mod queue_page;
 mod repair;
 
@@ -65,8 +66,8 @@ impl From<Id> for TaskIdentifier {
     }
 }
 
-/// One row of a queue listing.
-pub struct StackEntry {
+/// A namespace-scoped task ID, its stable ID, and its display title.
+pub(crate) struct TaskRow {
     pub id: Id,
     pub stable: StableId,
     pub title: String,
@@ -956,11 +957,11 @@ impl Workspace {
         })
     }
 
-    pub fn read_stack(&self) -> Result<Vec<StackEntry>> {
+    pub fn read_stack(&self) -> Result<Vec<TaskRow>> {
         self.read_queue_stack(&self.queue()?)
     }
 
-    pub fn read_queue_stack(&self, queue_name: &str) -> Result<Vec<StackEntry>> {
+    pub fn read_queue_stack(&self, queue_name: &str) -> Result<Vec<TaskRow>> {
         let repo = self.repo()?;
         let by_stable = ns_reverse(&namespace::read(&repo, &self.namespace()?)?);
         let mut out = Vec::new();
@@ -970,7 +971,7 @@ impl Workspace {
                 continue;
             };
             let title = Self::title_for(&repo, &stable)?;
-            out.push(StackEntry {
+            out.push(TaskRow {
                 id: Id(human),
                 stable,
                 title,
@@ -981,12 +982,12 @@ impl Workspace {
 
     /// Every (human id, stable id, title) bound in the given namespace,
     /// sorted by human id ascending. Independent of any queue.
-    pub fn list_namespace_tasks(&self, name: &str) -> Result<Vec<StackEntry>> {
+    pub fn list_namespace_tasks(&self, name: &str) -> Result<Vec<TaskRow>> {
         let repo = self.repo()?;
         let mut out = Vec::new();
         for (human, stable) in namespace::read(&repo, name)?.mapping {
             let title = Self::title_for(&repo, &stable)?;
-            out.push(StackEntry {
+            out.push(TaskRow {
                 id: Id(human),
                 stable,
                 title,
@@ -1029,19 +1030,6 @@ impl Workspace {
             });
         }
         Ok(out)
-    }
-
-    /// Unique property keys on tasks bound in `name`, sorted alphabetically.
-    pub fn namespace_property_keys(&self, name: &str) -> Result<Vec<String>> {
-        let repo = self.repo()?;
-        let mut keys = BTreeSet::new();
-        for (_human, stable) in namespace::read(&repo, name)?.mapping {
-            let Some(task) = object::read(&repo, &stable)? else {
-                continue;
-            };
-            keys.extend(task.properties.into_keys());
-        }
-        Ok(keys.into_iter().collect())
     }
 
     /// One commit on a tsk ref (task / namespace / queue).

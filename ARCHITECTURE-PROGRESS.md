@@ -27,6 +27,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-131 | The commit page reads metadata and first-parent changes through one workspace query. HTML rendering receives no Git objects. | All 34 GET and HEAD responses matched `a494503` byte for byte, including root, merge, binary, empty, host-only, and missing commits. |
 | tsk-132 | Namespace pages use read-only workspace queries. All browser lists share page bounds. | All 94 GET and HEAD responses matched `193d30d` byte for byte. Cases include empty namespaces, missing tasks, page limits, and history. |
 | tsk-133 | Queue pages read task previews, bindings, pull policy, and the ordered inbox through one workspace query. | All 134 GET and HEAD responses matched `76ea2a6` byte for byte, including empty queues, page limits, missing tasks, and ordered inboxes. |
+| tsk-134 | Property details and key listings use one workspace traversal of bound task trees. Detail pages filter matches before pagination. | All 60 GET and HEAD responses matched `82b8e60` byte for byte, including missing tasks, duplicate bindings, stale indices, and corrupt off-page tasks. |
 
 ## Scope of review
 
@@ -69,6 +70,9 @@ The CLI's all-task query stays separate: it reads every binding in ascending ord
 **ADR 8: Page the queue index, not its inbox.** Keep unbound and missing tasks in the index. Read task data only for visible rows and the entire inbox.
 Check all namespace trees even on an empty page, but retain only the bindings needed for display. The CLI and browser share the queue's inbox order.
 
+**ADR 9: Filter property details before pagination.** Read every bound task in the active namespace. A missing task contributes no row. A corrupt task still returns an error.
+Use key presence in the task tree. The global property index can be stale and cannot represent multiple namespace bindings for one task.
+
 ## Compatibility checks
 
 At `a494503`, `cargo test --locked` passed 233 tests. Without default features, 227 passed.
@@ -76,6 +80,7 @@ Formatting, strict Clippy in both configurations, and the locked release build p
 After tsk-131, 237 tests passed with default features and 231 without them. Both configurations passed strict Clippy.
 After tsk-132, 239 tests passed with default features and 233 without them. Both configurations passed strict Clippy.
 After tsk-133, 244 tests passed with default features and 238 without them. Both configurations passed strict Clippy.
+After tsk-134, 248 tests passed with default features and 242 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 

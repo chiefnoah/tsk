@@ -1,14 +1,7 @@
-use super::{PAGE_SIZE, Rendered, fresh_workspace, namespace, object, render_path};
+use super::{PAGE_SIZE, fresh_workspace, namespace, object, render_path, route_html};
 use crate::object::StableId;
 use crate::queue;
 use git2::Repository;
-
-fn route_html(ws: &crate::workspace::Workspace, path: &str) -> String {
-    let Rendered::Html(html) = render_path(ws, path).unwrap() else {
-        panic!("expected HTML for {path}");
-    };
-    html
-}
 
 #[test]
 fn queue_reads_only_visible_tasks() {

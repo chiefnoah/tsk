@@ -289,12 +289,6 @@ fn render_namespace_log(ws: &Workspace, name: &str, page: usize) -> Result<Strin
     )
 }
 
-struct PropertyRow {
-    id: Id,
-    stable: StableId,
-    title: String,
-}
-
 fn render_properties(ws: &Workspace, page_num: usize) -> Result<String> {
     let namespace_name = ws.namespace()?;
     let entries = ws.namespace_property_keys(&namespace_name)?;
@@ -327,27 +321,9 @@ fn render_properties(ws: &Workspace, page_num: usize) -> Result<String> {
 
 fn render_property(ws: &Workspace, key: &str, page_num: usize) -> Result<String> {
     let key = decode_path_segment(key);
-    let repo = repo(ws)?;
-    let namespace_name = ws.namespace()?;
-    let ns = namespace::read(&repo, &namespace_name)?;
-    let mut entries = Vec::new();
-    for (human, stable) in ns.mapping {
-        let Some(task) = object::read(&repo, &stable)? else {
-            continue;
-        };
-        if task.properties.contains_key(&key) {
-            entries.push(PropertyRow {
-                id: Id(human),
-                stable: stable.clone(),
-                title: task.title().to_string(),
-            });
-        }
-    }
-    entries.sort_by_key(|entry| entry.id);
-
-    let window = Page::new(entries.len(), page_num);
+    let property = ws.property_page(&key, page_num)?;
     let mut items = String::new();
-    for row in &entries[window.range.clone()] {
+    for row in property.rows {
         items.push_str(&format!(
             "<li>{} {}</li>",
             task_anchor(&row.stable, row.id.to_string()),
@@ -358,7 +334,7 @@ fn render_property(ws: &Workspace, key: &str, page_num: usize) -> Result<String>
         items.push_str("<li><em>No tasks</em></li>");
     }
     let href = format!("/properties/{}", property_path_segment(&key));
-    let pagination = pagination_nav(&href, &window);
+    let pagination = pagination_nav(&href, &property.window);
     page(
         ws,
         &format!("Property {key}"),
@@ -370,7 +346,7 @@ fn render_property(ws: &Workspace, key: &str, page_num: usize) -> Result<String>
              <ul>{items}</ul>\
              {pagination}",
             h(&key),
-            h(&namespace_name)
+            h(&property.namespace)
         ),
     )
 }
@@ -1125,9 +1101,17 @@ mod tests {
     use crate::page::PAGE_SIZE;
     mod commits;
     mod namespaces;
+    mod properties;
     mod queues;
 
     use super::*;
+
+    fn route_html(ws: &Workspace, path: &str) -> String {
+        let Rendered::Html(html) = render_path(ws, path).unwrap() else {
+            panic!("expected HTML for {path}");
+        };
+        html
+    }
 
     fn run_git_init(p: &std::path::Path) {
         let repo = Repository::init(p).expect("git init");
@@ -1557,9 +1541,7 @@ mod tests {
         ws.set_property(id.into(), "status-note", vec!["ready".into()])
             .unwrap();
 
-        let Rendered::Html(html) = render_path(&ws, "/properties").unwrap() else {
-            panic!("properties route should render html");
-        };
+        let html = route_html(&ws, "/properties");
         assert!(
             html.contains("<h1>Properties</h1>"),
             "route should render properties page: {html}"
@@ -1569,9 +1551,7 @@ mod tests {
             "route should include property key: {html}"
         );
 
-        let Rendered::Html(html) = render_path(&ws, "/properties/status-note").unwrap() else {
-            panic!("property route should render html");
-        };
+        let html = route_html(&ws, "/properties/status-note");
         assert!(
             html.contains("<h1>Property <code>status-note</code></h1>"),
             "property route should render property page: {html}"

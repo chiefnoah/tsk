@@ -265,7 +265,7 @@ pub(crate) fn command_find(ws: &Workspace, multi: bool, all: bool, body: bool) -
 
 fn task_search_lines(
     ws: &Workspace,
-    entries: impl IntoIterator<Item = workspace::StackEntry>,
+    entries: impl IntoIterator<Item = workspace::TaskRow>,
     body: bool,
 ) -> Result<Vec<String>> {
     let mut lines = Vec::new();
@@ -311,7 +311,7 @@ fn task_search_args(dir: &std::path::Path, body: bool, multi: bool) -> Result<Ve
 pub(crate) fn select_task_ids(
     dir: &std::path::Path,
     ws: &Workspace,
-    entries: Vec<workspace::StackEntry>,
+    entries: Vec<workspace::TaskRow>,
     body: bool,
     multi: bool,
 ) -> Result<Vec<Id>> {
