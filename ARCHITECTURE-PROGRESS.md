@@ -167,6 +167,11 @@ Compared with binaries built from `b8b10b1`:
 
 - **tsk-117:** In a two-clone fixture, `inbox` replaced an unpushed queue entry. The task remained readable by ID. Decide whether refresh merges, rejects divergence, or displays a snapshot.
 - **tsk-118 / tsk-121:** Define concurrent rollback and transfer guarantees separately from the exit status of best-effort sync. Automatic retries cannot safely replay an arbitrary hook.
+  In a two-writer test, `4fddcd6` rewound six refs after the independent edit succeeded.
+  Prototype `4fd3a6f` reported a rollback conflict (exit 2) and moved zero refs on rejection.
+  Retry advanced only the source from the independent writer's exact tip and the `stage` index. Repeat moved zero refs.
+  The same result held across linked worktrees. See `docs/hook-rollback-conflict.md` on `experiment/tsk-118-hook-conflict`.
+  This unmerged policy covers independent participating CLI writers. It does not establish atomic saves, queue transfers, or protection against direct Git writes.
 - **tsk-119:** Decide which host commits remote browser users can read. The workspace query boundary preserves the existing access rules.
 - **tsk-120:** A two-clone pull lost a `prop find` result while the task retained its property. `clean` restored the result.
   Candidate `79bc38d` did not pass independent review. It kept empty index refs that ordinary writes delete. Decide how remote index deletion propagates before adopting a repair.
