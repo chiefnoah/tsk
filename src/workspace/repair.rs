@@ -1,6 +1,7 @@
 //! Repair workspace state from canonical task data without interactive commands.
 
-use crate::errors::Result;
+use crate::backlink_repair::CleanCheckpoint;
+use crate::errors::{Error, Result};
 use crate::object::{self, StableId};
 use crate::properties::{STATUS_DONE, STATUS_KEY, STATUS_OPEN};
 use crate::{namespace, properties, queue, references};
@@ -112,6 +113,19 @@ fn gc_refs(repo: &Repository) -> Result<(CleanReport, BTreeSet<StableId>)> {
 
 // Complete GC before reference repair; retain the existing partial-write boundaries.
 pub(super) fn clean(repo: &Repository, active_namespace: &str) -> Result<CleanReport> {
+    let pending = CleanCheckpoint::capture(repo)?;
+    if !pending.is_empty() {
+        // A symbolic namespace looks empty to the ordinary reader. Do not prove a removal with it.
+        for entry in repo.references_glob(&format!("{}*", namespace::NS_REF_PREFIX))? {
+            let entry = entry?;
+            if entry.target().is_none() {
+                return Err(Error::Parse(format!(
+                    "cannot reconcile backlinks: unreadable namespace {}",
+                    entry.name()?
+                )));
+            }
+        }
+    }
     let task_exists = |s: &StableId| object::exists(repo, s);
     let (mut report, queued) = gc_refs(repo)?;
 
@@ -121,6 +135,11 @@ pub(super) fn clean(repo: &Repository, active_namespace: &str) -> Result<CleanRe
     let mut inbound: BTreeMap<StableId, BTreeSet<String>> = BTreeMap::new();
     for stable in object::list_all(repo)? {
         let Some(mut task) = object::read(repo, &stable)? else {
+            if !pending.is_empty() {
+                return Err(Error::Parse(format!(
+                    "cannot reconcile backlinks: unreadable task {stable}"
+                )));
+            }
             continue;
         };
         let source_namespace = references::canonical_binding(&bindings, active_namespace, &stable)
@@ -174,6 +193,8 @@ pub(super) fn clean(repo: &Repository, active_namespace: &str) -> Result<CleanRe
             report.tasks_repaired += 1;
         }
     }
+    // Rebuild from today's bindings; replaying old removals could unlink a new owner.
+    pending.retire(repo)?;
     Ok(report)
 }
 

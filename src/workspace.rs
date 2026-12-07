@@ -593,6 +593,7 @@ pub fn find_git_dir(start: &std::path::Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod test {
+    mod pending_clean;
     use super::*;
     use crate::properties::{STATUS_DONE, STATUS_KEY, STATUS_OPEN};
 
