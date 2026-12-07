@@ -21,6 +21,10 @@ mcp = ["dep:rmcp", "dep:serde_json", "dep:tokio"]
 name = "tsk_cli"
 path = "src/lib.rs"
 
+[[test]]
+name = "domain_boundary"
+harness = false
+
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"

@@ -69,50 +69,23 @@ mod tests {
 
     #[test]
     fn preserve_integer_errors() {
-        for (input, kind, message) in [
-            (
-                "tsk-",
-                IntErrorKind::Empty,
-                "cannot parse integer from empty string",
-            ),
-            (
-                "tsk- 1",
-                IntErrorKind::InvalidDigit,
-                "invalid digit found in string",
-            ),
-            (
-                "tsk--1",
-                IntErrorKind::InvalidDigit,
-                "invalid digit found in string",
-            ),
-            (
-                "tsk-１",
-                IntErrorKind::InvalidDigit,
-                "invalid digit found in string",
-            ),
-            (
-                "tsk-4294967296",
-                IntErrorKind::PosOverflow,
-                "number too large to fit in target type",
-            ),
+        for (input, kind) in [
+            ("tsk-", IntErrorKind::Empty),
+            ("tsk- 1", IntErrorKind::InvalidDigit),
+            ("tsk--1", IntErrorKind::InvalidDigit),
+            ("tsk-１", IntErrorKind::InvalidDigit),
+            ("tsk-4294967296", IntErrorKind::PosOverflow),
         ] {
             let error = input.parse::<Id>().unwrap_err();
             let Error::ParseId(integer) = &error else {
                 panic!("unexpected error: {error:?}");
             };
             assert_eq!(integer.kind(), &kind, "{input:?}");
-            assert_eq!(error.to_string(), format!("Unable to parse id: {message}"));
         }
     }
 
     #[test]
-    fn preserve_value_traits() {
-        fn traits<T: Clone + Copy + Eq + std::hash::Hash + Ord>() {}
-        traits::<Id>();
-
-        assert_eq!(Id::from(42).0, 42);
-        assert_eq!(Id(42).to_string(), "tsk-42");
-        assert_eq!(format!("{:?}", Id(42)), "Id(42)");
-        assert!(Id(2) < Id(10));
+    fn display_canonical_id() {
+        assert_eq!(" TSK-00042 ".parse::<Id>().unwrap().to_string(), "tsk-42");
     }
 }

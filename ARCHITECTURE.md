@@ -268,5 +268,7 @@ Module-local tests cover codecs, storage, repair, parser behavior, merge conflic
 `tests/multi_user.rs` covers CLI behavior across repositories and worktrees, sync, and transfer.
 `tests/hooks.rs` covers hook context, trust, rejection, rollback, and bypass behavior.
 Both integration suites use temporary repositories and built binaries.
+`tests/domain_boundary.rs` compiles the real domain modules without workspace or storage.
+Its Cargo target uses `harness = false`, so it does not repeat module-local tests.
 `flake.nix` also configures Clippy, rustfmt, and nixfmt pre-commit hooks.
 Architecture changes require tests at the affected boundary, not only storage-unit tests.

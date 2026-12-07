@@ -1,6 +1,3 @@
-#![allow(dead_code)]
-
-use std::collections::HashSet;
 use url::Url;
 
 use crate::id::Id;
@@ -32,20 +29,8 @@ enum ParserState {
     // Started by ` -`, terminated by `- `
     Strikethrough(usize, usize),
 
-    // TODO: implement these.
-    // Started by `_ `, terminated by `_`
-    UnorderedList(usize, u8),
-    // Started by `^\w+1.`, terminated by `\n`
-    OrderedList(usize, u8),
-    // Started by `^`````, terminated by a [`ParserOpcode::BlockEnd`]
-    BlockStart(usize),
-    // Started by `$````, is terminal itself. It must appear on its own line and be preceeded by a
-    // `\n` and followed by a `\n`
-    BlockEnd(usize),
     // Started by ` ``, terminated by `` ` or `\n`
     InlineBlock(usize, usize),
-    // Started by `^\w+>`, terminated by `\n`
-    Blockquote(usize),
 }
 
 #[derive(Debug, Eq, PartialEq, Clone)]
@@ -66,18 +51,6 @@ pub(crate) enum ParsedLink {
 pub(crate) struct ParsedTask {
     pub(crate) content: String,
     pub(crate) links: Vec<ParsedLink>,
-}
-
-impl ParsedTask {
-    pub(crate) fn intenal_links(&self) -> HashSet<Id> {
-        let mut out = HashSet::with_capacity(self.links.len());
-        for link in &self.links {
-            if let ParsedLink::Internal(id) = link {
-                out.insert(*id);
-            }
-        }
-        out
-    }
 }
 
 pub(crate) fn parse(s: &str) -> Option<ParsedTask> {
@@ -438,8 +411,21 @@ mod test {
         setup();
         let output =
             parse("[[tsk-1]][[invalid]] [[jira-2]] [[ns/tsk-3]] [[tsk-1]] [[tsk-4").unwrap();
-        assert_eq!(output.intenal_links(), HashSet::from([Id(1)]));
-        assert_eq!(output.links.len(), 4);
+        assert_eq!(
+            output.links,
+            vec![
+                ParsedLink::Internal(Id(1)),
+                ParsedLink::Foreign {
+                    prefix: "jira".into(),
+                    id: 2,
+                },
+                ParsedLink::Namespaced {
+                    namespace: "ns".into(),
+                    id: Id(3),
+                },
+                ParsedLink::Internal(Id(1)),
+            ]
+        );
         for reference in ['¹', '²', '³', '⁴'] {
             assert!(output.content.contains(reference));
         }
