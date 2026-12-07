@@ -1,5 +1,6 @@
 //! Expand task placeholders in source order, using the normal child task and queue operations.
 
+use super::task_write::Edit;
 use super::{CreatedDependency, Workspace};
 use crate::errors::Result;
 use crate::id::Id;
@@ -65,7 +66,8 @@ fn create_child(ws: &Workspace, title: String, source_ref: &str) -> Result<Creat
         properties::BLOCKS_KEY,
         [source_ref.to_owned()],
     );
-    ws.save_task(&task)?;
+    // new_task resolved the child's placeholders. Only its blocks property changed.
+    Edit::new(&task).write(&ws.repo()?, &ws.namespace()?)?;
     let task_ref = references::human_ref(&ws.namespace()?, task.id);
     let title = task.title.clone();
     ws.push_task(task)?;

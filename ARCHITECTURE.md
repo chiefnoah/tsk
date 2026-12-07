@@ -60,8 +60,8 @@ cli::mcp     -> cli, child CLI
 commands     -> cli, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
 workspace    -> commit, creation, dependencies, hook_admin, inbox, lifecycle, namespace_page, offline_transfer, property_mutation, property_page, queue_order, queue_page, task_edit, task_page, task_queries, repair, sync, hooks, namespace, object, properties, queue, id
-creation     -> dependencies, hooks, id, namespace, object, properties, queue, references, task_edit
-dependencies -> Workspace task creation, save, and push; id, object, properties, references
+creation     -> dependencies, hooks, id, namespace, object, properties, queue, references, task_write
+dependencies -> Workspace task creation and push; task_write, id, object, properties, references
 hook_admin   -> hooks, Workspace ref history
 offline_transfer -> namespace, patch, Workspace task resolution
 inbox        -> namespace, object (StableId), properties, queue, id
@@ -74,7 +74,8 @@ property_mutation -> hooks, properties, Workspace task load/save
 queue_page   -> page, queue, namespace_page, object, id
 task_page    -> namespace_page, namespace, object, id
 task_queries -> namespace, object, properties (STATUS_KEY), queue, id
-task_edit    -> dependencies, id, object, properties, references
+task_edit    -> dependencies, task_write
+task_write   -> workspace result types, id, object, properties, references
 repair       -> namespace, object, properties, queue, references
 merge        -> namespace, object, properties, queue, references, ref_store
 references   -> namespace, object, properties, markup, task_link, id, task (legacy input acceptance)
@@ -88,7 +89,8 @@ object       -> propvalue, ref_store
 ```
 
 - `src/workspace.rs` owns identifier resolution and shared hook execution.
-- `src/workspace/task_edit.rs` expands dependencies, saves the source task and its property indices, then updates backlinks on target tasks.
+- `src/workspace/task_edit.rs` expands dependencies for edits and returns the ordered child report.
+- `src/workspace/task_write.rs` persists prepared content, updates property indices, and synchronizes backlinks. Its writer takes no `Workspace` handle.
 - `src/workspace/hook_admin.rs` manages shared hook scripts and clone-local approvals. Create and edit approve the blob only after the Git write succeeds.
 - `src/workspace/property_mutation.rs` owns add, set, and unset. It checks protected keys and applies the requested change again after the pre-hook.
 - `src/workspace/creation.rs` owns task birth, duplicate binding decisions, and the hook sequence for push and append.
@@ -234,7 +236,22 @@ pre/index/push
   -> post/index/push
 ```
 
-Dependency placeholders add further task and queue writes.
+Dependency placeholders add further task and queue writes. The runtime path for a parent with placeholders is:
+
+```text
+push/append -> create_and_queue -> new_task -> expand(parent)
+edit        -> save_task_with_outcome       -> expand(parent)
+
+expand(parent)
+  for each placeholder in source order:
+    new_task(child)   # resolve pending grandchildren before return
+    add blocks to child; write edit and sync backlinks
+    push_task(child)  # pre-hook, queue write, reload, post-hook
+  replace parent text and add depends-on after all children succeed
+caller persists parent
+```
+
+The child link write uses the content that `new_task` returned. It does not call `save_task` or start another expansion pass.
 If a dependency's pre-push hook fails, its task and the unexpanded parent can already exist. A retry reuses their stable IDs.
 These operations do not form one atomic multi-ref transaction.
 Repair handles specific partial-write states, not every possible interruption.

@@ -22,6 +22,7 @@ mod sync;
 mod task_edit;
 pub(crate) mod task_page;
 mod task_queries;
+mod task_write;
 
 pub use repair::CleanReport;
 
@@ -121,6 +122,17 @@ pub struct Task {
     pub title: String,
     pub body: String,
     pub attributes: BTreeMap<String, Vec<String>>,
+}
+
+impl Task {
+    fn content(title: &str, body: &str) -> String {
+        // Preserve the separator for nonempty whitespace bodies: it affects birth identity.
+        if body.is_empty() {
+            return title.trim().to_string();
+        }
+
+        format!("{}\n\n{}", title.trim(), body.trim())
+    }
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -323,15 +335,6 @@ impl Workspace {
 
     fn title_for(repo: &Repository, stable: &StableId) -> Result<String> {
         Ok(object::read_title(repo, stable)?.unwrap_or_default())
-    }
-
-    fn task_content(title: &str, body: &str) -> String {
-        // Preserve the separator for nonempty whitespace bodies: it affects birth identity.
-        if body.is_empty() {
-            return title.trim().to_string();
-        }
-
-        format!("{}\n\n{}", title.trim(), body.trim())
     }
 
     pub fn task(&self, identifier: TaskIdentifier) -> Result<Task> {
@@ -976,6 +979,35 @@ mod test {
         let outcome = ws.save_task_with_outcome(&parent).unwrap();
         assert!(!outcome.wrote);
         assert!(outcome.created_dependencies.is_empty());
+    }
+
+    #[test]
+    fn reused_child_resolves_grandchild() {
+        let (_dir, ws) = fresh_workspace();
+        let child = ws.new_task("child".into(), String::new()).unwrap();
+        let mut parent = ws.new_task("parent".into(), String::new()).unwrap();
+
+        // Model a stored child whose birth ID predates its current, unexpanded text.
+        let repo = ws.repo().unwrap();
+        let mut obj = Workspace::read_task_obj(&repo, &child.stable).unwrap();
+        obj.content = "renamed\r\n\r\n[> leaf <] and [>   <]".into();
+        object::update(&repo, &child.stable, &obj, "interrupted edit").unwrap();
+
+        parent.body = "[> child <]".into();
+        let outcome = ws.save_task_with_outcome(&parent).unwrap();
+        assert_eq!(
+            outcome.created_dependencies,
+            [CreatedDependency {
+                task_ref: "[[tsk-1]]".into(),
+                title: "renamed".into(),
+            }]
+        );
+        let child = ws.task(TaskIdentifier::Id(child.id)).unwrap();
+        assert_eq!(child.body, "[[tsk-3]] and [>   <]");
+        assert_eq!(child.attributes[properties::BLOCKS_KEY], ["[[tsk-2]]"]);
+        assert_eq!(child.attributes[properties::DEPENDS_ON_KEY], ["[[tsk-3]]"]);
+        let queue: Vec<_> = ws.read_stack().unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(queue, [Id(1), Id(3)]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Task birth, duplicate bindings, and admission to the active queue.
 
-use super::{QueueEnd, Task, TaskIdentifier, Workspace, dependencies, task_edit};
+use super::{QueueEnd, Task, TaskIdentifier, Workspace, dependencies, task_write};
 use crate::errors::{Error, Result};
 use crate::hooks::{HookPhase, IndexContext, IndexOp};
 use crate::id::Id;
@@ -15,7 +15,7 @@ impl Workspace {
     /// Bind an unclaimed task locally. Refuse a task bound only in other namespaces.
     pub fn new_task(&self, title: String, body: String) -> Result<Task> {
         let repo = self.repo()?;
-        let content = Self::task_content(&title, &body);
+        let content = Task::content(&title, &body);
         // The birth blob fixes the stable ID before expansion can change the content.
         let content_oid = repo.blob(content.as_bytes())?;
         let stable = StableId(content_oid.to_string());
@@ -48,7 +48,7 @@ impl Workspace {
         if dependencies::has_placeholders(&obj.content) {
             write_birth(repo, &obj, &stable, &msg)?;
             dependencies::expand(self, &mut obj, id)?;
-            task_edit::persist(
+            task_write::persist(
                 repo,
                 &self.namespace()?,
                 &stable,
@@ -96,7 +96,7 @@ impl Workspace {
             } else {
                 "expand-dependencies".to_string()
             };
-            task_edit::persist(repo, &self.namespace()?, &stable, &mut obj, id, &msg)?;
+            task_write::persist(repo, &self.namespace()?, &stable, &mut obj, id, &msg)?;
         }
         Ok(Self::make_task(id, stable, obj))
     }
@@ -121,7 +121,7 @@ impl Workspace {
         let mut obj = Self::read_task_obj(repo, &stable)?;
         let human = namespace::assign_id(repo, active_ns, stable.clone(), "assign-id")?;
         if !dependencies::expand(self, &mut obj, Id(human))?.is_empty() {
-            task_edit::persist(
+            task_write::persist(
                 repo,
                 &self.namespace()?,
                 &stable,
@@ -141,7 +141,7 @@ impl Workspace {
             QueueEnd::Top => IndexOp::Push,
             QueueEnd::Bottom => IndexOp::Append,
         };
-        let content = Self::task_content(&title, &body);
+        let content = Task::content(&title, &body);
         let repo = self.repo()?;
         let stable = StableId(repo.blob(content.as_bytes())?.to_string());
         let active_ns = self.namespace()?;
