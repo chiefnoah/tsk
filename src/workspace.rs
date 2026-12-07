@@ -10,6 +10,7 @@ mod inbox;
 mod lifecycle;
 mod namespace_page;
 mod property_page;
+mod queue_order;
 mod queue_page;
 mod repair;
 mod sync;
@@ -671,11 +672,6 @@ impl Workspace {
         hooks::run(&repo, &self.path, self.hook_policy, &spec)
     }
 
-    fn queue_index_stdin(&self, repo: &Repository, queue_name: &str) -> Result<String> {
-        let q = queue::read(repo, queue_name)?;
-        Ok(q.index.iter().map(|s| format!("{}\n", s.0)).collect())
-    }
-
     // Apply the same mutation to the proposal and the task after pre-hook edits.
     fn mutate_property(
         &self,
@@ -1171,14 +1167,6 @@ impl Workspace {
         Ok(id)
     }
 
-    fn mutate_index<F: FnOnce(&mut Vec<StableId>)>(&self, f: F, msg: &str) -> Result<()> {
-        let repo = self.repo()?;
-        let active_queue = self.queue()?;
-        let mut q = queue::read(&repo, &active_queue)?;
-        f(&mut q.index);
-        queue::write(&repo, &active_queue, &q, msg)
-    }
-
     fn queue_task_message(&self, action: &str, id: Id, stable: &StableId) -> Result<String> {
         Ok(format!(
             "{} {}-{} {}",
@@ -1187,156 +1175,6 @@ impl Workspace {
             id.0,
             stable
         ))
-    }
-
-    pub fn swap_top(&self) -> Result<()> {
-        let repo = self.repo()?;
-        let queue_name = self.queue()?;
-        let active_ns = self.namespace()?;
-        let stdin = self.queue_index_stdin(&repo, &queue_name)?;
-        self.with_pre_rollback(|| {
-            self.run_index_hook(IndexContext {
-                phase: HookPhase::Pre,
-                op: IndexOp::Swap,
-                queue: queue_name.clone(),
-                namespace: active_ns.clone(),
-                task_id: None,
-                stable_id: None,
-                title: None,
-                stdin,
-            })
-        })?;
-        self.mutate_index(
-            |idx| {
-                if idx.len() >= 2 {
-                    idx.swap(0, 1);
-                }
-            },
-            "swap",
-        )?;
-        let post_stdin = self.queue_index_stdin(&self.repo()?, &queue_name)?;
-        self.run_index_hook(IndexContext {
-            phase: HookPhase::Post,
-            op: IndexOp::Swap,
-            queue: queue_name,
-            namespace: active_ns,
-            task_id: None,
-            stable_id: None,
-            title: None,
-            stdin: post_stdin,
-        })
-    }
-
-    fn rotate_top3(&self, third_to_top: bool) -> Result<()> {
-        let repo = self.repo()?;
-        let queue_name = self.queue()?;
-        let active_ns = self.namespace()?;
-        let stdin = self.queue_index_stdin(&repo, &queue_name)?;
-        let op = if third_to_top {
-            IndexOp::Rot
-        } else {
-            IndexOp::Tor
-        };
-        self.with_pre_rollback(|| {
-            self.run_index_hook(IndexContext {
-                phase: HookPhase::Pre,
-                op,
-                queue: queue_name.clone(),
-                namespace: active_ns.clone(),
-                task_id: None,
-                stable_id: None,
-                title: None,
-                stdin,
-            })
-        })?;
-        self.mutate_index(
-            |idx| {
-                if idx.len() >= 3 {
-                    if third_to_top {
-                        let c = idx.remove(2);
-                        idx.insert(0, c);
-                    } else {
-                        let a = idx.remove(0);
-                        idx.insert(2, a);
-                    }
-                }
-            },
-            "rotate",
-        )?;
-        let post_stdin = self.queue_index_stdin(&self.repo()?, &queue_name)?;
-        self.run_index_hook(IndexContext {
-            phase: HookPhase::Post,
-            op,
-            queue: queue_name,
-            namespace: active_ns,
-            task_id: None,
-            stable_id: None,
-            title: None,
-            stdin: post_stdin,
-        })
-    }
-
-    pub fn rot(&self) -> Result<()> {
-        self.rotate_top3(true)
-    }
-
-    pub fn tor(&self) -> Result<()> {
-        self.rotate_top3(false)
-    }
-
-    fn move_in_index(&self, identifier: TaskIdentifier, to_front: bool) -> Result<()> {
-        let (id, stable) = self.resolve_active_queue_member(identifier)?;
-        let op = if to_front {
-            IndexOp::Prioritize
-        } else {
-            IndexOp::Deprioritize
-        };
-        let initial = self.task(TaskIdentifier::Id(id))?;
-        let queue_name = self.queue()?;
-        let active_ns = self.namespace()?;
-        self.with_pre_rollback(|| {
-            self.run_index_hook(IndexContext {
-                phase: HookPhase::Pre,
-                op,
-                queue: queue_name.clone(),
-                namespace: active_ns.clone(),
-                task_id: Some(id.to_string()),
-                stable_id: Some(stable.clone()),
-                title: Some(initial.title.clone()),
-                stdin: String::new(),
-            })
-        })?;
-        let msg = self.queue_task_message(op.as_str(), id, &stable)?;
-        self.mutate_index(
-            |idx| {
-                idx.retain(|s| s != &stable);
-                if to_front {
-                    idx.insert(0, stable.clone());
-                } else {
-                    idx.push(stable.clone());
-                }
-            },
-            &msg,
-        )?;
-        let reloaded = self.task(TaskIdentifier::Id(id))?;
-        self.run_index_hook(IndexContext {
-            phase: HookPhase::Post,
-            op,
-            queue: queue_name,
-            namespace: active_ns,
-            task_id: Some(id.to_string()),
-            stable_id: Some(stable),
-            title: Some(reloaded.title),
-            stdin: String::new(),
-        })
-    }
-
-    pub fn prioritize(&self, identifier: TaskIdentifier) -> Result<()> {
-        self.move_in_index(identifier, true)
-    }
-
-    pub fn deprioritize(&self, identifier: TaskIdentifier) -> Result<()> {
-        self.move_in_index(identifier, false)
     }
 
     /// Repair calculated state from canonical task data.

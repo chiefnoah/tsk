@@ -35,6 +35,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-140 | `workspace/inbox.rs` owns the inbox workflows and their ref selection behind the existing `Workspace` API. | All 21 sync cases matched `974ea2d` for Git arguments, exit status, stdout, and local ref trees. A locked queue preserved the new namespace binding in both versions. |
 | tsk-141 | `workspace/sync.rs` owns remote selection, Git transport, and pull sequencing. | Against `6f86774`, 31 scoped cases and 10 full transport scenarios matched for Git arguments, failure behavior, and resulting refs. Cases included partial push, merge, rebase, and queue deletion. |
 | tsk-142 | `workspace/lifecycle.rs` owns explicit drop and reopen. Both operations retain the existing `Workspace` API. | Against `4b3e437`, 35 CLI steps and 20 hook cases matched for task state and queue order. Two ref-lock failures also matched for partial writes. |
+| tsk-143 | `workspace/queue_order.rs` owns the five reorder operations. Swap and both rotations share one hook sequence. | All 36 hook cases matched `ae19743`, including child edits, pre-hook rollback, post-hook failure, and short queues. |
 
 ## Scope of review
 
@@ -102,6 +103,7 @@ After tsk-139, 260 tests passed with default features and 254 without them. Both
 After tsk-140, 261 tests passed with default features and 255 without them. Both configurations passed strict Clippy.
 After tsk-141, 262 tests passed with default features and 256 without them. Both configurations passed strict Clippy.
 After tsk-142, 263 tests passed with default features and 257 without them. Both configurations passed strict Clippy.
+After tsk-143, 264 tests passed with default features and 258 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 

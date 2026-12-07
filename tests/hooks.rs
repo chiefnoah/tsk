@@ -825,6 +825,44 @@ set -e
 }
 
 #[test]
+fn rot_uses_order_after_pre_hook() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    init_git_repo(dir);
+    checked_tsk(dir, &["push", "first"], None);
+    checked_tsk(dir, &["push", "second"], None);
+
+    // The pre-hook supplies the third task. Capture both hook inputs to check their order.
+    checked_tsk(
+        dir,
+        &["hook", "create", "pre/index/rot", "-f", "-"],
+        Some("#!/bin/sh\ncat > \"$TSK_ROOT/pre-order\"\n\"$TSK_BIN\" push third\n"),
+    );
+    checked_tsk(
+        dir,
+        &["hook", "create", "post/index/rot", "-f", "-"],
+        Some("#!/bin/sh\ncat > \"$TSK_ROOT/post-order\"\n"),
+    );
+    checked_tsk(dir, &["rot"], None);
+
+    let stable = |id| checked_tsk(dir, &["show", "-T", id, "-i"], None).stdout;
+    let (first, second, third) = (stable("tsk-1"), stable("tsk-2"), stable("tsk-3"));
+    let repo = git2::Repository::open(dir).unwrap();
+    assert_eq!(
+        std::fs::read(repo.path().join("pre-order")).unwrap(),
+        [second.as_slice(), &first].concat(),
+    );
+    assert_eq!(
+        std::fs::read(repo.path().join("post-order")).unwrap(),
+        [first, third, second].concat(),
+    );
+    assert_eq!(
+        checked_tsk(dir, &["list", "-i"], None).stdout,
+        b"tsk-1\ntsk-3\ntsk-2\n"
+    );
+}
+
+#[test]
 fn failed_post_keeps_lifecycle() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
