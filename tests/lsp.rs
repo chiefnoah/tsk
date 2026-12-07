@@ -312,6 +312,79 @@ fn editor_completes_and_colors_unsaved_links() {
 }
 
 #[test]
+fn fuzzy_search_preserves_namespace_and_id_edits() {
+    let project = tempfile::tempdir().unwrap();
+    git2::Repository::init(project.path()).unwrap();
+    task(
+        project.path(),
+        &["push", "Queue policy\n\nRetry with exponential backoff."],
+    );
+    task(project.path(), &["push", "Retry backoff"]);
+    task(project.path(), &["namespace", "switch", "review"]);
+    task(
+        project.path(),
+        &["push", "Review policy\n\nRetry via delayed backoff."],
+    );
+    task(project.path(), &["namespace", "switch", "tsk"]);
+    let uri = "untitled:links.tsk";
+    let lines = [
+        "😀 [[RTY bkof",
+        "[[review/rty bkof",
+        "[[tsk-1]]",
+        "[[review/tsk-1]]",
+        "[[missing/rty bkof",
+    ];
+    let mut messages = vec![
+        request(0, "initialize", json!({"capabilities":{}})),
+        notification("initialized", json!({})),
+        notification(
+            "textDocument/didOpen",
+            json!({"textDocument":{"uri":uri,"languageId":"tsk","version":1,"text":lines.join("\n")}}),
+        ),
+    ];
+    for (line, text) in lines.iter().enumerate() {
+        messages.push(request(line as i32 + 1, "textDocument/completion", json!({"textDocument":{"uri":uri},
+            "position":{"line":line,"character":text.trim_end_matches(']').encode_utf16().count()}})));
+    }
+    messages.extend([
+        request(6, "shutdown", Value::Null),
+        notification("exit", Value::Null),
+    ]);
+    let replies = exchange(project.path(), None, messages);
+    let items = |i: usize| replies[i]["result"]["items"].as_array().unwrap();
+    assert_eq!(items(1).len(), 2);
+    assert_eq!(items(1)[0]["label"], "tsk-2");
+    let body = &items(1)[1];
+    assert!(body["detail"].as_str().unwrap().contains("Queue policy"));
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("exponential backoff")
+    );
+    assert_eq!(
+        body["textEdit"],
+        json!({"range":{"start":{"line":0,"character":5},"end":{"line":0,"character":13}},"newText":"tsk-1]]"})
+    );
+    assert_eq!(items(2).len(), 1);
+    assert_eq!(items(2)[0]["textEdit"]["newText"], "review/tsk-1]]");
+    assert!(
+        items(2)[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Review policy")
+    );
+    for i in [3, 4] {
+        assert_eq!(items(i)[0]["textEdit"]["newText"], lines[i - 1][2..]);
+        assert_eq!(
+            items(i)[0]["textEdit"]["range"]["end"]["character"],
+            lines[i - 1].len()
+        );
+    }
+    assert!(items(5).is_empty());
+}
+
+#[test]
 fn hover_and_definition_resolve_the_link_namespace() {
     let project = tempfile::tempdir().unwrap();
     git2::Repository::init(project.path()).unwrap();
@@ -407,6 +480,24 @@ fn hover_and_definition_resolve_the_link_namespace() {
             "{reply}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires Neovim 0.11 or later"]
+fn neovim_completes_body_and_id_links() {
+    let project = tempfile::tempdir().unwrap();
+    git2::Repository::init(project.path()).unwrap();
+    task(
+        project.path(),
+        &["push", "Queue policy\n\nRetry with exponential backoff."],
+    );
+    task(project.path(), &["namespace", "switch", "review"]);
+    task(
+        project.path(),
+        &["push", "Review policy\n\nRetry after backoff."],
+    );
+    task(project.path(), &["namespace", "switch", "tsk"]);
+    run_neovim(project.path(), "completion.lua");
 }
 
 #[test]

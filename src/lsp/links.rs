@@ -1,5 +1,6 @@
 //! Link ranges and completion edits use LSP's UTF-16 columns, not UTF-8 byte offsets.
 
+use super::search::{Query, Rank};
 use crate::id::Id;
 use crate::markup::{Scanner, Span};
 use crate::{name, task_link::Target};
@@ -98,7 +99,8 @@ pub(super) fn tokens(text: &str) -> SemanticTokens {
 
 pub(super) struct Context<'a> {
     pub(super) namespace: Option<&'a str>,
-    query: String,
+    query: Query,
+    partial: &'a str,
     range: Range,
 }
 
@@ -147,36 +149,47 @@ pub(super) fn context(text: &str, cursor: Position) -> Option<Context<'_>> {
     );
     Some(Context {
         namespace,
-        query: query.to_lowercase(),
+        query: Query::new(query),
+        partial,
         range,
     })
 }
 
 impl Context<'_> {
-    pub(super) fn item(&self, id: Id, title: String) -> Option<CompletionItem> {
-        let id = id.to_string();
+    pub(super) fn item(
+        &self,
+        id: Id,
+        title: &str,
+        body: &str,
+    ) -> Option<(Rank, Id, CompletionItem)> {
+        let (rank, excerpt) = self.query.find(&id.to_string(), title, body)?;
         let prefix = self
             .namespace
             .map(|ns| format!("{ns}/"))
             .unwrap_or_default();
         let label = format!("{prefix}{id}");
-        let filter_text = if id.starts_with(&self.query) {
+        // Clients also filter locally. A body query need not appear in the inserted ID.
+        let filter_text = if label.starts_with(self.partial) {
             label.clone()
-        } else if title.to_lowercase().contains(&self.query) {
-            format!("{prefix}{title}")
         } else {
-            return None;
+            self.partial.to_owned()
         };
-        Some(CompletionItem {
-            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
-                self.range,
-                format!("{label}{CLOSE}"),
-            ))),
-            label,
-            kind: Some(CompletionItemKind::REFERENCE),
-            detail: Some(title),
-            filter_text: Some(filter_text),
-            ..CompletionItem::default()
-        })
+        Some((
+            rank,
+            id,
+            CompletionItem {
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+                    self.range,
+                    format!("{label}{CLOSE}"),
+                ))),
+                label,
+                kind: Some(CompletionItemKind::REFERENCE),
+                detail: Some(
+                    excerpt.map_or_else(|| title.to_owned(), |s| format!("{title} — {s}")),
+                ),
+                filter_text: Some(filter_text),
+                ..CompletionItem::default()
+            },
+        ))
     }
 }

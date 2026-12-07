@@ -3,6 +3,7 @@
 mod diagnostics;
 mod fixes;
 mod links;
+mod search;
 mod views;
 
 use crate::errors::{Error, Result};
@@ -176,12 +177,23 @@ impl Session {
             Some(name) => name.to_owned(),
             None => ws.namespace()?,
         };
-        let items = ws
-            .list_namespace_tasks(&namespace)?
+        let mut matches = Vec::new();
+        ws.visit_namespace_text(&namespace, |id, title, body| {
+            if let Some(item) = context.item(id, title, body) {
+                matches.push(item);
+            }
+        })?;
+        // Keep numeric ID order within each rank, including the empty query.
+        matches.sort_by_key(|(rank, id, _)| (*rank, *id));
+        let width = matches.len().to_string().len();
+        let items = matches
             .into_iter()
-            .filter_map(|row| context.item(row.id, row.title))
+            .enumerate()
+            .map(|(i, (_, _, mut item))| {
+                item.sort_text = Some(format!("{i:0width$}"));
+                item
+            })
             .collect();
-        // Requery as the prefix grows: the client can match by title as well as ID.
         Ok(Some(CompletionResponse::List(CompletionList {
             is_incomplete: true,
             items,

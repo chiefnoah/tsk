@@ -93,9 +93,11 @@ Configure your editor to run `tsk lsp` over stdio for `.tsk` files.
 `tsk edit`, `tsk push -e`, and `tsk append -e` use this extension for their task buffers.
 The server supports semantic highlighting, completion, hover previews, and go-to-definition in both builds.
 
-Type `[[` to list tasks in the active namespace. Filter by task ID or title.
+Type `[[` to list tasks in the active namespace. Search by ID, title, or body text.
+For example, `[[rty bkof` finds “retry with exponential backoff.” ID matches come first, then title matches, then body matches.
+Body matches show an excerpt beside the task title.
 Accept a suggestion to insert a complete link, such as `[[tsk-12]]`.
-Type `[[review/` to list tasks in the `review` namespace.
+Type `[[review/` to search only the `review` namespace. A suggestion there inserts a qualified link such as `[[review/tsk-12]]`.
 The server highlights internal links even when the target is missing.
 In an unsaved buffer, a warning marks each complete internal link with no task in its namespace.
 Correct the link to clear the warning. Foreign links and unfinished links do not produce warnings.

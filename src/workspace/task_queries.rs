@@ -113,6 +113,20 @@ impl Workspace {
             .collect()
     }
 
+    /// Read one namespace once. Release each task body before the next lookup.
+    pub(crate) fn visit_namespace_text(
+        &self,
+        name: &str,
+        mut visit: impl FnMut(Id, &str, &str),
+    ) -> Result<()> {
+        let repo = self.repo()?;
+        for (human, stable) in namespace::read(&repo, name)?.mapping {
+            let task = object::read(&repo, &stable)?.unwrap_or_default();
+            visit(Id(human), task.title(), task.body());
+        }
+        Ok(())
+    }
+
     /// Every open task bound in the active namespace, annotated with queue
     /// index membership. Queue membership is informational here; lifecycle
     /// comes from the task's `status` property.
