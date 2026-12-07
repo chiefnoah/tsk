@@ -1,6 +1,7 @@
 //! Stdio editor adapter. Document requests use the client's unsaved buffer.
 
 mod diagnostics;
+mod fixes;
 mod links;
 mod views;
 
@@ -12,20 +13,22 @@ use lsp_types::notification::{
     PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion, GotoDefinition, HoverRequest, Request as LspRequest, SemanticTokensFullRequest,
+    CodeActionRequest, Completion, GotoDefinition, HoverRequest, Request as LspRequest,
+    SemanticTokensFullRequest,
 };
 use lsp_types::{
-    CompletionList, CompletionParams, CompletionResponse, GotoDefinitionParams,
+    CodeActionKind, CompletionList, CompletionParams, CompletionResponse, GotoDefinitionParams,
     GotoDefinitionResponse, Hover, HoverContents, HoverParams, InitializeParams, Location,
     MarkupContent, MarkupKind, PublishDiagnosticsParams, Range, SemanticTokenType,
-    SemanticTokensResult, TextDocumentPositionParams, TextDocumentSyncKind, Url,
+    SemanticTokensResult, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncKind, Url,
 };
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 struct Session {
-    documents: HashMap<Url, String>,
+    documents: HashMap<Url, TextDocumentItem>,
+    versioned_edits: bool,
     override_dir: Option<PathBuf>,
     root: PathBuf,
     views: views::Views,
@@ -40,8 +43,9 @@ impl Session {
                 )
                 .ok()?
                 .text_document;
-                self.documents.insert(doc.uri.clone(), doc.text);
-                (doc.uri, Some(doc.version))
+                let updated = (doc.uri.clone(), Some(doc.version));
+                self.documents.insert(doc.uri.clone(), doc);
+                updated
             }
             DidChangeTextDocument::METHOD => {
                 let p = serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(
@@ -53,7 +57,9 @@ impl Session {
                 if change.range.is_some() {
                     return None;
                 }
-                *self.documents.get_mut(&doc.uri)? = change.text;
+                let buffer = self.documents.get_mut(&doc.uri)?;
+                buffer.text = change.text;
+                buffer.version = doc.version;
                 (doc.uri, Some(doc.version))
             }
             DidCloseTextDocument::METHOD => {
@@ -100,7 +106,7 @@ impl Session {
         let Some(link) = self
             .documents
             .get(uri)
-            .and_then(|s| links::link_at(s, cursor.position))
+            .and_then(|doc| links::link_at(&doc.text, cursor.position))
         else {
             return Ok(None);
         };
@@ -159,7 +165,7 @@ impl Session {
         let Some(context) = self
             .documents
             .get(uri)
-            .and_then(|s| links::context(s, cursor.position))
+            .and_then(|doc| links::context(&doc.text, cursor.position))
         else {
             return Ok(None);
         };
@@ -184,6 +190,9 @@ impl Session {
 
     fn request(&mut self, req: Request) -> Response {
         match req.method.as_str() {
+            CodeActionRequest::METHOD => {
+                respond::<CodeActionRequest>(req, |p| Ok(Some(self.fixes(p)?)))
+            }
             GotoDefinition::METHOD => respond::<GotoDefinition>(req, |p| self.definition(p)),
             HoverRequest::METHOD => respond::<HoverRequest>(req, |p| self.hover(p)),
             Completion::METHOD => respond::<Completion>(req, |p| self.complete(p)),
@@ -191,7 +200,7 @@ impl Session {
                 Ok(self
                     .documents
                     .get(&p.text_document.uri)
-                    .map(|s| SemanticTokensResult::Tokens(links::tokens(s))))
+                    .map(|doc| SemanticTokensResult::Tokens(links::tokens(&doc.text))))
             }),
             _ => Response::new_err(req.id, ErrorCode::MethodNotFound as i32, req.method),
         }
@@ -220,6 +229,7 @@ pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<
             "positionEncoding": "utf-16",
             "textDocumentSync": {"openClose": true, "change": TextDocumentSyncKind::FULL},
             "completionProvider": {"triggerCharacters": ["[", "/"]},
+            "codeActionProvider": {"codeActionKinds": [CodeActionKind::QUICKFIX]},
             "hoverProvider": true,
             "definitionProvider": true,
             "semanticTokensProvider": {
@@ -240,6 +250,12 @@ pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<
         .unwrap_or(fallback);
     let mut session = Session {
         documents: HashMap::new(),
+        versioned_edits: params
+            .capabilities
+            .workspace
+            .and_then(|ws| ws.workspace_edit)
+            .and_then(|edit| edit.document_changes)
+            .unwrap_or(false),
         override_dir,
         root,
         views: views::Views::default(),

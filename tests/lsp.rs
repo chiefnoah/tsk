@@ -135,6 +135,79 @@ fn diagnostics_follow_unsaved_changes() {
 }
 
 #[test]
+fn quickfix_lists_only_live_targets_for_the_selected_link() {
+    let project = tempfile::tempdir().unwrap();
+    git2::Repository::init(project.path()).unwrap();
+    task(project.path(), &["push", "Local title"]);
+    task(project.path(), &["namespace", "switch", "archive"]);
+    task(project.path(), &["push", "Archived title"]);
+    task(project.path(), &["drop", "-T", "tsk-1"]);
+    task(project.path(), &["namespace", "switch", "tsk"]);
+    let uri = "untitled:draft.tsk";
+    let actions = |id, start, end, kind| {
+        request(
+            id,
+            "textDocument/codeAction",
+            json!({
+                "textDocument":{"uri":uri},"context":{"diagnostics":[],"only":[kind]},
+                "range":{"start":{"line":0,"character":start},"end":{"line":0,"character":end}}
+            }),
+        )
+    };
+    let replies = exchange(
+        project.path(),
+        None,
+        vec![
+            request(
+                0,
+                "initialize",
+                json!({"capabilities":{"workspace":{"workspaceEdit":{"documentChanges":true}}}}),
+            ),
+            notification("initialized", json!({})),
+            notification(
+                "textDocument/didOpen",
+                json!({"textDocument":{"uri":uri,"version":4,"languageId":"tsk","text":"Draft"}}),
+            ),
+            notification(
+                "textDocument/didChange",
+                json!({"textDocument":{"uri":uri,"version":5},"contentChanges":[{
+                    "text":"😀 [[review/tsk-1]] [[tsk-1]] [[tsk-9]] [[jira-1]] [[tsk-"}]}),
+            ),
+            actions(1, 3, 19, "quickfix"),
+            actions(2, 4, 4, "refactor"),
+            actions(3, 21, 21, "quickfix"),
+            actions(4, 32, 32, "quickfix"),
+            actions(5, 41, 41, "quickfix"),
+            actions(6, 54, 54, "quickfix"),
+            actions(7, 3, 29, "quickfix"),
+            request(8, "shutdown", Value::Null),
+            notification("exit", Value::Null),
+        ],
+    );
+    let fixes = replies[1]["result"]
+        .as_array()
+        .expect("expected quick fixes");
+    assert_eq!(fixes.len(), 2);
+    for (fix, (name, title)) in fixes
+        .iter()
+        .zip([("archive", "Archived title"), ("tsk", "Local title")])
+    {
+        let link = format!("[[{name}/tsk-1]]");
+        let label = fix["title"].as_str().unwrap();
+        assert!(label.contains(&link) && label.contains(title));
+        assert_eq!(fix["kind"], "quickfix");
+        assert_eq!(
+            fix["edit"]["documentChanges"],
+            json!([{"textDocument":{"uri":uri,"version":5},
+            "edits":[{"newText":link,"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":19}}}]}])
+        );
+    }
+    for reply in &replies[2..=7] {
+        assert_eq!(reply["result"], json!([]), "{reply}");
+    }
+}
+
+#[test]
 fn editor_completes_and_colors_unsaved_links() {
     let project = tempfile::tempdir().unwrap();
     let repo = git2::Repository::init(project.path()).unwrap();
@@ -346,6 +419,17 @@ fn neovim_follows_link_and_returns() {
     task(project.path(), &["push", "Review task\n\nReview body"]);
     task(project.path(), &["namespace", "switch", "tsk"]);
     run_neovim(project.path(), "definition.lua");
+}
+
+#[test]
+#[ignore = "requires Neovim 0.11 or later"]
+fn neovim_applies_and_undoes_quickfix() {
+    let project = tempfile::tempdir().unwrap();
+    git2::Repository::init(project.path()).unwrap();
+    task(project.path(), &["push", "Local task"]);
+    task(project.path(), &["namespace", "switch", "archive"]);
+    task(project.path(), &["push", "Archive task"]);
+    run_neovim(project.path(), "quickfix.lua");
 }
 
 #[test]

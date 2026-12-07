@@ -7,7 +7,7 @@ impl Session {
     pub(super) fn diagnostics(&self, uri: &Url) -> Result<Vec<Diagnostic>> {
         // Skip repository discovery until the buffer contains a complete internal link.
         let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for link in links::all(&self.documents[uri]) {
+        for link in links::all(&self.documents[uri].text) {
             groups.entry(link.namespace).or_default().push(link);
         }
         if groups.is_empty() {

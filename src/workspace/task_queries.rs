@@ -47,6 +47,30 @@ impl Workspace {
         object::read(&repo, &stable)
     }
 
+    /// Offer other namespaces only if the original target is still missing.
+    pub(crate) fn link_candidates(&self, name: &str, id: Id) -> Result<Vec<(String, String)>> {
+        let repo = self.repo()?;
+        let live = |ns: &str| -> Result<Option<StableId>> {
+            Ok(namespace::lookup(&repo, ns, id.0)?
+                .filter(|stable| object::commit_tip(&repo, stable).is_some()))
+        };
+        if live(name)?.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut candidates = Vec::new();
+        for ns in namespace::list_names(&repo)? {
+            if ns == name || namespace::validate_name(&ns).is_err() {
+                continue;
+            }
+            if let Some(stable) = live(&ns)?
+                && let Some(title) = object::read_title(&repo, &stable)?
+            {
+                candidates.push((ns, title));
+            }
+        }
+        Ok(candidates)
+    }
+
     pub(crate) fn task_text(&self, name: &str, id: Id) -> Result<Option<String>> {
         Ok(self.linked_task(name, id)?.map(|task| task.content))
     }

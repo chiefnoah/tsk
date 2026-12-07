@@ -103,6 +103,8 @@ Correct the link to clear the warning. Foreign links and unfinished links do not
 For Neovim 0.11 or later, load [the example configuration](docs/editors/neovim.lua) from `init.lua`.
 Type `[[` or press Ctrl-Space inside a link to open completion. Use Tab to accept a suggestion.
 In normal mode, press `K` on an internal link to see the task title and status.
+On a broken link, press `gra` to list tasks with the same ID in other namespaces.
+Choose by namespace and title to replace that link. Press `u` to undo the change.
 Press `gd` to open the full task in a read-only buffer. Press `Ctrl-O` to return to your draft.
 The server keeps each snapshot until the server exits. Follow the link again to read the current task.
 Other editors can bind Tab to their completion menu's accept action.
