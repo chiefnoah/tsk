@@ -174,11 +174,19 @@ pub fn binding_map<F>(repo: &Repository, task_exists: F) -> Result<BindingMap>
 where
     F: Fn(&StableId) -> bool,
 {
+    bindings_in(repo, namespace::list_names(repo)?, task_exists)
+}
+
+pub(crate) fn bindings_in(
+    repo: &Repository,
+    namespaces: Vec<String>,
+    include: impl Fn(&StableId) -> bool,
+) -> Result<BindingMap> {
     let mut bindings: BindingMap = BTreeMap::new();
-    for namespace_name in namespace::list_names(repo)? {
+    for namespace_name in namespaces {
         let ns = namespace::read(repo, &namespace_name)?;
         for (human, stable) in ns.mapping {
-            if task_exists(&stable) {
+            if include(&stable) {
                 bindings
                     .entry(stable)
                     .or_default()

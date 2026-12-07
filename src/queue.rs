@@ -53,6 +53,12 @@ pub struct Queue {
 }
 
 impl Queue {
+    pub(crate) fn ordered_inbox(&self) -> impl Iterator<Item = (&str, &StableId)> {
+        self.inbox_order
+            .iter()
+            .filter_map(|key| self.inbox.get(key).map(|stable| (key.as_str(), stable)))
+    }
+
     pub fn new(name: &str) -> Self {
         Self {
             index: Vec::new(),

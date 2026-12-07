@@ -114,6 +114,10 @@ pub(crate) fn commit_tip(repo: &Repository, id: &StableId) -> Option<Oid> {
     repo.find_commit(target).ok().map(|commit| commit.id())
 }
 
+pub(crate) fn read_title(repo: &Repository, id: &StableId) -> Result<Option<String>> {
+    Ok(read(repo, id)?.map(|task| task.title().to_owned()))
+}
+
 pub fn read(repo: &Repository, id: &StableId) -> Result<Option<Task>> {
     let Ok(r) = repo.find_reference(&id.refname()) else {
         return Ok(None);

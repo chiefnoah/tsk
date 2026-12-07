@@ -42,9 +42,10 @@ tsk, git-tsk -> lib (Clap, dispatch) -> commands, workspace, serv, mcp
 tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
-serv         -> workspace, page, namespace, queue, object, properties, presentation, task_link, id
-workspace    -> commit, namespace_page, repair, hooks, merge, namespace, object, patch, properties, queue, references, id
-namespace_page -> page, namespace, object
+serv         -> workspace, page, namespace, object, properties, presentation, task_link, id
+workspace    -> commit, namespace_page, queue_page, repair, hooks, merge, namespace, object, patch, properties, queue, references, id
+namespace_page -> page, namespace, references, object
+queue_page   -> page, queue, namespace_page, object
 repair       -> namespace, object, properties, queue, references
 merge        -> namespace, object, properties, queue, references, ref_store
 references   -> namespace, object, properties, task, id
@@ -60,6 +61,7 @@ object       -> propvalue, ref_store
 - `src/workspace/repair.rs` prunes orphan refs and repairs derived data. Interactive operations do not depend on its internals.
 - `src/workspace/commit.rs` reads host commits for the browser. It lists all parents and compares the tree against the first parent.
 - `src/workspace/namespace_page.rs` counts every binding, newest human ID first. It reads task objects only for the selected page and retains rows for missing tasks.
+- `src/workspace/queue_page.rs` reads the selected queue rows, their bindings, and the full inbox in stored order. Missing tasks retain their positions and labels.
 - `src/page.rs` defines the page size and clamps page numbers for all browser lists.
 - `src/namespace.rs` owns human-ID allocation and namespace trees.
 - `src/queue.rs` owns ordered worklists, inboxes, and pull policy.

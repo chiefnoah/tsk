@@ -1,5 +1,6 @@
 use crate::errors::Result;
 use crate::id::Id;
+use crate::namespace;
 use crate::object::{self, StableId};
 use crate::page::Page;
 use crate::presentation::format_unix;
@@ -7,11 +8,10 @@ use crate::properties::CLOSED_ON_KEY;
 use crate::task_link::{self, Target};
 use crate::workspace::commit::{CommitLookup, FileChange, LineKind};
 use crate::workspace::{LogCommit, Workspace};
-use crate::{namespace, queue};
 use clap::{Args, Parser};
 use git2::{Oid, Repository};
 use pulldown_cmark::{CowStr, Event, Options, Parser as MarkdownParser, html};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -163,41 +163,33 @@ fn render_queues(ws: &Workspace) -> Result<String> {
 }
 
 fn render_queue(ws: &Workspace, name: &str, page_num: usize) -> Result<String> {
-    queue::validate_name(name)?;
-    let repo = repo(ws)?;
-    let q = queue::read(&repo, name)?;
-    let bindings = all_bindings(ws, &repo)?;
-    let window = Page::new(q.index.len(), page_num);
+    let queue = ws.queue_page(name, page_num)?;
     let mut rows = String::new();
-    for (offset, stable) in q.index[window.range.clone()].iter().enumerate() {
-        let title = title_for(&repo, stable)?;
+    for (offset, row) in queue.rows.into_iter().enumerate() {
         rows.push_str(&table_row([
-            (window.range.start + offset + 1).to_string(),
-            binding_links(bindings.get(stable)),
-            task_anchor(stable, h(&title)),
-            render_task_commit(&repo, stable),
+            (queue.window.range.start + offset + 1).to_string(),
+            binding_links(&row.bindings),
+            task_title_link(&row.task.stable, row.task.title.as_deref()),
+            task_commit_link(&row.task.stable, row.task.commit.as_deref()),
         ]));
     }
     if rows.is_empty() {
         rows.push_str(&empty_table_row(4, "No tasks"));
     }
-    let inbox = if q.inbox.is_empty() {
+    let inbox = if queue.inbox.is_empty() {
         "<p><em>Inbox empty</em></p>".to_string()
     } else {
         let mut items = String::new();
-        for key in q.inbox_order {
-            let Some(stable) = q.inbox.get(&key) else {
-                continue;
-            };
+        for item in queue.inbox {
             items.push_str(&format!(
                 "<li>{}: {}</li>",
-                h(&key),
-                task_anchor(stable, h(&title_for(&repo, stable)?))
+                h(&item.key),
+                task_title_link(&item.stable, item.title.as_deref())
             ));
         }
         format!("<ul>{items}</ul>")
     };
-    let pagination = pagination_nav(&format!("/queues/{}", h(name)), &window);
+    let pagination = pagination_nav(&format!("/queues/{}", h(name)), &queue.window);
     page(
         ws,
         &format!("Queue {name}"),
@@ -210,13 +202,12 @@ fn render_queue(ws: &Workspace, name: &str, page_num: usize) -> Result<String> {
              <h2>Inbox</h2>{inbox}",
             h(name),
             h(name),
-            q.can_pull
+            queue.can_pull
         ),
     )
 }
 
 fn render_queue_log(ws: &Workspace, name: &str, page: usize) -> Result<String> {
-    queue::validate_name(name)?;
     render_log_page(
         ws,
         &format!("Queue {name} Log"),
@@ -226,7 +217,7 @@ fn render_queue_log(ws: &Workspace, name: &str, page: usize) -> Result<String> {
             &format!("Queue {}", h(name)),
         ),
         &format!("/queues/{}/log", h(name)),
-        ws.log_queue(name)?,
+        ws.queue_page_log(name)?,
         page,
     )
 }
@@ -261,11 +252,8 @@ fn render_namespace(ws: &Workspace, name: &str, page_num: usize) -> Result<Strin
     for row in bindings {
         rows.push_str(&table_row([
             format!("{}-{} ", h(name), row.human),
-            task_anchor(
-                &row.stable,
-                h(row.title.as_deref().unwrap_or(MISSING_TASK_TITLE)),
-            ),
-            task_commit_link(&row.stable, row.commit.as_deref()),
+            task_title_link(&row.task.stable, row.task.title.as_deref()),
+            task_commit_link(&row.task.stable, row.task.commit.as_deref()),
         ]));
     }
     if rows.is_empty() {
@@ -400,7 +388,7 @@ fn render_task(ws: &Workspace, stable: &str) -> Result<String> {
             ),
         );
     };
-    let bindings = all_bindings(ws, &repo)?;
+    let bindings = ws.task_bindings(&stable)?;
     let mut props = String::new();
     for (key, values) in &task.properties {
         let rendered_values = values
@@ -425,7 +413,7 @@ fn render_task(ws: &Workspace, stable: &str) -> Result<String> {
         h(task.title()),
         render_task_commit(&repo, &stable),
         h(&stable.0),
-        binding_links(bindings.get(&stable))
+        binding_links(&bindings)
     );
     page(ws, task.title(), &body)
 }
@@ -895,36 +883,23 @@ fn render_inline_plain(input: &str) -> String {
     h(input)
 }
 
-fn all_bindings(
-    ws: &Workspace,
-    repo: &Repository,
-) -> Result<BTreeMap<StableId, Vec<(String, u32)>>> {
-    let mut names = ws.list_namespaces()?;
-    include_current(&mut names, &ws.namespace()?);
-    let mut out: BTreeMap<StableId, Vec<(String, u32)>> = BTreeMap::new();
-    for name in names {
-        for (human, stable) in namespace::read(repo, &name)?.mapping {
-            out.entry(stable).or_default().push((name.clone(), human));
-        }
-    }
-    Ok(out)
+fn task_title_link(stable: &StableId, title: Option<&str>) -> String {
+    task_anchor(stable, h(title.unwrap_or(MISSING_TASK_TITLE)))
 }
 
-fn binding_links(bindings: Option<&Vec<(String, u32)>>) -> String {
-    let Some(bindings) = bindings else {
+fn binding_links(bindings: &[(String, Id)]) -> String {
+    if bindings.is_empty() {
         return "<em>unbound</em>".to_string();
-    };
+    }
     bindings
         .iter()
-        .map(|(ns, human)| format!("<a href=\"/namespaces/{0}\">{0}-{1}</a>", h(ns), human))
+        .map(|(ns, id)| format!("<a href=\"/namespaces/{0}\">{0}-{1}</a>", h(ns), id.0))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 fn title_for(repo: &Repository, stable: &StableId) -> Result<String> {
-    Ok(object::read(repo, stable)?
-        .map(|task| task.title().to_string())
-        .unwrap_or_else(|| MISSING_TASK_TITLE.to_string()))
+    Ok(object::read_title(repo, stable)?.unwrap_or_else(|| MISSING_TASK_TITLE.to_string()))
 }
 
 fn repo(ws: &Workspace) -> Result<Repository> {
@@ -1150,6 +1125,7 @@ mod tests {
     use crate::page::PAGE_SIZE;
     mod commits;
     mod namespaces;
+    mod queues;
 
     use super::*;
 

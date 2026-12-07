@@ -7,6 +7,7 @@
 
 pub(crate) mod commit;
 mod namespace_page;
+mod queue_page;
 mod repair;
 
 pub use repair::CleanReport;
@@ -69,6 +70,25 @@ pub struct StackEntry {
     pub id: Id,
     pub stable: StableId,
     pub title: String,
+}
+
+/// A browser row retains the stable ID even when the task ref is missing.
+pub(crate) struct TaskPreview {
+    pub stable: StableId,
+    pub title: Option<String>,
+    pub commit: Option<String>,
+}
+
+impl TaskPreview {
+    fn read(repo: &Repository, stable: StableId) -> Result<Self> {
+        let title = object::read_title(repo, &stable)?;
+        let commit = object::commit_tip(repo, &stable).map(|oid| oid.to_string());
+        Ok(Self {
+            stable,
+            title,
+            commit,
+        })
+    }
 }
 
 /// One row of the open-task listing.
@@ -373,9 +393,7 @@ impl Workspace {
     }
 
     fn title_for(repo: &Repository, stable: &StableId) -> Result<String> {
-        Ok(object::read(repo, stable)?
-            .map(|t| t.title().to_string())
-            .unwrap_or_default())
+        Ok(object::read_title(repo, stable)?.unwrap_or_default())
     }
 
     fn add_link_property(properties: &mut BTreeMap<String, Vec<String>>, key: &str, value: String) {
@@ -1574,19 +1592,16 @@ impl Workspace {
         let repo = self.repo()?;
         let mut out = Vec::new();
         let q = queue::read(&repo, &self.queue()?)?;
-        for key in q.inbox_order {
-            let Some(stable) = q.inbox.get(&key).cloned() else {
-                continue;
-            };
+        for (key, stable) in q.ordered_inbox() {
             let source_queue = key
                 .rsplit_once('-')
                 .map(|(s, _)| s.to_string())
-                .unwrap_or_else(|| key.clone());
-            let title = Self::title_for(&repo, &stable)?;
+                .unwrap_or_else(|| key.to_owned());
+            let title = Self::title_for(&repo, stable)?;
             out.push(InboxItem {
-                key,
+                key: key.to_owned(),
                 source_queue,
-                stable,
+                stable: stable.clone(),
                 title,
             });
         }

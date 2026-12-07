@@ -1,16 +1,17 @@
 //! Read namespace pages without changing the CLI's history or task-list contracts.
 
-use super::{LogCommit, Workspace};
+use super::{LogCommit, TaskPreview, Workspace};
 use crate::errors::Result;
+use crate::id::Id;
 use crate::namespace;
-use crate::object::{self, StableId};
+use crate::object::StableId;
 use crate::page::Page;
+use crate::references::{self, BindingMap};
+use git2::Repository;
 
 pub(crate) struct BindingRow {
     pub human: u32,
-    pub stable: StableId,
-    pub title: Option<String>,
-    pub commit: Option<String>,
+    pub task: TaskPreview,
 }
 
 impl Workspace {
@@ -31,16 +32,33 @@ impl Workspace {
             .skip(page.range.start)
             .take(page.range.len())
         {
-            let title = object::read(&repo, &stable)?.map(|task| task.title().to_owned());
-            let commit = object::commit_tip(&repo, &stable).map(|oid| oid.to_string());
             rows.push(BindingRow {
                 human,
-                stable,
-                title,
-                commit,
+                task: TaskPreview::read(&repo, stable)?,
             });
         }
         Ok((page, rows))
+    }
+
+    // Visit every namespace, including the active selector, but keep only requested bindings.
+    pub(super) fn page_bindings(
+        &self,
+        repo: &Repository,
+        include: impl Fn(&StableId) -> bool,
+    ) -> Result<BindingMap> {
+        let mut names = namespace::list_names(repo)?;
+        let active = self.namespace()?;
+        if let Err(i) = names.binary_search(&active) {
+            names.insert(i, active);
+        }
+        references::bindings_in(repo, names, include)
+    }
+
+    pub(crate) fn task_bindings(&self, stable: &StableId) -> Result<Vec<(String, Id)>> {
+        Ok(self
+            .page_bindings(&self.repo()?, |id| id == stable)?
+            .remove(stable)
+            .unwrap_or_default())
     }
 
     /// Browser routes accept one namespace segment. CLI history also accepts nested ref names.
