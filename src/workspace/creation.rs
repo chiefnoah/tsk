@@ -48,7 +48,7 @@ impl Workspace {
         // Dependencies can refer back to the parent, so its birth must precede theirs.
         if let Some(plan) = Plan::parse(&obj.content) {
             write_birth(repo, &obj, &stable, &msg)?;
-            dependencies::execute(self, id, plan)?.apply(&mut obj);
+            dependencies::execute(self, id, plan)?.apply(repo, &stable, &mut obj)?;
             task_write::persist(
                 repo,
                 &self.namespace()?,
@@ -90,7 +90,7 @@ impl Workspace {
                 .insert(STATUS_KEY.into(), vec![STATUS_OPEN.into()]);
         }
         let id = Id(human);
-        let expanded = !dependencies::expand(self, &mut obj, id)?.is_empty();
+        let expanded = !dependencies::expand(self, repo, &stable, &mut obj, id)?.is_empty();
         if is_done || expanded {
             let msg = if is_done {
                 format!("reopen {active_ns}-{human} {stable}")
@@ -121,7 +121,7 @@ impl Workspace {
         }
         let mut obj = Self::read_task_obj(repo, &stable)?;
         let human = namespace::assign_id(repo, active_ns, stable.clone(), "assign-id")?;
-        if !dependencies::expand(self, &mut obj, Id(human))?.is_empty() {
+        if !dependencies::expand(self, repo, &stable, &mut obj, Id(human))?.is_empty() {
             task_write::persist(
                 repo,
                 &self.namespace()?,

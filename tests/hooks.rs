@@ -227,6 +227,81 @@ fn task_ref_tips(repo: &git2::Repository) -> std::collections::BTreeMap<String, 
         .collect()
 }
 
+#[test]
+fn recover_deleted_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    init_git_repo(dir);
+    checked_tsk(dir, &["push", "--", "parent"], None);
+    let repo = git2::Repository::open(dir).unwrap();
+    let stable = git2::Oid::hash_object(git2::ObjectType::Blob, b"parent").unwrap();
+    let parent = format!("refs/tsk/tasks/{stable}");
+    let original = task_ref_tips(&repo)[&parent];
+
+    // Save the hook's own revision, then delete that exact tip after the child joins the queue.
+    record_index_hooks(
+        dir,
+        r#"
+if [ "$TSK_HOOK_PHASE/$TSK_OP $TSK_TITLE" = 'post/push leaf' ] && [ ! -e "$TSK_ROOT/deleted-tip" ]; then
+    cd "$TSK_ROOT/.."
+    "$TSK_BIN" --no-hooks prop set -t 1 note from-hook
+    ref="refs/tsk/tasks/$("$TSK_BIN" show -t 1 -i)"
+    tip=$(git rev-parse "$ref")
+    printf '%s\n' "$tip" > "$TSK_ROOT/deleted-tip"
+    git update-ref -d "$ref" "$tip"
+fi"#,
+    );
+    let edit = ["edit", "-t", "1", "-b", "[>leaf<]"];
+    let failed = run_tsk(dir, &edit, None);
+    assert_eq!(failed.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains(&format!("task {stable} content missing"))
+    );
+    let tips = task_ref_tips(&repo);
+    assert!(!tips.contains_key(&parent));
+    assert_eq!(
+        checked_tsk(dir, &["list", "-i"], None).stdout,
+        b"tsk-2\ntsk-1\n"
+    );
+    assert_eq!(
+        checked_tsk(dir, &["prop", "get", "-t", "2", "blocks"], None).stdout,
+        b"[[tsk-1]]\n"
+    );
+
+    // Retrying the edit alone neither runs the child hooks nor recreates the parent.
+    let events = repo.path().join("events");
+    let child_hooks = "pre/push leaf\npost/push leaf\n";
+    let retry = run_tsk(dir, &edit, None);
+    assert_eq!(retry.status.code(), Some(2));
+    assert_eq!(task_ref_tips(&repo), tips);
+    assert_eq!(std::fs::read_to_string(&events).unwrap(), child_hooks);
+
+    // Explicit recovery restores the deleted lineage, not the outer edit's stale snapshot.
+    let saved = std::fs::read_to_string(repo.path().join("deleted-tip")).unwrap();
+    let saved = git2::Oid::from_str(saved.trim()).unwrap();
+    assert!(repo.graph_descendant_of(saved, original).unwrap());
+    repo.reference(&parent, saved, false, "restore deleted parent")
+        .unwrap();
+    let recovered = checked_tsk(dir, &edit, None);
+    assert_eq!(recovered.stderr, b"Created blocking task [[tsk-2]]\tleaf\n");
+    assert_eq!(
+        std::fs::read_to_string(events).unwrap(),
+        child_hooks.repeat(2)
+    );
+    assert!(
+        repo.graph_descendant_of(task_ref_tips(&repo)[&parent], saved)
+            .unwrap()
+    );
+    assert_eq!(
+        checked_tsk(dir, &["prop", "get", "-t", "1", "note"], None).stdout,
+        b"from-hook\n"
+    );
+    assert_eq!(
+        checked_tsk(dir, &["show", "-t", "1", "-R"], None).stdout,
+        b"parent\n\n[[tsk-2]]\n"
+    );
+}
+
 fn ancestor_repo() -> (tempfile::TempDir, git2::Repository) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -254,6 +329,32 @@ printf '%s/%s %s\n' "$TSK_HOOK_PHASE" "$TSK_OP" "$TSK_TITLE" >> "$TSK_ROOT/event
     ] {
         checked_tsk(dir, &["hook", "create", name, "-f", "-"], Some(&hook));
     }
+}
+
+#[test]
+fn nested_link_removal() {
+    let (tmp, _) = ancestor_repo();
+    let dir = tmp.path();
+    checked_tsk(dir, &["push", "-b", "[[tsk-1]]", "--", "observer"], None);
+    // The observer drops its link; a transient ancestor edit links to child instead.
+    record_index_hooks(
+        dir,
+        r#"
+if [ "$TSK_HOOK_PHASE/$TSK_OP $TSK_TITLE" = 'pre/push leaf' ]; then
+    "$TSK_BIN" -C "$TSK_ROOT/.." --no-hooks edit -t 3 -b removed
+    "$TSK_BIN" -C "$TSK_ROOT/.." --no-hooks edit -t 1 -b '[[tsk-2]]'
+fi"#,
+    );
+    checked_tsk(dir, &["edit", "-t", "1", "-b", "[>leaf<]"], None);
+    assert_eq!(
+        checked_tsk(dir, &["prop", "find", "referenced-by", "[[tsk-1]]"], None).stdout,
+        b"tsk-4\tleaf\n"
+    );
+    assert!(
+        checked_tsk(dir, &["prop", "find", "referenced-by", "[[tsk-3]]"], None)
+            .stdout
+            .is_empty()
+    );
 }
 
 #[test]
@@ -423,26 +524,21 @@ fn unsaved_ancestor_revisit() {
         checked_tsk(dir, &["prop", "get", "-t", "2", "depends-on"], None).stdout,
         b"[[tsk-1]]\n"
     );
-    assert!(tree.get_name("blocks").is_none());
-    assert!(tree.get_name("referenced-by").is_none());
-
-    // The retry restores and then removes the ancestor backlink. Trees match, histories differ.
-    assert_eq!(edit(), "pre/push child\npost/push child\n");
-    let second = task_ref_tips(&repo);
-    assert!(first.keys().eq(second.keys()));
-    for (name, old) in first {
-        let new = second[&name];
+    for key in ["blocks", "referenced-by"] {
+        let entry = tree.get_name(key).expect("ancestor lost a nested property");
         assert_eq!(
-            repo.find_commit(old).unwrap().tree_id(),
-            repo.find_commit(new).unwrap().tree_id(),
-            "{name}"
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"size: 9\n[[tsk-2]]\n"
         );
         assert_eq!(
-            old != new,
-            name == ancestor || name == "refs/tsk/properties/referenced-by",
-            "{name}"
+            checked_tsk(dir, &["prop", "find", key, "[[tsk-2]]"], None).stdout,
+            b"tsk-1\tancestor\n"
         );
     }
+
+    // The child hooks still run, but neither the task nor its indices need a repair.
+    assert_eq!(edit(), "pre/push child\npost/push child\n");
+    assert_eq!(task_ref_tips(&repo), first);
 }
 
 #[test]

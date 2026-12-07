@@ -13,7 +13,8 @@ impl Workspace {
     pub fn save_task_with_outcome(&self, task: &Task) -> Result<SaveTaskOutcome> {
         let repo = self.repo()?;
         let mut edit = Edit::new(task);
-        let created_dependencies = dependencies::expand(self, &mut edit.object, task.id)?;
+        let created_dependencies =
+            dependencies::expand(self, &repo, &task.stable, &mut edit.object, task.id)?;
         let wrote = edit.write(&repo, &self.namespace()?)?;
         Ok(SaveTaskOutcome {
             wrote,

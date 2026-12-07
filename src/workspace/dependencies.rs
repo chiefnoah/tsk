@@ -4,16 +4,23 @@ use super::task_write::Edit;
 use super::{CreatedDependency, Workspace};
 use crate::errors::Result;
 use crate::id::Id;
-use crate::object::Task;
+use crate::object::{StableId, Task};
 use crate::placeholders::Plan;
 use crate::{properties, references};
+use git2::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn expand(ws: &Workspace, task: &mut Task, id: Id) -> Result<Vec<CreatedDependency>> {
+pub(super) fn expand(
+    ws: &Workspace,
+    repo: &Repository,
+    stable: &StableId,
+    task: &mut Task,
+    id: Id,
+) -> Result<Vec<CreatedDependency>> {
     let Some(plan) = Plan::parse(&task.content) else {
         return Ok(Vec::new());
     };
-    Ok(execute(ws, id, plan)?.apply(task))
+    execute(ws, id, plan)?.apply(repo, stable, task)
 }
 
 pub(super) fn execute(ws: &Workspace, id: Id, plan: Plan<'_>) -> Result<Expansion> {
@@ -37,14 +44,34 @@ pub(super) struct Expansion {
 
 impl Expansion {
     /// Publish the parent changes after every child succeeds. Reports retain duplicates.
-    pub(super) fn apply(self, task: &mut Task) -> Vec<CreatedDependency> {
+    pub(super) fn apply(
+        self,
+        repo: &Repository,
+        stable: &StableId,
+        task: &mut Task,
+    ) -> Result<Vec<CreatedDependency>> {
+        // Children can change incoming links and dependencies. The persisted references also
+        // identify targets whose backlinks the final parent write must remove.
+        let mut latest = Workspace::read_task_obj(repo, stable)?.properties;
+        for key in [
+            properties::BLOCKS_KEY,
+            properties::REFERENCED_BY_KEY,
+            properties::DEPENDS_ON_KEY,
+            properties::REFERENCES_KEY,
+        ] {
+            if let Some(values) = latest.remove(key) {
+                task.properties.insert(key.to_owned(), values);
+            } else {
+                task.properties.remove(key);
+            }
+        }
         add_links(
             &mut task.properties,
             properties::DEPENDS_ON_KEY,
             self.created.iter().map(|child| child.task_ref.clone()),
         );
         task.content = self.content;
-        self.created
+        Ok(self.created)
     }
 }
 

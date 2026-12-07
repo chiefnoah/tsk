@@ -1,6 +1,7 @@
 # Nested properties during dependency expansion
 
-**Recommendation:** Reload the four managed relationship properties after the last child succeeds. Do not infer user-property intent from value differences.
+**Adopted rule (`tsk-164`):** Reload the four managed relationship properties after the last child succeeds. If the parent ref is missing, honor the deletion and fail the parent write.
+User properties retain their existing semantics.
 Both prototypes start at `6d54de4`; neither includes the cycle guard.
 
 ## Finite ancestor edit
@@ -38,4 +39,17 @@ With a successful hook that **deleted the parent ref**, behavior differed. The b
 Both prototypes returned `content missing` after the child push. The parent ref stayed absent, and the queue still contained its ID.
 An unchanged retry failed again without moving any tips.
 
-`tsk-164` tracks the missing-parent contract. These checks cover synchronous nesting, not concurrent writers between the final read and write.
+`recover_deleted_parent` checks the adopted rule. The hook commits a property change before it deletes the parent ref.
+The edit reports `content missing` and leaves the hook's deletion and the completed child writes intact.
+An unchanged retry runs no child hooks and moves no `refs/tsk/*` tips.
+
+If the deletion was unintended and the last parent commit is available, restore its ref explicitly:
+
+```sh
+git update-ref "refs/tsk/tasks/$stable_id" "$saved_tip" ""
+```
+
+Use the parent task's stable ID for the ref name and its **last commit before deletion** for `saved_tip`.
+The empty old value requires the ref to be absent. Retry the edit after restoration.
+The test verifies that the retry reuses the child, retains the hook's property, and adds to the restored history.
+This contract covers synchronous child writes, not concurrent deletion between the final read and write.

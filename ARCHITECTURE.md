@@ -248,7 +248,8 @@ execute(nonempty plan)
     new_task(child)   # resolve pending grandchildren before return
     add blocks to child; write edit and sync backlinks
     push_task(child)  # pre-hook, queue write, reload, post-hook
-  replace parent text and add depends-on after all children succeed
+  after all children succeed, reload parent relationships; fail if the ref is absent
+  replace parent text and add the new depends-on links
 caller persists parent
 ```
 
@@ -260,8 +261,8 @@ Repair handles specific partial-write states, not every possible interruption.
 **Ancestor revisits (`35e0939`).** A reused child resolves a placeholder by birth ID and reads the ancestor's **stored** text.
 An active edit alone does not make its pending text visible to that lookup.
 
-- **Plain stored ancestor:** The nested push finishes before the child's push. The outer edit can overwrite the ancestor's nested `blocks` and `referenced-by` changes.
-  Repeating the same edit produced identical ref trees but advanced the ancestor and `referenced-by` index histories.
+- **Plain stored ancestor:** The nested push finishes before the child's push. At `35e0939` the outer edit overwrote nested `blocks` and `referenced-by` changes.
+  The current writer reloads them. The same finite edit can repeat its child hooks without moving a ref tip.
 - **Pending stored ancestor:** The lookup starts the stored plan again. In `stored_ancestor_revisit`, its first sibling completed a push before the return edge.
   A fixture hook rejected that sibling's second pre-push. The sibling remained queued; both pending task tips stayed unchanged.
   An unchanged retry repeated the hooks without changing any `refs/tsk/*` tip. After removal of the child's return edge, the retry succeeded.
@@ -283,10 +284,12 @@ Removing the child's return edge let both builds finish. The comparison used wit
 
 **Decision:** Do not adopt first-repeat rejection under the requirement to preserve finite revisits.
 The same stored text can lead to different hook effects on a later visit. `hook_finishes_stored_revisit` checks this case.
-Any hard limit needs an explicit hook compatibility policy. Preserving ancestor properties across nested writes is a separate decision.
+Any hard limit needs an explicit hook compatibility policy.
 
-**Nested property evaluation (`tsk-163`).** Reloading managed relationship properties preserved incoming links and eliminated retry commits in the finite fixture.
-The [prototype comparison](docs/nested-properties.md) records the hook traces, property conflict, and missing-parent behavior. Neither prototype is active on this branch.
+**Parent publication (`tsk-164`).** After successful child execution, reload `blocks`, `referenced-by`, `depends-on`, and `references` from the stored parent.
+Use stored `references` to remove obsolete backlinks when final content changes. User properties remain under the outer operation's control.
+If the parent ref is absent, fail the outer edit. Do not recreate the ref or roll back completed child writes.
+See [nested properties and explicit recovery](docs/nested-properties.md) for the hook, retry, and history contracts.
 
 Hooks cover the named index operations and explicit property mutations.
 They are not universal callbacks for every internal write or imported change.
