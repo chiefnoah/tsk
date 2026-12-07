@@ -78,6 +78,169 @@ esac
 "#
 }
 
+fn checked_tsk(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    let output = run_tsk(dir, args, stdin);
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn prop_payload(action: &str, old: &[&str], new: &[&str]) -> String {
+    let mut payload = format!("{action}|{}|{}\n", old.len(), new.len());
+    for value in old {
+        payload.push_str(&format!("old: {value}\n"));
+    }
+    for value in new {
+        payload.push_str(&format!("new: {value}\n"));
+    }
+    payload
+}
+
+#[test]
+fn prop_hooks_reload_child_edits() {
+    let cases = [
+        (
+            "add",
+            vec!["next"],
+            vec!["old", "next"],
+            vec!["child", "old", "next"],
+        ),
+        (
+            "set",
+            vec!["next", "next"],
+            vec!["next", "next"],
+            vec!["next", "next"],
+        ),
+        ("set", vec![], vec![], vec![]),
+        ("unset", vec!["old"], vec![], vec!["child"]),
+        ("unset", vec![], vec![], vec![]),
+    ];
+    for (action, values, proposed, final_values) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        checked_tsk(tmp.path(), &["push", "--", "Property hooks"], None);
+        checked_tsk(tmp.path(), &["prop", "set", "-t", "1", "tag", "old"], None);
+        let pre = r#"#!/bin/sh
+set -e
+cd "$TSK_ROOT/.."
+printf '%s|%s|%s\n' "$TSK_PROP_ACTION" "$TSK_PROP_OLD_COUNT" "$TSK_PROP_NEW_COUNT" > pre.txt
+cat >> pre.txt
+"$TSK_BIN" --no-hooks prop set -T "$TSK_TASK_ID" tag child old
+"$TSK_BIN" --no-hooks prop set -T "$TSK_TASK_ID" other preserved
+"#;
+        let post = r#"#!/bin/sh
+cd "$TSK_ROOT/.."
+printf '%s|%s|%s\n' "$TSK_PROP_ACTION" "$TSK_PROP_OLD_COUNT" "$TSK_PROP_NEW_COUNT" > post.txt
+cat >> post.txt
+"#;
+        checked_tsk(
+            tmp.path(),
+            &["hook", "create", "pre/prop/tag", "-f", "-"],
+            Some(pre),
+        );
+        checked_tsk(
+            tmp.path(),
+            &["hook", "create", "post/prop/tag", "-f", "-"],
+            Some(post),
+        );
+        let mut args = vec!["prop", action, "-t", "1", "tag"];
+        args.extend(values);
+        checked_tsk(tmp.path(), &args, None);
+
+        // Pre uses the proposal; post uses the result after child edits.
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("pre.txt")).unwrap(),
+            prop_payload(action, &["old"], &proposed)
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("post.txt")).unwrap(),
+            prop_payload(action, &["old"], &final_values)
+        );
+        let get = run_tsk(tmp.path(), &["prop", "get", "-t", "1", "tag"], None);
+        assert_eq!(
+            String::from_utf8_lossy(&get.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            final_values
+        );
+        let other = checked_tsk(tmp.path(), &["prop", "get", "-t", "1", "other"], None);
+        assert_eq!(String::from_utf8_lossy(&other.stdout).trim(), "preserved");
+    }
+}
+
+#[test]
+fn prop_noops_still_run_hooks() {
+    for (action, values) in [
+        ("add", vec!["old"]),
+        ("set", vec!["old"]),
+        ("unset", vec!["absent"]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        checked_tsk(tmp.path(), &["push", "--", "No-op hooks"], None);
+        checked_tsk(tmp.path(), &["prop", "set", "-t", "1", "tag", "old"], None);
+        let script = "#!/bin/sh\ncd \"$TSK_ROOT/..\"\nprintf '%s\\n' \"$TSK_HOOK_PHASE\" >> phases.txt\ncat >> payload.txt\n";
+        for phase in ["pre", "post"] {
+            checked_tsk(
+                tmp.path(),
+                &["hook", "create", &format!("{phase}/prop/tag"), "-f", "-"],
+                Some(script),
+            );
+        }
+        let mut args = vec!["prop", action, "-t", "1", "tag"];
+        args.extend(values);
+        checked_tsk(tmp.path(), &args, None);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("phases.txt")).unwrap(),
+            "pre\npost\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("payload.txt")).unwrap(),
+            "old: old\nnew: old\nold: old\nnew: old\n"
+        );
+    }
+}
+
+#[test]
+fn prop_hook_failure_boundaries() {
+    for action in ["add", "set", "unset"] {
+        for phase in ["pre", "post"] {
+            let tmp = tempfile::tempdir().unwrap();
+            init_git_repo(tmp.path());
+            checked_tsk(tmp.path(), &["push", "--", "Failure hooks"], None);
+            checked_tsk(tmp.path(), &["prop", "set", "-t", "1", "tag", "old"], None);
+            let script = r#"#!/bin/sh
+set -e
+"$TSK_BIN" --no-hooks prop set -T "$TSK_TASK_ID" other child
+echo "property hook failed" >&2
+exit 1
+"#;
+            checked_tsk(
+                tmp.path(),
+                &["hook", "create", &format!("{phase}/prop/tag"), "-f", "-"],
+                Some(script),
+            );
+            let value = if action == "unset" { "old" } else { "next" };
+            let result = run_tsk(tmp.path(), &["prop", action, "-t", "1", "tag", value], None);
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("property hook failed"));
+            let get = run_tsk(tmp.path(), &["prop", "get", "-t", "1", "tag"], None);
+            let expected = match (phase, action) {
+                ("pre", _) => "old",
+                (_, "add") => "old\nnext",
+                (_, "set") => "next",
+                _ => "",
+            };
+            assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), expected);
+            let other = run_tsk(tmp.path(), &["prop", "get", "-t", "1", "other"], None);
+            assert_eq!(other.status.success(), phase == "post");
+        }
+    }
+}
+
 #[test]
 fn property_hook_enforces_state_machine_and_bypass_flag() {
     let tmp = tempfile::tempdir().unwrap();

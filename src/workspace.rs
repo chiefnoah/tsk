@@ -782,28 +782,8 @@ impl Workspace {
         hooks::run(&repo, &self.path, self.hook_policy, &spec)
     }
 
-    fn run_prop_hook_fields(
-        &self,
-        phase: HookPhase,
-        op: PropOp,
-        key: &str,
-        task_id: &str,
-        stable_id: &StableId,
-        old_values: Vec<String>,
-        new_values: Vec<String>,
-    ) -> Result<()> {
+    fn run_prop_hook(&self, ctx: PropContext) -> Result<()> {
         let repo = self.repo()?;
-        let ctx = PropContext {
-            phase,
-            op,
-            key: key.to_string(),
-            queue: self.queue()?,
-            namespace: self.namespace()?,
-            task_id: task_id.to_string(),
-            stable_id: stable_id.clone(),
-            old_values,
-            new_values,
-        };
         let spec = hooks::build_prop_spec(&self.git_dir, &ctx);
         hooks::run(&repo, &self.path, self.hook_policy, &spec)
     }
@@ -811,6 +791,44 @@ impl Workspace {
     fn queue_index_stdin(&self, repo: &Repository, queue_name: &str) -> Result<String> {
         let q = queue::read(repo, queue_name)?;
         Ok(q.index.iter().map(|s| format!("{}\n", s.0)).collect())
+    }
+
+    // Apply the same mutation to the proposal and the task after pre-hook edits.
+    fn mutate_property(
+        &self,
+        identifier: TaskIdentifier,
+        key: &str,
+        op: PropOp,
+        apply: impl Fn(&mut BTreeMap<String, Vec<String>>),
+    ) -> Result<()> {
+        Self::ensure_user_property_mutable(key)?;
+        let mut initial = self.task(identifier)?;
+        let id = initial.id;
+        let stable = initial.stable.clone();
+        let old_values = initial.attributes.get(key).cloned().unwrap_or_default();
+        apply(&mut initial.attributes);
+        let new_values = initial.attributes.get(key).cloned().unwrap_or_default();
+        let context = |phase, new_values| -> Result<PropContext> {
+            Ok(PropContext {
+                phase,
+                op,
+                key: key.to_string(),
+                queue: self.queue()?,
+                namespace: self.namespace()?,
+                task_id: id.to_string(),
+                stable_id: stable.clone(),
+                old_values: old_values.clone(),
+                new_values,
+            })
+        };
+        self.with_pre_rollback(|| self.run_prop_hook(context(HookPhase::Pre, new_values)?))?;
+
+        // Reload so child `tsk` edits persist, even when the mutation is a no-op.
+        let mut task = self.task(TaskIdentifier::Id(id))?;
+        apply(&mut task.attributes);
+        let final_values = task.attributes.get(key).cloned().unwrap_or_default();
+        self.save_task(&task)?;
+        self.run_prop_hook(context(HookPhase::Post, final_values)?)
     }
 
     /// Append a value to a property on a task. If the value is already
@@ -821,43 +839,12 @@ impl Workspace {
         key: &str,
         value: &str,
     ) -> Result<()> {
-        Self::ensure_user_property_mutable(key)?;
-        let initial = self.task(identifier)?;
-        let id = initial.id;
-        let stable = initial.stable.clone();
-        let old_values = initial.attributes.get(key).cloned().unwrap_or_default();
-        let mut new_values = old_values.clone();
-        if !new_values.iter().any(|v| v == value) {
-            new_values.push(value.to_string());
-        }
-        self.with_pre_rollback(|| {
-            self.run_prop_hook_fields(
-                HookPhase::Pre,
-                PropOp::Add,
-                key,
-                &id.to_string(),
-                &stable,
-                old_values.clone(),
-                new_values.clone(),
-            )
-        })?;
-        // Reload so edits made by pre/prop/<key> via child `tsk` calls persist.
-        let mut task = self.task(TaskIdentifier::Id(id))?;
-        let entry = task.attributes.entry(key.to_string()).or_default();
-        if !entry.iter().any(|v| v == value) {
-            entry.push(value.to_string());
-        }
-        let final_values = entry.clone();
-        self.save_task(&task)?;
-        self.run_prop_hook_fields(
-            HookPhase::Post,
-            PropOp::Add,
-            key,
-            &id.to_string(),
-            &stable,
-            old_values,
-            final_values,
-        )
+        self.mutate_property(identifier, key, PropOp::Add, |attributes| {
+            let entry = attributes.entry(key.to_string()).or_default();
+            if !entry.iter().any(|v| v == value) {
+                entry.push(value.to_string());
+            }
+        })
     }
 
     /// Replace the entire value list for a property.
@@ -867,38 +854,13 @@ impl Workspace {
         key: &str,
         values: Vec<String>,
     ) -> Result<()> {
-        Self::ensure_user_property_mutable(key)?;
-        let initial = self.task(identifier)?;
-        let id = initial.id;
-        let stable = initial.stable.clone();
-        let old_values = initial.attributes.get(key).cloned().unwrap_or_default();
-        self.with_pre_rollback(|| {
-            self.run_prop_hook_fields(
-                HookPhase::Pre,
-                PropOp::Set,
-                key,
-                &id.to_string(),
-                &stable,
-                old_values.clone(),
-                values.clone(),
-            )
-        })?;
-        let mut task = self.task(TaskIdentifier::Id(id))?;
-        if values.is_empty() {
-            task.attributes.remove(key);
-        } else {
-            task.attributes.insert(key.to_string(), values.clone());
-        }
-        self.save_task(&task)?;
-        self.run_prop_hook_fields(
-            HookPhase::Post,
-            PropOp::Set,
-            key,
-            &id.to_string(),
-            &stable,
-            old_values,
-            values,
-        )
+        self.mutate_property(identifier, key, PropOp::Set, |attributes| {
+            if values.is_empty() {
+                attributes.remove(key);
+                return;
+            }
+            attributes.insert(key.to_string(), values.clone());
+        })
     }
 
     /// Remove a single value from a property, or the whole property if
@@ -909,63 +871,19 @@ impl Workspace {
         key: &str,
         value: Option<&str>,
     ) -> Result<()> {
-        Self::ensure_user_property_mutable(key)?;
-        let initial = self.task(identifier)?;
-        let id = initial.id;
-        let stable = initial.stable.clone();
-        let old_values = initial.attributes.get(key).cloned().unwrap_or_default();
-        let new_values = match value {
-            None => Vec::new(),
-            Some(v) => old_values
-                .iter()
-                .filter(|x| x.as_str() != v)
-                .cloned()
-                .collect(),
-        };
-        self.with_pre_rollback(|| {
-            self.run_prop_hook_fields(
-                HookPhase::Pre,
-                PropOp::Unset,
-                key,
-                &id.to_string(),
-                &stable,
-                old_values.clone(),
-                new_values.clone(),
-            )
-        })?;
-        let mut task = self.task(TaskIdentifier::Id(id))?;
-        let final_values = match value {
-            None => {
-                task.attributes.remove(key);
-                Vec::new()
+        self.mutate_property(identifier, key, PropOp::Unset, |attributes| {
+            let Some(value) = value else {
+                attributes.remove(key);
+                return;
+            };
+            let Some(values) = attributes.get_mut(key) else {
+                return;
+            };
+            values.retain(|v| v != value);
+            if values.is_empty() {
+                attributes.remove(key);
             }
-            Some(v) => {
-                let remaining: Vec<String> = task
-                    .attributes
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|x| x != v)
-                    .collect();
-                if remaining.is_empty() {
-                    task.attributes.remove(key);
-                } else {
-                    task.attributes.insert(key.to_string(), remaining.clone());
-                }
-                remaining
-            }
-        };
-        self.save_task(&task)?;
-        self.run_prop_hook_fields(
-            HookPhase::Post,
-            PropOp::Unset,
-            key,
-            &id.to_string(),
-            &stable,
-            old_values,
-            final_values,
-        )
+        })
     }
 
     pub fn property_keys(&self) -> Result<Vec<String>> {
