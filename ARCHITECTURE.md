@@ -43,10 +43,11 @@ tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
-workspace    -> commit, creation, dependencies, hook_admin, inbox, lifecycle, namespace_page, property_mutation, property_page, queue_order, queue_page, task_page, repair, sync, hooks, namespace, object, patch, properties, queue, references, id
+workspace    -> commit, creation, dependencies, hook_admin, inbox, lifecycle, namespace_page, offline_transfer, property_mutation, property_page, queue_order, queue_page, task_page, repair, sync, hooks, namespace, object, properties, queue, references, id
 creation     -> dependencies, hooks, id, namespace, object, properties, queue, references
 dependencies -> Workspace task creation, save, and push; id, object, properties, references
 hook_admin   -> hooks, Workspace ref history
+offline_transfer -> namespace, patch, Workspace task resolution
 inbox        -> namespace, object (StableId), properties, queue, id
 lifecycle    -> hooks, properties, queue, id
 queue_order  -> hooks, object (StableId), queue
@@ -92,7 +93,8 @@ object       -> propvalue, ref_store
 - `src/properties.rs` owns property indices, protected keys, and task-update/reindex coordination.
 - `src/propvalue.rs` owns the shared property codec.
 - `src/references.rs` owns link resolution, calculated references, backlinks, and binding selection.
-- `src/merge.rs` owns data-aware reconciliation. `src/patch.rs` owns offline transfer.
+- `src/merge.rs` owns data-aware reconciliation. `src/patch.rs` encodes mbox streams and rebuilds task histories.
+- `src/workspace/offline_transfer.rs` resolves export identifiers and assigns recipient bindings after all task histories import successfully.
 - `src/hooks.rs` owns hook trees, approvals, execution context, and ref snapshots.
 - `src/markup.rs` recognizes task delimiters and emits source spans for stored references and terminal output.
 - `src/task.rs` formats those spans, numbers links, and resolves external URL text for the CLI. `src/fzf.rs` wraps the external picker.

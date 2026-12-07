@@ -12,6 +12,7 @@ mod hook_admin;
 mod inbox;
 mod lifecycle;
 mod namespace_page;
+mod offline_transfer;
 mod property_mutation;
 mod property_page;
 mod queue_order;
@@ -28,7 +29,6 @@ use crate::errors::{Error, Result};
 use crate::hooks::{self, HookPhase, HookPolicy, IndexContext, IndexOp, RefSnapshot};
 use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
-use crate::patch;
 use crate::properties::STATUS_KEY;
 use crate::{namespace, properties, queue, references};
 use git2::Repository;
@@ -539,53 +539,6 @@ impl Workspace {
                 summary: c.summary().ok().flatten().unwrap_or("").to_string(),
             });
             current = c.parent(0).ok();
-        }
-        Ok(out)
-    }
-
-    /// Export multiple tasks as a single concatenated mbox stream.
-    /// Each task's full commit chain is emitted in order; the importer
-    /// groups them back by stable id.
-    pub fn export_tasks(&self, identifiers: &[TaskIdentifier], bind: bool) -> Result<String> {
-        let repo = self.repo()?;
-        let mut out = String::new();
-        for ident in identifiers {
-            let (id, stable) = self.resolve(ident.clone())?;
-            let opts = patch::ExportOpts {
-                bind: if bind {
-                    Some((self.namespace()?, id.0))
-                } else {
-                    None
-                },
-            };
-            out.push_str(&patch::export_task(&repo, &stable, &opts)?);
-        }
-        Ok(out)
-    }
-
-    /// Import tasks from an mbox patch series produced by `export_tasks`.
-    /// On `bind=true`, also bind the imported stable id into the active
-    /// namespace (reusing the existing human id if already bound).
-    pub fn import_task(&self, mbox: &str, bind: bool) -> Result<Vec<ImportOutcome>> {
-        let repo = self.repo()?;
-        let results = patch::import_mbox(&repo, mbox)?;
-        let mut out = Vec::with_capacity(results.len());
-        for res in results {
-            let bound_human = if bind {
-                Some(namespace::ensure_bound(
-                    &repo,
-                    &self.namespace()?,
-                    res.stable.clone(),
-                    "import-bind",
-                )?)
-            } else {
-                None
-            };
-            out.push(ImportOutcome {
-                stable: res.stable,
-                commits_imported: res.commits_imported,
-                bound_human,
-            });
         }
         Ok(out)
     }

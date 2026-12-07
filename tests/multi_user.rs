@@ -1946,6 +1946,57 @@ fn push_and_append_dash_read_title_and_body_from_stdin() {
 }
 
 #[test]
+fn import_binds_after_all_histories() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    init_repo_with_commit(src.path());
+    init_repo_with_commit(dst.path());
+    for title in ["first", "second"] {
+        tsk_ok(src.path(), &["push", title]);
+    }
+    let stable = |id| {
+        tsk_ok(src.path(), &["show", "-T", id, "-i"])
+            .trim()
+            .to_owned()
+    };
+    let (first, second) = (stable("tsk-1"), stable("tsk-2"));
+    let mbox = src.path().join("tasks.mbox");
+    std::fs::write(&mbox, tsk_ok(src.path(), &["export", "--all", "--bind"])).unwrap();
+    let import = || {
+        run(Command::new(tsk_bin())
+            .current_dir(dst.path())
+            .args(["import", "--bind"])
+            .stdin(std::fs::File::open(&mbox).unwrap()))
+    };
+
+    // Block the second history. The first ref persists, but neither task gets a binding.
+    let refs = dst.path().join(".git/refs/tsk/tasks");
+    std::fs::create_dir_all(&refs).unwrap();
+    let lock = refs.join(format!("{second}.lock"));
+    std::fs::write(&lock, b"").unwrap();
+    let (code, stdout, _) = import();
+    assert_ne!(code, 0);
+    assert!(stdout.is_empty());
+    assert_eq!(
+        git(
+            dst.path(),
+            &["for-each-ref", "--format=%(refname)", "refs/tsk"]
+        ),
+        format!("refs/tsk/tasks/{first}\n")
+    );
+
+    std::fs::remove_file(lock).unwrap();
+    let (code, _, stderr) = import();
+    assert_eq!(code, 0, "{stderr}");
+    for (id, expected) in [("tsk-1", first), ("tsk-2", second)] {
+        assert_eq!(
+            tsk_ok(dst.path(), &["show", "-T", id, "-i"]).trim(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn show_raw_piped_into_push_imports_task_unchanged() {
     use std::io::Write as _;
 

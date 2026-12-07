@@ -40,6 +40,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-145 | `workspace/dependencies.rs` owns placeholder recognition, child creation, and dependency links for both creation and edits. | Against `e66d221`, 171 operations across 63 scenarios matched for IDs, links, queue order, output, and history. All 24 nested hook comparisons also matched. |
 | tsk-146 | `workspace/property_mutation.rs` owns add, set, unset, and their shared hook sequence. Task saves still own persistence and indexing. | All 117 CLI cases and 48 hook cases matched `96d3c0e`. Locked-index failures and retries also matched for all three operations. |
 | tsk-147 | `workspace/hook_admin.rs` owns hook administration. Create and edit share the script-write and local-approval sequence. | All 32 CLI cases matched `f952921` for output, history, scripts, and approval files. Two-clone transfers preserved blob-specific trust and execution behavior. |
+| tsk-148 | `workspace/offline_transfer.rs` owns workspace mbox export and import. Recipient binding starts after all task histories import. | Against `18e368d`, 12 exports matched byte for byte and 48 cross-import paths matched for histories, bindings, and re-exports. All 52 partial-failure and selector cases matched. |
 
 ## Scope of review
 
@@ -112,6 +113,7 @@ After tsk-144, 265 tests passed with default features and 259 without them. Both
 After tsk-145, 266 tests passed with default features and 260 without them. Both configurations passed strict Clippy.
 After tsk-146, 267 tests passed with default features and 261 without them. Both configurations passed strict Clippy.
 After tsk-147, 268 tests passed with default features and 262 without them. Both configurations passed strict Clippy.
+After tsk-148, 269 tests passed with default features and 263 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 
