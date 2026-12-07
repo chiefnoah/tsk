@@ -18,6 +18,7 @@ tsk_cli::namespace -> tsk_cli::errors tsk_cli::name tsk_cli::object tsk_cli::ref
 tsk_cli::object -> tsk_cli::errors tsk_cli::propvalue tsk_cli::ref_store
 tsk_cli::page ->
 tsk_cli::patch -> tsk_cli::errors tsk_cli::object tsk_cli::ref_store
+tsk_cli::placeholders ->
 tsk_cli::presentation ->
 tsk_cli::properties -> tsk_cli::errors tsk_cli::object tsk_cli::propvalue tsk_cli::ref_store
 tsk_cli::propvalue ->
@@ -29,8 +30,8 @@ tsk_cli::task -> tsk_cli::id tsk_cli::markup tsk_cli::task_link
 tsk_cli::task_link -> tsk_cli::id tsk_cli::name
 tsk_cli::workspace -> tsk_cli::errors tsk_cli::hooks tsk_cli::id tsk_cli::namespace tsk_cli::object tsk_cli::properties tsk_cli::queue tsk_cli::workspace::repair
 tsk_cli::workspace::commit -> tsk_cli::errors tsk_cli::workspace
-tsk_cli::workspace::creation -> tsk_cli::errors tsk_cli::hooks tsk_cli::id tsk_cli::namespace tsk_cli::object tsk_cli::properties tsk_cli::queue tsk_cli::references tsk_cli::workspace tsk_cli::workspace::dependencies tsk_cli::workspace::task_write
-tsk_cli::workspace::dependencies -> tsk_cli::errors tsk_cli::id tsk_cli::object tsk_cli::properties tsk_cli::references tsk_cli::workspace tsk_cli::workspace::task_write
+tsk_cli::workspace::creation -> tsk_cli::errors tsk_cli::hooks tsk_cli::id tsk_cli::namespace tsk_cli::object tsk_cli::placeholders tsk_cli::properties tsk_cli::queue tsk_cli::references tsk_cli::workspace tsk_cli::workspace::dependencies tsk_cli::workspace::task_write
+tsk_cli::workspace::dependencies -> tsk_cli::errors tsk_cli::id tsk_cli::object tsk_cli::placeholders tsk_cli::properties tsk_cli::references tsk_cli::workspace tsk_cli::workspace::task_write
 tsk_cli::workspace::hook_admin -> tsk_cli::errors tsk_cli::hooks tsk_cli::workspace
 tsk_cli::workspace::inbox -> tsk_cli::errors tsk_cli::id tsk_cli::namespace tsk_cli::object tsk_cli::properties tsk_cli::queue tsk_cli::workspace
 tsk_cli::workspace::lifecycle -> tsk_cli::errors tsk_cli::hooks tsk_cli::id tsk_cli::properties tsk_cli::queue tsk_cli::workspace

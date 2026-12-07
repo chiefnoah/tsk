@@ -60,8 +60,8 @@ cli::mcp     -> cli, child CLI
 commands     -> cli, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
 workspace    -> commit, creation, dependencies, hook_admin, inbox, lifecycle, namespace_page, offline_transfer, property_mutation, property_page, queue_order, queue_page, task_edit, task_page, task_queries, repair, sync, hooks, namespace, object, properties, queue, id
-creation     -> dependencies, hooks, id, namespace, object, properties, queue, references, task_write
-dependencies -> Workspace task creation and push; task_write, id, object, properties, references
+creation     -> placeholders, dependencies, hooks, id, namespace, object, properties, queue, references, task_write
+dependencies -> placeholders, Workspace task creation and push; task_write, id, object, properties, references
 hook_admin   -> hooks, Workspace ref history
 offline_transfer -> namespace, patch, Workspace task resolution
 inbox        -> namespace, object (StableId), properties, queue, id
@@ -94,7 +94,8 @@ object       -> propvalue, ref_store
 - `src/workspace/hook_admin.rs` manages shared hook scripts and clone-local approvals. Create and edit approve the blob only after the Git write succeeds.
 - `src/workspace/property_mutation.rs` owns add, set, and unset. It checks protected keys and applies the requested change again after the pre-hook.
 - `src/workspace/creation.rs` owns task birth, duplicate binding decisions, and the hook sequence for push and append.
-- `src/workspace/dependencies.rs` expands placeholders for creation and edits. It creates and queues each child before it replaces the parent text.
+- `src/placeholders.rs` parses literal slices and normalized child titles in source order. It has no workspace or storage dependency.
+- `src/workspace/dependencies.rs` executes the plan for creation and edits. It replaces parent text and updates `depends-on` only after every child succeeds.
 - `src/workspace/lifecycle.rs` sequences the hooks, status changes, and queue writes for explicit drop and reopen operations.
 - `src/workspace/queue_order.rs` owns swap, rotation, and priority changes. Swap and rotation pass ordered stable IDs to both hooks, even for short queues.
 - `src/workspace/inbox.rs` owns assignment, listing, acceptance, rejection, and the Git refs each operation needs. The CLI requests transport separately.
@@ -239,11 +240,11 @@ pre/index/push
 Dependency placeholders add further task and queue writes. The runtime path for a parent with placeholders is:
 
 ```text
-push/append -> create_and_queue -> new_task -> expand(parent)
-edit        -> save_task_with_outcome       -> expand(parent)
+fresh parent -> parse -> write birth -> execute the same plan
+reuse/edit   -> parse current text   -> execute the plan
 
-expand(parent)
-  for each placeholder in source order:
+execute(nonempty plan)
+  for each child title in source order:
     new_task(child)   # resolve pending grandchildren before return
     add blocks to child; write edit and sync backlinks
     push_task(child)  # pre-hook, queue write, reload, post-hook

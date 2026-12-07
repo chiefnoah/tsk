@@ -49,6 +49,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-156 | `workspace` defines `InboxItem` directly. The inbox implementation no longer participates in the workspace import cycle. | Against `535b1e7`, 24 inbox CLI checks and 36 stored-order listing comparisons matched. The graph guard failed before the move and passed afterward. |
 | tsk-157 | `workspace` defines `CreatedDependency` beside `SaveTaskOutcome`. The source import graph has 46 modules, 184 edges, and no cycles. | Against `dbf5ffa`, 40 dependency report operations and 24 nested-hook scenarios matched, including persisted state after 12 failures and retries. |
 | tsk-158 | A child link write uses the prepared edit writer. It no longer calls the general save workflow. | A two-child push entered expansion once instead of three times. Against `ef7ddcb`, 40 report checks and 39 hook scenarios matched, including 24 failures and retries. |
+| tsk-159 | `placeholders` parses the parent once. The executor consumes its plan after birth. | Two blank and two valid placeholders needed one scan and four pair visits, down from two scans and seven visits. Against `54e253a`, 40 report checks and 39 hook scenarios matched. |
 
 ## Scope of review
 
@@ -103,6 +104,9 @@ Stored references use source bookmarks. Only potentially render-dependent offset
 **ADR 12: Persist the resolved child before its queue hooks.** Child creation must expand pending placeholders on reused tasks.
 The subsequent `blocks` update changes a property, not text. Use the same edit writer without another expansion pass.
 
+**ADR 13: Parse before child execution.** A plan borrows the literal parent text and holds one normalized title per placeholder.
+Fresh creation uses the same plan to decide when to write the birth commit and which children to execute.
+
 ## Compatibility checks
 
 At `a494503`, `cargo test --locked` passed 233 tests. Without default features, 227 passed.
@@ -133,6 +137,7 @@ After tsk-155, 274 tests passed with default features and 268 without them. The 
 After tsk-156, 275 tests passed with default features and 269 without them. Both configurations passed strict Clippy.
 After tsk-157, 276 tests passed with default features and 270 without them. Both configurations passed strict Clippy. The cycle test failed before the move and passed afterward.
 After tsk-158, 277 tests passed with default features and 271 without them. Both configurations passed strict Clippy. The import graph remains acyclic.
+After tsk-159, 278 tests passed with default features and 272 without them. Both configurations passed strict Clippy. The old and new parsers agreed on 111,111 generated inputs.
 
 Compared with binaries built from `b8b10b1`:
 

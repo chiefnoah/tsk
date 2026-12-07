@@ -5,6 +5,7 @@ use crate::errors::{Error, Result};
 use crate::hooks::{HookPhase, IndexContext, IndexOp};
 use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
+use crate::placeholders::Plan;
 use crate::properties::{self, STATUS_DONE, STATUS_KEY, STATUS_OPEN};
 use crate::{namespace, queue, references};
 use git2::Repository;
@@ -45,9 +46,9 @@ impl Workspace {
         let msg = format!("create {active_ns}-{human} {stable}");
 
         // Dependencies can refer back to the parent, so its birth must precede theirs.
-        if dependencies::has_placeholders(&obj.content) {
+        if let Some(plan) = Plan::parse(&obj.content) {
             write_birth(repo, &obj, &stable, &msg)?;
-            dependencies::expand(self, &mut obj, id)?;
+            dependencies::execute(self, id, plan)?.apply(&mut obj);
             task_write::persist(
                 repo,
                 &self.namespace()?,

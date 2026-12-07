@@ -11,6 +11,7 @@ mod namespace;
 mod object;
 mod page;
 mod patch;
+mod placeholders;
 mod presentation;
 mod properties;
 mod propvalue;
