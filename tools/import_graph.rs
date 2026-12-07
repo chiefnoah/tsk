@@ -247,6 +247,15 @@ mod tests {
     }
 
     #[test]
+    fn local_imports_are_acyclic() -> Result<()> {
+        let edges = local_edges(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;
+        for module in edges.keys() {
+            assert_no_path(&edges, module, &[module]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workspace_does_not_import_inbox() -> Result<()> {
         let edges = local_edges(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;
         assert_no_path(&edges, "tsk_cli::workspace", &["tsk_cli::workspace::inbox"]);

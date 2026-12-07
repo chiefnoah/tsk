@@ -23,7 +23,6 @@ mod task_edit;
 pub(crate) mod task_page;
 mod task_queries;
 
-pub use dependencies::CreatedDependency;
 pub use repair::CleanReport;
 
 use crate::errors::{Error, Result};
@@ -128,6 +127,12 @@ pub struct Task {
 pub struct SaveTaskOutcome {
     pub wrote: bool,
     pub created_dependencies: Vec<CreatedDependency>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct CreatedDependency {
+    pub task_ref: String,
+    pub title: String,
 }
 
 impl Display for Task {

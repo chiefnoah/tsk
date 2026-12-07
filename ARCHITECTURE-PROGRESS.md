@@ -47,6 +47,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-153 | The command handlers, MCP adapter, and dispatcher import one Clap schema. Interactive task selection belongs to the handlers. | Against `da7987f`, 1,192 help, completion, and parse comparisons matched. All 38 MCP tool definitions and 20 protocol responses matched. |
 | tsk-155 | `properties` owns the stored status values. Repair no longer depends on the workspace module. | Against `4e04cc7`, 18 clean runs matched for output and repaired histories. Five injected failures and retries matched for output and exact ref IDs. |
 | tsk-156 | `workspace` defines `InboxItem` directly. The inbox implementation no longer participates in the workspace import cycle. | Against `535b1e7`, 24 inbox CLI checks and 36 stored-order listing comparisons matched. The graph guard failed before the move and passed afterward. |
+| tsk-157 | `workspace` defines `CreatedDependency` beside `SaveTaskOutcome`. The source import graph has 46 modules, 184 edges, and no cycles. | Against `dbf5ffa`, 40 dependency report operations and 24 nested-hook scenarios matched, including persisted state after 12 failures and retries. |
 
 ## Scope of review
 
@@ -126,6 +127,7 @@ After tsk-152, 272 tests passed with default features and 266 without them. Both
 After tsk-153, 273 tests passed with default features and 267 without them. Both configurations passed strict Clippy and the CLI import-direction test.
 After tsk-155, 274 tests passed with default features and 268 without them. The graph guard failed before the move and passed afterward. Both release binaries were byte-identical.
 After tsk-156, 275 tests passed with default features and 269 without them. Both configurations passed strict Clippy.
+After tsk-157, 276 tests passed with default features and 270 without them. Both configurations passed strict Clippy. The cycle test failed before the move and passed afterward.
 
 Compared with binaries built from `b8b10b1`:
 

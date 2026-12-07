@@ -48,8 +48,8 @@ Each edge points to the module named in a `use`, reexport, or explicit code path
 It does not expand macros, trace aliases to their definitions, or infer method calls and subprocess invocations.
 
 Dispatch, command handlers, and MCP import the schema directly. The schema has no import path back to those consumers.
-Only `workspace` and `dependencies` still have import paths in both directions: `workspace` reexports `CreatedDependency`, and `dependencies` imports `Workspace`.
-`workspace` defines `InboxItem` alongside its other result types. The inbox implementation imports that type from its parent.
+The generated source import graph has no cycles. A test checks that no module has an import path back to itself.
+`workspace` defines `CreatedDependency` beside `SaveTaskOutcome`. The dependency and inbox implementations import their result types from `workspace`.
 The parent also reexports `CleanReport`, but `repair` has no import path back to `workspace`.
 
 ```text

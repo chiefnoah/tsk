@@ -1,6 +1,6 @@
 //! Expand task placeholders in source order, using the normal child task and queue operations.
 
-use super::Workspace;
+use super::{CreatedDependency, Workspace};
 use crate::errors::Result;
 use crate::id::Id;
 use crate::object::Task;
@@ -10,12 +10,6 @@ use std::ops::Range;
 
 const OPEN: &str = "[>";
 const CLOSE: &str = "<]";
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct CreatedDependency {
-    pub task_ref: String,
-    pub title: String,
-}
 
 /// A fresh parent needs a birth commit before its first child can refer to it.
 pub(super) fn has_placeholders(content: &str) -> bool {
