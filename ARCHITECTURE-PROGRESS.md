@@ -21,7 +21,9 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-123 | The mbox importer no longer creates the obsolete title cache. | Import and export tests compare tree IDs and legacy blobs. Cross-version checks passed in both directions. |
 | tsk-124 | The parser and ID guard compiles without a second test harness. Removed unreachable parser states and the production dead-code exemption. | A workspace import fails to compile in the guard. Parser tests run once. |
 | tsk-125 | Hook tests execute real scripts through CLI subprocesses. In-process tests check invocation policy without executing scripts. | Before isolation: 7 failures in 24 parallel library runs. After: 0 in 24, then 48 mixed runs passed. |
+| tsk-127 | `src/workspace/repair.rs` owns cleanup traversal. The workspace supplies the repository and active namespace once. | Independent tests cover partial writes, idempotence, and failure order. |
 | tsk-128 | Lifecycle writes and user mutation guards share the same `status` and `closed-on` definitions. | Tests check literal CLI keys independently of the internal list. |
+| tsk-129 | Storage writers share signatures, linear commits, and sorted ref enumeration in `src/ref_store.rs`. | Enumeration tests check prefix scope, order, invalid names, and Git read errors. |
 
 ## Scope of review
 
@@ -57,6 +59,9 @@ Task birth starts a new history. Merge and import supply their own parents and a
 
 ## Compatibility checks
 
+Final verification: `cargo test --locked` passed 233 tests. Without default features, 227 passed.
+Formatting, strict Clippy in both configurations, and the locked release build passed.
+
 Compared with binaries built from `b8b10b1`:
 
 - All 73 CLI help pages matched byte for byte.
@@ -73,3 +78,4 @@ Compared with binaries built from `b8b10b1`:
 - **tsk-119 / tsk-126:** Decide which host commits remote browser users can read. Preserve missing-task rows and paginated reads when isolating browser queries.
 - **tsk-120:** A two-clone pull lost a `prop find` result while the task retained its property. `clean` restored the result.
   Candidate `79bc38d` did not pass independent review. It kept empty index refs that ordinary writes delete. Decide how remote index deletion propagates before adopting a repair.
+- **tsk-130:** A closed output pipe can produce a panic. Specify silent success or a pipe-related exit status before changing the CLI output path.

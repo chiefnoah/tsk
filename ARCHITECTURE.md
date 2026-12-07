@@ -42,19 +42,21 @@ tsk, git-tsk -> lib (Clap, dispatch) -> commands, workspace, serv, mcp
 tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
-serv         -> workspace, namespace, queue, object, presentation, task_link, id
-workspace    -> hooks, merge, namespace, object, patch, properties, queue, references, id
-merge        -> namespace, object, properties, queue, references
+serv         -> workspace, namespace, queue, object, properties, presentation, task_link, id
+workspace    -> repair, hooks, merge, namespace, object, patch, properties, queue, references, id
+repair       -> namespace, object, properties, queue, references
+merge        -> namespace, object, properties, queue, references, ref_store
 references   -> namespace, object, properties, task, id
 task         -> task_link, id
 task_link    -> id
-hooks, namespace, patch, queue -> object
-properties   -> object, propvalue
-object       -> propvalue
+hooks, namespace, patch, queue -> object, ref_store
+properties   -> object, propvalue, ref_store
+object       -> propvalue, ref_store
 ```
 
 - `src/workspace.rs` owns operation order, identifier resolution, lifecycle, dependency expansion, hook policy, repair, and sync coordination.
-- `src/object.rs` owns task trees and linear Git commits. Writers share its unchanged-tree check. Merge commits and task birth use distinct parent rules.
+- `src/object.rs` owns task trees and task birth. `src/ref_store.rs` owns Git signatures, sorted ref names, and linear commits.
+- `src/workspace/repair.rs` prunes orphan refs and repairs derived data. Interactive operations do not depend on its internals.
 - `src/namespace.rs` owns human-ID allocation and namespace trees.
 - `src/queue.rs` owns ordered worklists, inboxes, and pull policy.
 - `src/properties.rs` owns property indices, protected keys, and task-update/reindex coordination.
@@ -146,7 +148,7 @@ It rebuilds references and backlinks from content, then updates task trees and p
 For legacy tasks without an open/done value, it infers status from membership in any queue.
 It preserves an existing open/done value.
 It does not reconstruct dependency intent from ordinary links or discard task histories.
-See `Workspace::clean`, `Workspace::gc_refs`, and `properties::update_task`.
+See `Workspace::clean`, `src/workspace/repair.rs`, and `properties::update_task`.
 
 ## Mutation and hook behavior
 
@@ -211,7 +213,8 @@ Headers include the stable ID, parent, and optional namespace binding.
 The body contains length-prefixed tree files and mboxrd escaping.
 Export follows first-parent history, not the full merge DAG.
 Import validates birth content against the claimed stable ID.
-`--bind` opts into namespace bindings.
+`export --bind` includes the sender's namespace and human ID as a hint.
+`import --bind` binds the task in the recipient's active namespace. It does not reserve the sender's number.
 
 ## Compatibility, history, and trust
 
