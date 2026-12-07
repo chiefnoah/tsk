@@ -43,7 +43,8 @@ tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
-workspace    -> commit, inbox, lifecycle, namespace_page, property_page, queue_order, queue_page, task_page, repair, sync, hooks, namespace, object, patch, properties, queue, references, id
+workspace    -> commit, creation, inbox, lifecycle, namespace_page, property_page, queue_order, queue_page, task_page, repair, sync, hooks, namespace, object, patch, properties, queue, references, id
+creation     -> hooks, id, namespace, object, properties, queue, references
 inbox        -> namespace, object (StableId), properties, queue, id
 lifecycle    -> hooks, properties, queue, id
 queue_order  -> hooks, object (StableId), queue
@@ -64,7 +65,8 @@ properties   -> object, propvalue, ref_store
 object       -> propvalue, ref_store
 ```
 
-- `src/workspace.rs` owns identifier resolution, task creation, dependency expansion, and shared hook execution.
+- `src/workspace.rs` owns identifier resolution, dependency expansion for creation and edits, and shared hook execution.
+- `src/workspace/creation.rs` owns task birth, duplicate binding decisions, and the hook sequence for push and append.
 - `src/workspace/lifecycle.rs` sequences the hooks, status changes, and queue writes for explicit drop and reopen operations.
 - `src/workspace/queue_order.rs` owns swap, rotation, and priority changes. Swap and rotation pass ordered stable IDs to both hooks, even for short queues.
 - `src/workspace/inbox.rs` owns assignment, listing, acceptance, rejection, and the Git refs each operation needs. The CLI requests transport separately.
@@ -192,6 +194,7 @@ pre/index/push
 ```
 
 Dependency placeholders add further task and queue writes.
+If a dependency's pre-push hook fails, its task and the unexpanded parent can already exist. A retry reuses their stable IDs.
 These operations do not form one atomic multi-ref transaction.
 Repair handles specific partial-write states, not every possible interruption.
 

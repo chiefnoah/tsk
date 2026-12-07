@@ -149,6 +149,48 @@ printf '%s' "$TSK_STABLE_ID" > "$TSK_ROOT/pre-stable"
     }
 }
 
+#[test]
+fn retry_partial_dependency_birth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    init_git_repo(dir);
+    checked_tsk(
+        dir,
+        &["hook", "create", "pre/index/push", "-f", "-"],
+        Some("#!/bin/sh\necho 'child refused' >&2\nexit 1\n"),
+    );
+
+    // The child's push hook runs after both births, before either task joins the queue.
+    let args = ["append", "-b", "[> child <]", "--", "parent"];
+    let failed = run_tsk(dir, &args, None);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("child refused"));
+    assert_eq!(
+        checked_tsk(dir, &["list", "-i"], None).stdout,
+        b"*No tasks*\n"
+    );
+    assert_eq!(
+        checked_tsk(dir, &["prop", "get", "-t", "2", "blocks"], None).stdout,
+        b"[[tsk-1]]\n"
+    );
+
+    // A retry expands the existing parent and preserves its pre-expansion stable ID.
+    let oid = git2::Oid::hash_object(git2::ObjectType::Blob, b"parent\n\n[> child <]").unwrap();
+    let parent_id = || checked_tsk(dir, &["show", "-t", "1", "-i"], None).stdout;
+    assert_eq!(parent_id(), format!("{oid}\n").as_bytes());
+    checked_tsk(dir, &["hook", "delete", "pre/index/push"], None);
+    checked_tsk(dir, &args, None);
+    assert_eq!(parent_id(), format!("{oid}\n").as_bytes());
+    assert_eq!(
+        checked_tsk(dir, &["list", "-i"], None).stdout,
+        b"tsk-2\ntsk-1\n"
+    );
+    assert_eq!(
+        checked_tsk(dir, &["prop", "get", "-t", "1", "depends-on"], None).stdout,
+        b"[[tsk-2]]\n"
+    );
+}
+
 fn prop_payload(action: &str, old: &[&str], new: &[&str]) -> String {
     let mut payload = format!("{action}|{}|{}\n", old.len(), new.len());
     for value in old {
