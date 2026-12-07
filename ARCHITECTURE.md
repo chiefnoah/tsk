@@ -285,6 +285,9 @@ Removing the child's return edge let both builds finish. The comparison used wit
 The same stored text can lead to different hook effects on a later visit. `hook_finishes_stored_revisit` checks this case.
 Any hard limit needs an explicit hook compatibility policy. Preserving ancestor properties across nested writes is a separate decision.
 
+**Nested property evaluation (`tsk-163`).** Reloading managed relationship properties preserved incoming links and eliminated retry commits in the finite fixture.
+The [prototype comparison](docs/nested-properties.md) records the hook traces, property conflict, and missing-parent behavior. Neither prototype is active on this branch.
+
 Hooks cover the named index operations and explicit property mutations.
 They are not universal callbacks for every internal write or imported change.
 Hook context uses stdin and `TSK_*` environment variables.

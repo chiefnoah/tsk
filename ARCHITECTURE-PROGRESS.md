@@ -52,6 +52,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-159 | `placeholders` parses the parent once. The executor consumes its plan after birth. | Two blank and two valid placeholders needed one scan and four pair visits, down from two scans and seven visits. Against `54e253a`, 40 report checks and 39 hook scenarios matched. |
 | tsk-160 | Characterized active ancestor revisits without changing the executor. A stored plan can repeat; a pending edit can instead overwrite nested properties. | Both fixtures passed on `35e0939`. The bounded stored-plan replay matched for all ref names and trees at five checkpoints, including failure, retry, and recovery. |
 | tsk-162 | Evaluated first-repeat rejection on branch `experiment/tsk-161-stored-plans` (`76df233`). Kept it out of the executor. | Both ancestor fixtures matched for ref trees and history growth. A finite hook-driven revisit succeeded on `e33c3b1` and failed on the prototype before its second hook. |
+| tsk-163 | Evaluated [nested property writes](docs/nested-properties.md) separately from cycle detection. Prefer reloading managed relationships to merging all keys by value. | On the finite revisit, both prototypes preserved the two incoming links and hook order. Each retry moved zero tips instead of two. Only the relationship-only prototype respected an explicit same-value set. |
 
 ## Scope of review
 
@@ -142,6 +143,7 @@ After tsk-158, 277 tests passed with default features and 271 without them. Both
 After tsk-159, 278 tests passed with default features and 272 without them. Both configurations passed strict Clippy. The old and new parsers agreed on 111,111 generated inputs.
 After tsk-160, 280 tests passed with default features and 274 without them. Both configurations passed strict Clippy.
 After tsk-162, 281 tests passed with default features and 275 without them. Both configurations passed strict Clippy. The release binary matched `e33c3b1` byte for byte.
+After tsk-163, 282 tests passed with default features and 276 without them. Both configurations passed strict Clippy. The audit release binary matched `6d54de4` byte for byte.
 
 Compared with binaries built from `b8b10b1`:
 
@@ -164,3 +166,4 @@ Compared with binaries built from `b8b10b1`:
 - **tsk-151:** If backlink removal fails after the source commit, repeating the edit can leave the old backlink intact. `clean` repairs it. Both versions exhibited this behavior.
 - **tsk-154:** Define typed inputs and results for MCP tools and a migration path for clients that pass CLI arguments.
 - **tsk-161:** A repeated stored snapshot does not prove a loop. Decide whether a limit can reject finite hook-driven progress. Specify nested property preservation separately.
+- **tsk-164:** Decide whether to fail or recreate a parent ref that a child hook deleted before publication. The relationship-only prototype fails after the child push.

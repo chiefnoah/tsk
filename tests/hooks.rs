@@ -348,6 +348,51 @@ fi"#,
 }
 
 #[test]
+fn nested_noop_set_intent() {
+    let (tmp, repo) = ancestor_repo();
+    let dir = tmp.path();
+    checked_tsk(dir, &["prop", "set", "-t", "1", "color", "original"], None);
+    seed_pending(&repo, "ancestor", "[>leaf<]");
+
+    // Resolve the stored text first so the hook's own property write cannot revisit the parent.
+    record_index_hooks(
+        dir,
+        r#"
+if [ "$TSK_HOOK_PHASE/$TSK_OP $TSK_TITLE" = 'pre/push leaf' ]; then
+    "$TSK_BIN" -C "$TSK_ROOT/.." --no-hooks edit -t 1 -b resolved
+    "$TSK_BIN" -C "$TSK_ROOT/.." --no-hooks prop set -t 1 color nested
+    "$TSK_BIN" -C "$TSK_ROOT/.." prop get -t 1 color > "$TSK_ROOT/nested-value"
+fi"#,
+    );
+    checked_tsk(
+        dir,
+        &["hook", "create", "post/prop/color", "-f", "-"],
+        Some(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$TSK_PROP_NEW" >> "$TSK_ROOT/post-values"
+"$TSK_BIN" -C "$TSK_ROOT/.." prop get -t 1 color >> "$TSK_ROOT/post-values"
+"#,
+        ),
+    );
+
+    // A repeated set still requests the original value. The post-hook must observe it.
+    checked_tsk(dir, &["prop", "set", "-t", "1", "color", "original"], None);
+    assert_eq!(
+        std::fs::read(repo.path().join("nested-value")).unwrap(),
+        b"nested\n"
+    );
+    assert_eq!(
+        std::fs::read(repo.path().join("post-values")).unwrap(),
+        b"original\noriginal\n"
+    );
+    assert_eq!(
+        checked_tsk(dir, &["prop", "find", "color", "original"], None).stdout,
+        b"tsk-1\tancestor\n"
+    );
+}
+
+#[test]
 fn unsaved_ancestor_revisit() {
     let (tmp, repo) = ancestor_repo();
     let dir = tmp.path();
