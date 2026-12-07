@@ -413,6 +413,27 @@ fn queue_remote_delete_wins_over_unpushed_local_queue_edits() {
 }
 
 #[test]
+fn failed_pull_keeps_shadow_refs() {
+    let (_dir, alice, bob) = setup_two_clones();
+    tsk_ok(&alice, &["queue", "create", "review"]);
+    tsk_ok(&alice, &["git-push"]);
+
+    // Namespace validation fails after fetch but before any local queue update.
+    std::fs::write(bob.join(".git/tsk/namespace"), "bad/name").unwrap();
+    let (code, _, err) = tsk(&bob, &["git-pull"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("Namespace 'bad/name'"), "{err}");
+    assert_eq!(
+        git(
+            &bob,
+            &["rev-parse", "refs/tsk-fetched/origin/queues/review"]
+        ),
+        git(&alice, &["rev-parse", "refs/tsk/queues/review"]),
+    );
+    assert!(git(&bob, &["for-each-ref", "refs/tsk/queues/review"]).is_empty());
+}
+
+#[test]
 fn queue_pull_prunes_deleted_queue_shadow_ref() {
     let (_dir, alice, bob) = setup_two_clones();
 
