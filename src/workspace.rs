@@ -62,6 +62,7 @@ pub struct CleanReport {
 #[derive(Default)]
 struct QueuePruneReport {
     queue_entries_pruned: usize,
+    queues_pruned: usize,
     queued: BTreeSet<StableId>,
 }
 
@@ -81,8 +82,9 @@ pub const CLOSED_ON_KEY: &str = "closed-on";
 /// working tree). Each clone gets its own active namespace + queue.
 const STATE_DIR: &str = "tsk";
 
-fn prune_orphan_queue_entries(repo: &Repository, message: &str) -> Result<QueuePruneReport> {
+fn prune_queues(repo: &Repository) -> Result<QueuePruneReport> {
     let mut report = QueuePruneReport::default();
+    let mut empty = Vec::new();
     for queue_name in queue::list_names(repo)? {
         let mut q = queue::read(repo, &queue_name)?;
         let before = q.index.len();
@@ -90,7 +92,18 @@ fn prune_orphan_queue_entries(repo: &Repository, message: &str) -> Result<QueueP
         report.queue_entries_pruned += before - q.index.len();
         report.queued.extend(q.index.iter().cloned());
         if q.index.len() != before {
-            queue::write(repo, &queue_name, &q, message)?;
+            queue::write(repo, &queue_name, &q, "gc-orphan-queue")?;
+        }
+        if queue_name != queue::DEFAULT_QUEUE && q.index.is_empty() && q.inbox.is_empty() {
+            empty.push(queue_name);
+        }
+    }
+
+    // Preserve the failure boundary: read every queue before deleting any ref.
+    for name in empty {
+        if let Ok(mut r) = repo.find_reference(&queue::refname(&name)) {
+            r.delete()?;
+            report.queues_pruned += 1;
         }
     }
     Ok(report)
@@ -1222,9 +1235,7 @@ impl Workspace {
         self.log_ref(&queue::refname(name))
     }
 
-    /// Prune empty / orphan refs under `refs/tsk/*` and recover from
-    /// partial multi-ref writes. Returns
-    /// `(queues_dropped, prop_orphans_dropped, ghost_bindings_dropped, orphan_queue_entries_dropped)`.
+    /// Prune empty and orphan refs. Return live queue membership for legacy status repair.
     ///
     /// Recovers:
     /// - empty queues (no index, no inbox) other than the default `tsk`
@@ -1243,26 +1254,14 @@ impl Workspace {
     /// Task object refs are left alone — task history is preserved
     /// intentionally — and namespace `next` counters are valid even when
     /// no live binding uses the latest id.
-    pub fn gc_refs(&self) -> Result<(usize, usize, usize, usize)> {
+    fn gc_refs(&self) -> Result<(CleanReport, BTreeSet<StableId>)> {
         let repo = self.repo()?;
         let task_exists = |s: &StableId| object::exists(&repo, s);
-        let mut queues_pruned = 0;
         let mut prop_orphans = 0;
         let mut ghost_bindings = 0;
 
         // Empty queues + orphan queue index entries.
-        let queue_prune = prune_orphan_queue_entries(&repo, "gc-orphan-queue")?;
-        for name in queue::list_names(&repo)? {
-            let q = queue::read(&repo, &name)?;
-            if name != queue::DEFAULT_QUEUE
-                && q.index.is_empty()
-                && q.inbox.is_empty()
-                && let Ok(mut r) = repo.find_reference(&queue::refname(&name))
-            {
-                r.delete()?;
-                queues_pruned += 1;
-            }
-        }
+        let queue_prune = prune_queues(&repo)?;
 
         // Orphan property index entries.
         for key in properties::list_keys(&repo)? {
@@ -1286,10 +1285,14 @@ impl Workspace {
         }
 
         Ok((
-            queues_pruned,
-            prop_orphans,
-            ghost_bindings,
-            queue_prune.queue_entries_pruned,
+            CleanReport {
+                queues_pruned: queue_prune.queues_pruned,
+                property_orphans_pruned: prop_orphans,
+                ghost_bindings_pruned: ghost_bindings,
+                queue_entries_pruned: queue_prune.queue_entries_pruned,
+                ..CleanReport::default()
+            },
+            queue_prune.queued,
         ))
     }
 
@@ -1617,14 +1620,7 @@ impl Workspace {
         let repo = self.repo()?;
         let active_namespace = self.namespace()?;
         let task_exists = |s: &StableId| object::exists(&repo, s);
-        let mut report = CleanReport::default();
-        let (queues, property_orphans, ghost_bindings, queue_entries) = self.gc_refs()?;
-        report.queues_pruned = queues;
-        report.property_orphans_pruned = property_orphans;
-        report.ghost_bindings_pruned = ghost_bindings;
-        report.queue_entries_pruned = queue_entries;
-        let queue_prune = prune_orphan_queue_entries(&repo, "clean")?;
-        report.queue_entries_pruned += queue_prune.queue_entries_pruned;
+        let (mut report, queued) = self.gc_refs()?;
 
         let bindings = references::binding_map(&repo, task_exists)?;
 
@@ -1666,7 +1662,7 @@ impl Workspace {
                     .any(|value| value == STATUS_OPEN || value == STATUS_DONE)
             });
             if !has_status {
-                let status = if queue_prune.queued.contains(&stable) {
+                let status = if queued.contains(&stable) {
                     STATUS_OPEN
                 } else {
                     STATUS_DONE
@@ -3188,11 +3184,20 @@ mod test {
         // 4. Orphan queue index entry pointing at the same missing stable.
         queue::push_top(&repo, "tsk", orphan.clone(), "orphan-push").unwrap();
 
-        let (queues, props, ghosts, qe) = ws.gc_refs().unwrap();
-        assert_eq!(queues, 1, "empty queue pruned");
-        assert_eq!(props, 1, "orphan property entry pruned");
-        assert_eq!(ghosts, 1, "ghost namespace binding dropped");
-        assert_eq!(qe, 1, "orphan queue index entry dropped");
+        let (report, _) = ws.gc_refs().unwrap();
+        assert_eq!(report.queues_pruned, 1, "empty queue pruned");
+        assert_eq!(
+            report.property_orphans_pruned, 1,
+            "orphan property entry pruned"
+        );
+        assert_eq!(
+            report.ghost_bindings_pruned, 1,
+            "ghost namespace binding dropped"
+        );
+        assert_eq!(
+            report.queue_entries_pruned, 1,
+            "orphan queue index entry dropped"
+        );
         assert!(repo.find_reference(&queue::refname("empty")).is_err());
         assert!(repo.find_reference(&properties::refname("ghost")).is_err());
         assert!(
@@ -3202,7 +3207,7 @@ mod test {
         );
 
         // Idempotent: second pass changes nothing.
-        assert_eq!(ws.gc_refs().unwrap(), (0, 0, 0, 0));
+        assert_eq!(ws.gc_refs().unwrap().0, CleanReport::default());
     }
 
     #[test]
@@ -3236,6 +3241,85 @@ mod test {
         );
 
         assert_eq!(ws.clean().unwrap(), CleanReport::default());
+    }
+
+    #[test]
+    fn clean_checks_queues_before_delete() {
+        let (_dir, ws) = fresh_workspace();
+        ws.create_queue("empty", None).unwrap();
+        let repo = ws.repo().unwrap();
+        let broken = repo.blob(b"not a queue commit").unwrap();
+        repo.reference(&queue::refname("zzz"), broken, true, "fixture")
+            .unwrap();
+
+        assert!(ws.clean().is_err());
+        assert!(repo.find_reference(&queue::refname("empty")).is_ok());
+    }
+
+    #[test]
+    fn clean_keeps_history_and_status() {
+        let (_d, ws) = fresh_workspace();
+        let repo = ws.repo().unwrap();
+        let queued = object::create(&repo, &object::Task::new("queued legacy"), "create").unwrap();
+        let inbox = object::create(&repo, &object::Task::new("inbox legacy"), "create").unwrap();
+        let orphan = StableId("0".repeat(40));
+
+        // Keep a live index and an inbox-only queue; delete an orphan-only queue.
+        queue::push_top(&repo, "review", queued.clone(), "push").unwrap();
+        queue::push_top(&repo, "review", orphan.clone(), "orphan-push").unwrap();
+        let mut pending = queue::Queue::new("pending");
+        pending.inbox.insert("review-1".into(), inbox.clone());
+        pending.inbox_order.push("review-1".into());
+        queue::write(&repo, "pending", &pending, "offer").unwrap();
+        queue::push_top(&repo, "stale", orphan.clone(), "orphan-push").unwrap();
+        queue::push_top(&repo, "tsk", orphan, "orphan-push").unwrap();
+        let review_before = repo.refname_to_id(&queue::refname("review")).unwrap();
+        let pending_before = repo.refname_to_id(&queue::refname("pending")).unwrap();
+        let queued_before = repo.refname_to_id(&queued.refname()).unwrap();
+
+        assert_eq!(
+            ws.clean().unwrap(),
+            CleanReport {
+                tasks_repaired: 2,
+                queue_entries_pruned: 3,
+                queues_pruned: 1,
+                ..CleanReport::default()
+            }
+        );
+        assert_eq!(
+            queue::read(&repo, "review").unwrap().index,
+            vec![queued.clone()]
+        );
+        assert_eq!(queue::read(&repo, "pending").unwrap(), pending);
+        assert!(repo.find_reference(&queue::refname("stale")).is_err());
+        assert!(repo.find_reference(&queue::refname("tsk")).is_ok());
+        assert!(queue::read(&repo, "tsk").unwrap().index.is_empty());
+        assert_eq!(
+            repo.refname_to_id(&queue::refname("pending")).unwrap(),
+            pending_before
+        );
+
+        // Inbox placement is not index membership for legacy lifecycle inference.
+        for (stable, status) in [(&queued, STATUS_OPEN), (&inbox, STATUS_DONE)] {
+            let task = object::read(&repo, stable).unwrap().unwrap();
+            assert_eq!(task.properties[STATUS_KEY], vec![status.to_string()]);
+        }
+        let review_after = repo.refname_to_id(&queue::refname("review")).unwrap();
+        let review_commit = repo.find_commit(review_after).unwrap();
+        assert_eq!(review_commit.parent_id(0).unwrap(), review_before);
+        assert_eq!(review_commit.summary().unwrap(), Some("gc-orphan-queue"));
+        let queued_after = repo.refname_to_id(&queued.refname()).unwrap();
+        assert!(
+            repo.graph_descendant_of(queued_after, queued_before)
+                .unwrap()
+        );
+
+        assert_eq!(ws.clean().unwrap(), CleanReport::default());
+        assert_eq!(
+            repo.refname_to_id(&queue::refname("review")).unwrap(),
+            review_after
+        );
+        assert_eq!(repo.refname_to_id(&queued.refname()).unwrap(), queued_after);
     }
 
     #[test]
