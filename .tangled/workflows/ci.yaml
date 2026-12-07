@@ -8,8 +8,10 @@ dependencies:
     - gcc
 steps:
   - name: "Check"
-    command: "cargo check"
+    command: "cargo check --locked"
   - name: "Build"
-    command: "cargo build"
+    command: "cargo build --locked"
   - name: "cargo test"
-    command: "cargo test"
+    command: "cargo test --locked"
+  - name: "Test without MCP"
+    command: "cargo test --locked --no-default-features"

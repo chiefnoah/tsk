@@ -18,20 +18,14 @@ mcp = ["dep:rmcp", "dep:serde_json", "dep:tokio"]
 name = "tsk_cli"
 path = "src/lib.rs"
 
-# Both bins are thin shims around `tsk_cli::run`. Cargo auto-discovers them
-# from `src/bin/`, so no explicit [[bin]] entries are needed.
-
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 edit = "0"
 thiserror = "2"
 url = "2"
-xattr = "1"
 colored = "3"
-itertools = "0"
 git2 = { version = "0.21", default-features = false }
-zip = { version = "8", default-features = false, features = ["deflate"] }
 pulldown-cmark = "0.13.4"
 rmcp = { version = "3.1.4", optional = true, default-features = false, features = ["server", "transport-io"] }
 serde_json = { version = "1", optional = true }
@@ -39,6 +33,3 @@ tokio = { version = "1", optional = true, features = ["io-util", "process", "rt-
 
 [dev-dependencies]
 tempfile = "3"
-
-[build-dependencies]
-clap_mangen = "0"
