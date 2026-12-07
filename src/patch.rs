@@ -264,14 +264,8 @@ fn import_one_chain(repo: &Repository, entries: &[Entry]) -> Result<ImportResult
             }
         }
         tb.insert(CONTENT_FILE, content_oid, 0o100644)?;
-        // Re-derive title cache from content.
-        let title = std::str::from_utf8(content)
-            .map_err(|e| Error::Parse(e.to_string()))?
-            .lines()
-            .next()
-            .unwrap_or("");
-        let title_oid = repo.blob(title.as_bytes())?;
-        tb.insert(TITLE_FILE, title_oid, 0o100644)?;
+        // Validate content without a title cache; preserve property bytes below.
+        std::str::from_utf8(content).map_err(|e| Error::Parse(e.to_string()))?;
         for (name, bytes) in &e.files {
             if name == CONTENT_FILE || name == TITLE_FILE {
                 continue;
@@ -470,6 +464,121 @@ mod test {
         cfg.set_str("user.name", "Tester").unwrap();
         cfg.set_str("user.email", "t@e").unwrap();
         r
+    }
+
+    #[test]
+    fn round_trip_preserves_trees() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = init_repo(src_dir.path());
+        let mut task = Task::new("Title\n\nFrom source\n>From quoted\n");
+        task.properties.insert("status".into(), vec!["open".into()]);
+        let stable = object::create(&src, &task, "create").unwrap();
+        let root = src
+            .find_reference(&stable.refname())
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+
+        // Preserve legacy and noncanonical property bytes, not just decoded values.
+        let mut builder = src.treebuilder(Some(&root.tree().unwrap())).unwrap();
+        for (name, bytes) in [
+            ("legacy", "one\n\nFrom sender\n>From quoted\n"),
+            ("json", "[ \"one\", \"two\\nlines\" ]\n"),
+            (CONTENT_FILE, "Edited title\n\nEdited body"),
+        ] {
+            builder
+                .insert(name, src.blob(bytes.as_bytes()).unwrap(), 0o100644)
+                .unwrap();
+        }
+        let tree = src.find_tree(builder.write().unwrap()).unwrap();
+        let sig = object::signature(&src);
+        let tip = src
+            .commit(
+                Some(&stable.refname()),
+                &sig,
+                &sig,
+                "edit raw properties",
+                &tree,
+                &[&root],
+            )
+            .unwrap();
+        let mbox = export_task(&src, &stable, &ExportOpts { bind: None }).unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst = init_repo(dst_dir.path());
+        let result = import_mbox(&dst, &mbox).unwrap();
+        assert_eq!(result[0].stable, stable);
+        assert_eq!(result[0].commits_imported, 2);
+        let imported = dst
+            .find_reference(&stable.refname())
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+
+        assert_eq!(imported.tree_id(), src.find_commit(tip).unwrap().tree_id());
+        assert_eq!(imported.parent(0).unwrap().tree_id(), root.tree_id());
+        assert!(imported.tree().unwrap().get_name(TITLE_FILE).is_none());
+    }
+
+    #[test]
+    fn legacy_title_is_discarded() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = init_repo(src_dir.path());
+        let task = Task::new("Canonical title\n\nbody");
+        let stable = object::create(&src, &task, "create").unwrap();
+        let canonical = src
+            .find_reference(&stable.refname())
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+        let mut builder = src.treebuilder(Some(&canonical.tree().unwrap())).unwrap();
+        builder
+            .insert(TITLE_FILE, src.blob(b"stale cache").unwrap(), 0o100644)
+            .unwrap();
+        let sig = object::signature(&src);
+        src.commit(
+            Some(&stable.refname()),
+            &sig,
+            &sig,
+            "legacy cache",
+            &src.find_tree(builder.write().unwrap()).unwrap(),
+            &[&canonical],
+        )
+        .unwrap();
+
+        let mbox = export_task(&src, &stable, &ExportOpts { bind: None }).unwrap();
+        assert!(!mbox.contains("file: title\n"));
+        // Old senders can include a stale cache; content remains authoritative.
+        let legacy_mbox = mbox.replace(
+            END_DELIM,
+            &format!("file: title\nsize: 11\nstale cache\n{END_DELIM}"),
+        );
+        for input in [&mbox, &legacy_mbox] {
+            let dst_dir = tempfile::tempdir().unwrap();
+            let dst = init_repo(dst_dir.path());
+            import_mbox(&dst, input).unwrap();
+            let imported = dst
+                .find_reference(&stable.refname())
+                .unwrap()
+                .peel_to_commit()
+                .unwrap();
+            assert_eq!(imported.tree_id(), canonical.tree_id());
+            assert_eq!(object::read(&dst, &stable).unwrap().unwrap(), task);
+        }
+    }
+
+    #[test]
+    fn import_rejects_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let stable = object::create(&repo, &Task::new("valid"), "create").unwrap();
+        let mbox = export_task(&repo, &stable, &ExportOpts { bind: None }).unwrap();
+        let mut entries = parse_mbox(&mbox).unwrap();
+        let invalid = vec![0xff];
+        entries[0].stable = repo.blob(&invalid).unwrap().to_string();
+        entries[0].files.insert(CONTENT_FILE.into(), invalid);
+
+        let err = import_one_chain(&repo, &entries).unwrap_err();
+        assert!(err.to_string().contains("invalid utf-8"));
     }
 
     #[test]
