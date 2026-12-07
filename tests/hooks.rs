@@ -376,6 +376,45 @@ exit 1
 }
 
 #[test]
+fn locked_index_skips_post_hook() {
+    const INDEX: &str = "refs/tsk/properties/tag";
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    init_git_repo(dir);
+    checked_tsk(dir, &["push", "task"], None);
+    checked_tsk(dir, &["prop", "set", "-t", "1", "tag", "old"], None);
+    checked_tsk(
+        dir,
+        &["hook", "create", "post/prop/tag", "-f", "-"],
+        Some("#!/bin/sh\ntouch \"$TSK_ROOT/post-ran\"\n"),
+    );
+
+    // The task write precedes the index write. Post runs only after both succeed.
+    let repo = git2::Repository::open(dir).unwrap();
+    let before = repo.refname_to_id(INDEX).unwrap();
+    let lock = repo.path().join(format!("{INDEX}.lock"));
+    let marker = repo.path().join("post-ran");
+    std::fs::write(&lock, b"").unwrap();
+    let args = ["prop", "set", "-t", "1", "tag", "next"];
+    assert!(!run_tsk(dir, &args, None).status.success());
+    assert_eq!(
+        checked_tsk(dir, &["prop", "get", "-t", "1", "tag"], None).stdout,
+        b"next\n"
+    );
+    assert_eq!(repo.refname_to_id(INDEX).unwrap(), before);
+    assert!(!marker.exists());
+
+    // Retry the same value. The save repairs the stale index without another task change.
+    std::fs::remove_file(lock).unwrap();
+    checked_tsk(dir, &args, None);
+    assert_eq!(
+        checked_tsk(dir, &["prop", "values", "tag"], None).stdout,
+        b"next\n"
+    );
+    assert!(marker.exists());
+}
+
+#[test]
 fn property_hook_enforces_state_machine_and_bypass_flag() {
     let tmp = tempfile::tempdir().unwrap();
     init_git_repo(tmp.path());
