@@ -1,0 +1,150 @@
+//! Link ranges and completion edits use LSP's UTF-16 columns, not UTF-8 byte offsets.
+
+use crate::id::Id;
+use crate::markup::{Scanner, Span};
+use crate::{name, task_link::Target};
+use lsp_types::{
+    CompletionItem, CompletionItemKind, CompletionTextEdit, Position, Range, SemanticToken,
+    SemanticTokens, TextEdit,
+};
+
+const OPEN: &str = "[[";
+const CLOSE: &str = "]]";
+
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let line = rest.take()?;
+        let Some(end) = line.find(['\r', '\n']) else {
+            return Some(line);
+        };
+        let ending = if line[end..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
+        rest = Some(&line[end + ending..]);
+        Some(&line[..end])
+    })
+}
+
+pub(super) fn tokens(text: &str) -> SemanticTokens {
+    let mut data = Vec::new();
+    let mut previous = Position::default();
+    for (line_no, line) in lines(text).enumerate() {
+        let mut scanner = Scanner::new();
+        let mut column = 0;
+        for (byte, c) in line.char_indices() {
+            let span = scanner.step(line, byte, c, column);
+            column += c.len_utf16();
+            if let Some(Span::Bracket(mark, _, Target::Internal(_) | Target::Namespaced { .. })) =
+                span
+            {
+                // The scanner marks the second opening bracket; color the whole link.
+                let start = Position::new(line_no as u32, (mark - 1) as u32);
+                let delta_line = start.line - previous.line;
+                data.push(SemanticToken {
+                    delta_line,
+                    delta_start: if delta_line == 0 {
+                        start.character - previous.character
+                    } else {
+                        start.character
+                    },
+                    length: column as u32 - start.character,
+                    token_type: 0, // First entry in the server's semantic-token legend.
+                    token_modifiers_bitset: 0,
+                });
+                previous = start;
+            }
+        }
+    }
+    SemanticTokens {
+        result_id: None,
+        data,
+    }
+}
+
+pub(super) struct Context<'a> {
+    pub(super) namespace: Option<&'a str>,
+    query: String,
+    range: Range,
+}
+
+fn byte_at(line: &str, column: u32) -> Option<usize> {
+    let mut remaining = column as usize;
+    for (byte, c) in line.char_indices() {
+        if remaining == 0 {
+            return Some(byte);
+        }
+        remaining = remaining.checked_sub(c.len_utf16())?;
+    }
+    (remaining == 0).then_some(line.len())
+}
+
+pub(super) fn context(text: &str, cursor: Position) -> Option<Context<'_>> {
+    let line = lines(text).nth(cursor.line as usize)?;
+    let byte = byte_at(line, cursor.character)?;
+    let (before, after) = line.split_at(byte);
+    let (prefix, partial) = before.rsplit_once(OPEN)?;
+    if partial.contains(['[', ']']) {
+        return None;
+    }
+    let (namespace, query) = match partial.split_once('/') {
+        Some((ns, query)) if name::is_valid(ns) && !query.contains('/') => (Some(ns), query),
+        Some(_) => return None,
+        None => (None, partial),
+    };
+
+    // Replace the whole target in a closed link. In an unfinished one, leave adjacent prose alone.
+    let end = match after.find(['[', ']']) {
+        Some(n) if after[n..].starts_with(CLOSE) => n + CLOSE.len(),
+        _ => {
+            let suffix = after
+                .find(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '/')))
+                .unwrap_or(after.len());
+            suffix + usize::from(after[suffix..].starts_with(']'))
+        }
+    };
+    let start = (prefix.encode_utf16().count() + OPEN.len()) as u32;
+    let range = Range::new(
+        Position::new(cursor.line, start),
+        Position::new(
+            cursor.line,
+            cursor.character + after[..end].encode_utf16().count() as u32,
+        ),
+    );
+    Some(Context {
+        namespace,
+        query: query.to_lowercase(),
+        range,
+    })
+}
+
+impl Context<'_> {
+    pub(super) fn item(&self, id: Id, title: String) -> Option<CompletionItem> {
+        let id = id.to_string();
+        let prefix = self
+            .namespace
+            .map(|ns| format!("{ns}/"))
+            .unwrap_or_default();
+        let label = format!("{prefix}{id}");
+        let filter_text = if id.starts_with(&self.query) {
+            label.clone()
+        } else if title.to_lowercase().contains(&self.query) {
+            format!("{prefix}{title}")
+        } else {
+            return None;
+        };
+        Some(CompletionItem {
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+                self.range,
+                format!("{label}{CLOSE}"),
+            ))),
+            label,
+            kind: Some(CompletionItemKind::REFERENCE),
+            detail: Some(title),
+            filter_text: Some(filter_text),
+            ..CompletionItem::default()
+        })
+    }
+}

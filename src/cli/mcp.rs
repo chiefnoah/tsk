@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
-const BLOCKED_TOOLS: &[&str] = &["mcp", "serv"];
+const BLOCKED_TOOLS: &[&str] = &["mcp", "serv", "lsp"];
 
 #[derive(Clone)]
 struct TskServer {
@@ -255,6 +255,7 @@ mod tests {
         assert!(names.contains(&"show".to_string()));
         assert!(!names.contains(&"mcp".to_string()));
         assert!(!names.contains(&"serv".to_string()));
+        assert!(!names.contains(&"lsp".to_string()));
     }
 
     #[test]

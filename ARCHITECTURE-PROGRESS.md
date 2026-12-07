@@ -57,6 +57,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-165 | Prototyped [backlink removal recovery](docs/backlink-retry.md) on `experiment/tsk-151-backlink-retry` (`4f08b2d`). | Against `6446702`, three write faults preserved first-failure state. After unlock, only the stale target and index, or the index alone, changed. Second retries moved no tips. |
 | tsk-166 | Selected the [per-source pending record](docs/backlink-retry.md) (`4ae2baa`) over index discovery. | Three builds, 30 fault cases, 120 save attempts. Only the record repaired stale targets with missing index rows. Rejected pre-hooks restored the record together with task data. |
 | tsk-167 | Prototype `4fddcd6` lets `clean` retire reconciled records for deleted targets and rebound source IDs. | The tests failed on `4ae2baa`. Four paired fault replays retained the record on error, matched all shared ref tips, and moved no tips on the second clean or subsequent save. |
+| tsk-168 | `tsk lsp` highlights internal links and completes task IDs from namespace bindings. Task editor buffers use `.tsk`. | Stdio tests cover unsaved changes, UTF-16 ranges, and repository selection. Neovim opened the completion menu on `[[` and inserted `[[tsk-1]]` with Tab. |
 
 ## Scope of review
 

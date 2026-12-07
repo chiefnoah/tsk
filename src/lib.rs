@@ -4,6 +4,7 @@ pub mod errors;
 mod fzf;
 mod hooks;
 mod id;
+mod lsp;
 mod markup;
 mod merge;
 mod name;

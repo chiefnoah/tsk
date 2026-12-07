@@ -336,6 +336,8 @@ enum Commands {
         #[command(flatten)]
         args: serv::ServeArgs,
     },
+    /// Serve editor highlighting and completion for task links over stdio.
+    Lsp,
     /// Host an MCP server over standard input and output.
     #[cfg(feature = "mcp")]
     Mcp,

@@ -5,7 +5,7 @@ use super::mcp;
 use super::{Cli, Commands};
 use crate::errors::Result;
 use crate::workspace::Workspace;
-use crate::{commands, hooks, serv, workspace};
+use crate::{commands, hooks, lsp, serv, workspace};
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use std::env::current_dir;
@@ -22,13 +22,14 @@ fn dispatch(cli: Cli) -> Result<()> {
     } else {
         hooks::HookPolicy::Run
     };
-    let dir = match cli.dir {
+    let dir = match cli.dir.clone() {
         Some(d) => d,
         None => default_dir()?,
     };
     // Open only for repository commands; completion, skill, and MCP stay lazy.
     let open = || Workspace::configured(dir.clone(), cli.queue.clone(), hook_policy);
     match cli.command {
+        Commands::Lsp => lsp::serve(cli.dir, dir),
         Commands::Init => Workspace::init(dir),
         Commands::Push { edit, body, title } => {
             commands::command_push(open, edit, body, title, workspace::QueueEnd::Top)

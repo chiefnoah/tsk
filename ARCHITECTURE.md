@@ -15,6 +15,7 @@ The command reference lives in `src/cli.rs` and `tsk --help`.
 | Invocation context | `-C` / `TSK_ROOT` selects a repository location. Global `-q` overrides the active queue. `--headers` adds table headers. |
 | Generated guidance | `completion` uses the Clap command model. `skill` emits the compiled-in `SKILL.md`. |
 | HTTP | `tsk serv` and `tsk-serv` use `src/serv.rs`. The default address is `127.0.0.1:7935`. |
+| LSP | `tsk lsp` serves semantic tokens and task-link completions over stdio. It reads open buffers and queries namespace bindings without initializing the repository. |
 | MCP | Default Cargo feature `mcp` adds `tsk mcp`. `src/cli/mcp.rs` serves tools over stdio. |
 | Rust library | `src/lib.rs` exports `run()`, `run_serv()`, and `errors`. Storage modules and `Workspace` are private modules, not an external domain API. |
 | Deployment | `flake.nix` exports the package, development environment, and modules. `module.nix` configures `services.tsk-serv`. `nix/home-manager/tsk.nix` installs `programs.tsk` and optional agent guidance. |
@@ -26,7 +27,7 @@ It provides no authentication or TLS.
 Its read-only contract concerns task operations.
 `Workspace::from_path` can still create local selector files on first use.
 
-MCP generates one tool per top-level CLI command, except `mcp` and `serv`.
+MCP generates one tool per top-level CLI command, except `mcp`, `serv`, and `lsp`.
 Each tool accepts `args: string[]` and optional `stdin: string`.
 It runs the current executable as a subprocess with the selected repository and queue.
 It returns captured stdout and stderr, with an error result for unsuccessful commands.

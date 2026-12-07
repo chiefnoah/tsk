@@ -202,19 +202,26 @@ impl Workspace {
         queue_override: Option<String>,
         hook_policy: HookPolicy,
     ) -> Result<Self> {
-        let git_dir = find_git_dir(&path).ok_or(Error::Uninitialized)?;
-        let state_dir = git_dir.join(STATE_DIR);
-        if !state_dir.exists() {
+        let mut ws = Self::discover(path)?;
+        if !ws.path.exists() {
             // Auto-bootstrap so `git tsk <anything>` works without an
             // explicit init step.
-            Self::init(path.clone())?;
+            Self::init(ws.dir.clone())?;
         }
+        ws.queue_override = queue_override;
+        ws.hook_policy = hook_policy;
+        Ok(ws)
+    }
+
+    /// Locate task data without creating state files when an editor opens a repository.
+    pub(crate) fn discover(path: PathBuf) -> Result<Self> {
+        let git_dir = find_git_dir(&path).ok_or(Error::Uninitialized)?;
         Ok(Self {
-            path: state_dir,
+            path: git_dir.join(STATE_DIR),
             git_dir,
             dir: path,
-            queue_override,
-            hook_policy,
+            queue_override: None,
+            hook_policy: HookPolicy::Skip,
         })
     }
 

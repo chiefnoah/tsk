@@ -8,7 +8,7 @@ use crate::id::Id;
 use crate::presentation::format_unix;
 use crate::workspace::{self, InboxItem, LogCommit, QueueEnd, TaskIdentifier, Workspace};
 use crate::{fzf, merge, task};
-use edit::edit as open_editor;
+use edit::{Builder, edit as open_editor, edit_with_builder};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, Stdio, exit};
@@ -124,6 +124,11 @@ fn print_log_row(commit: &LogCommit) {
     println!("    {} ({})", commit.author, format_unix(commit.timestamp));
 }
 
+// Give task buffers a file type that editors can associate with the language server.
+fn edit_task_text(text: String) -> std::io::Result<String> {
+    edit_with_builder(text, Builder::new().suffix(".tsk"))
+}
+
 fn read_title_and_body(
     edit: bool,
     body: Option<String>,
@@ -171,7 +176,7 @@ fn read_title_and_body(
         io::stdin().read_to_string(&mut body)?;
     }
     if edit {
-        let new_content = open_editor(format!("{title}\n\n{body}"))?;
+        let new_content = edit_task_text(format!("{title}\n\n{body}"))?;
         if let Some((t, b)) = new_content.split_once('\n') {
             title = t.to_string();
             body = b.trim_start_matches('\n').to_string();
@@ -655,7 +660,7 @@ pub(crate) fn command_edit(ws: &Workspace, task_id: TaskId, body: Option<String>
         return Ok(());
     }
 
-    let new_content = open_editor(format!("{}\n\n{}", task.title.trim(), task.body.trim()))?;
+    let new_content = edit_task_text(format!("{}\n\n{}", task.title.trim(), task.body.trim()))?;
     if let Some((title, body)) = new_content.split_once('\n') {
         task.title = title.replace(['\n', '\r'], " ");
         task.body = body.trim_start_matches('\n').to_string();

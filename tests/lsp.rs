@@ -1,0 +1,202 @@
+use lsp_server::Message;
+use serde_json::{Value, json};
+use std::io::{Cursor, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use url::Url;
+
+fn task(dir: &Path, args: &[&str]) {
+    let output = Command::new(env!("CARGO_BIN_EXE_tsk"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn request(id: i32, method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
+}
+
+fn notification(method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0", "method":method, "params":params})
+}
+
+fn exchange(cwd: &Path, pinned: Option<&Path>, messages: Vec<Value>) -> Vec<Value> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tsk"));
+    if let Some(path) = pinned {
+        command.arg("-C").arg(path);
+    }
+    let mut child = command
+        .current_dir(cwd)
+        .arg("lsp")
+        .env_remove("TSK_ROOT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for message in messages {
+        let body = message.to_string();
+        write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut stream = Cursor::new(output.stdout);
+    let mut replies = Vec::new();
+    while let Some(message) = Message::read(&mut stream).unwrap() {
+        replies.push(serde_json::to_value(message).unwrap());
+    }
+    replies
+}
+
+#[test]
+fn editor_completes_and_colors_unsaved_links() {
+    let project = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(project.path()).unwrap();
+    repo.config()
+        .unwrap()
+        .set_str("user.name", "Tester")
+        .unwrap();
+    repo.config()
+        .unwrap()
+        .set_str("user.email", "tester@example.invalid")
+        .unwrap();
+    task(project.path(), &["push", "Publish release"]);
+    task(project.path(), &["namespace", "switch", "review"]);
+    task(project.path(), &["push", "Check release"]);
+    task(project.path(), &["namespace", "switch", "tsk"]);
+
+    // The editor process and unsaved buffer are both outside the project.
+    let cwd = tempfile::tempdir().unwrap();
+    let doc = json!({"uri":"untitled:task.tsk"});
+    let change = |text: &str, version| {
+        notification(
+            "textDocument/didChange",
+            json!({
+                "textDocument":{"uri":doc["uri"],"version":version}, "contentChanges":[{"text":text}]
+            }),
+        )
+    };
+    let complete = |id, line, character| {
+        request(
+            id,
+            "textDocument/completion",
+            json!({
+                "textDocument":doc, "position":{"line":line, "character":character}
+            }),
+        )
+    };
+    let highlight = |id| {
+        request(
+            id,
+            "textDocument/semanticTokens/full",
+            json!({"textDocument":doc}),
+        )
+    };
+    let replies = exchange(
+        cwd.path(),
+        None,
+        vec![
+            request(
+                0,
+                "initialize",
+                json!({"capabilities":{}, "rootUri":Url::from_directory_path(project.path()).unwrap()}),
+            ),
+            notification("initialized", json!({})),
+            notification(
+                "textDocument/didOpen",
+                json!({"textDocument":{"uri":doc["uri"], "languageId":"tsk", "version":1,
+            "text":"😀 [[tsk-1]] [[review/tsk-1]] [[jira-9]]\r\n[[tsk-42]]"}}),
+            ),
+            highlight(1),
+            complete(2, 0, 9),
+            change("😀 [[review/tsk-]]", 2),
+            complete(3, 0, 16),
+            change("before [[pub", 3),
+            complete(4, 0, 12),
+            complete(5, 0, 2),
+            highlight(6),
+            notification("textDocument/didClose", json!({"textDocument":doc})),
+            highlight(7),
+            request(8, "shutdown", Value::Null),
+            notification("exit", Value::Null),
+        ],
+    );
+    assert_eq!(replies.len(), 9);
+    let caps = &replies[0]["result"]["capabilities"];
+    assert_eq!(caps["semanticTokensProvider"]["full"], true);
+    assert_eq!(
+        caps["completionProvider"]["triggerCharacters"],
+        json!(["[", "/"])
+    );
+    assert_eq!(
+        replies[1]["result"]["data"],
+        json!([0, 3, 9, 0, 0, 0, 10, 16, 0, 0, 1, 0, 10, 0, 0])
+    );
+    let local = &replies[2]["result"]["items"][0];
+    assert_eq!(local["label"], "tsk-1");
+    assert_eq!(local["detail"], "Publish release");
+    assert_eq!(
+        local["textEdit"],
+        json!({"range":{"start":{"line":0,"character":5},"end":{"line":0,"character":12}},"newText":"tsk-1]]"})
+    );
+    let qualified = &replies[3]["result"]["items"][0];
+    assert_eq!(qualified["detail"], "Check release");
+    assert_eq!(qualified["textEdit"]["newText"], "review/tsk-1]]");
+    assert_eq!(
+        replies[4]["result"]["items"][0]["textEdit"]["newText"],
+        "tsk-1]]"
+    );
+    assert!(replies[5]["result"].is_null());
+    assert_eq!(replies[6]["result"]["data"], json!([]));
+    assert!(replies[7]["result"].is_null());
+    assert!(replies[8]["error"].is_null());
+}
+
+#[test]
+fn explicit_root_is_read_only() {
+    let empty = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(empty.path()).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    git2::Repository::init(other.path()).unwrap();
+    task(other.path(), &["push", "Not in the selected repository"]);
+    let doc = json!({"uri": Url::from_file_path(other.path().join("notes.tsk")).unwrap()});
+    let replies = exchange(
+        other.path(),
+        Some(empty.path()),
+        vec![
+            request(
+                0,
+                "initialize",
+                json!({"capabilities":{}, "workspaceFolders":[
+            {"uri":Url::from_directory_path(other.path()).unwrap(), "name":"other"}]}),
+            ),
+            notification("initialized", json!({})),
+            notification(
+                "textDocument/didOpen",
+                json!({"textDocument":{
+            "uri":doc["uri"], "version":1, "languageId":"tsk", "text":"[["}}),
+            ),
+            request(
+                1,
+                "textDocument/completion",
+                json!({"textDocument":doc,"position":{"line":0,"character":2}}),
+            ),
+            request(2, "shutdown", Value::Null),
+            notification("exit", Value::Null),
+        ],
+    );
+    assert_eq!(replies[1]["result"]["items"], json!([]));
+    assert!(!repo.path().join("tsk").exists());
+}
