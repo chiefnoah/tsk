@@ -1,0 +1,89 @@
+//! Read queue, namespace, and open-task listings for Workspace callers.
+
+use super::{OpenTaskEntry, STATUS_OPEN, TaskRow, Workspace, ns_reverse};
+use crate::errors::Result;
+use crate::id::Id;
+use crate::object::{self, StableId};
+use crate::properties::STATUS_KEY;
+use crate::{namespace, queue};
+use git2::Repository;
+use std::collections::BTreeMap;
+
+impl TaskRow {
+    // A missing task still has a visible binding. Its display title is empty.
+    fn from_binding(repo: &Repository, human: u32, stable: StableId) -> Result<Self> {
+        let title = Workspace::title_for(repo, &stable)?;
+        Ok(Self {
+            id: Id(human),
+            stable,
+            title,
+        })
+    }
+}
+
+impl Workspace {
+    pub fn read_stack(&self) -> Result<Vec<TaskRow>> {
+        self.read_queue_stack(&self.queue()?)
+    }
+
+    pub fn read_queue_stack(&self, queue_name: &str) -> Result<Vec<TaskRow>> {
+        let repo = self.repo()?;
+        let by_stable = ns_reverse(&namespace::read(&repo, &self.namespace()?)?);
+        let mut out = Vec::new();
+        for stable in queue::read(&repo, queue_name)?.index {
+            // Skip tasks not visible in the active namespace (different ns owns them).
+            let Some(&human) = by_stable.get(&stable) else {
+                continue;
+            };
+            out.push(TaskRow::from_binding(&repo, human, stable)?);
+        }
+        Ok(out)
+    }
+
+    /// Every (human id, stable id, title) bound in the given namespace,
+    /// sorted by human id ascending. Independent of any queue.
+    pub fn list_namespace_tasks(&self, name: &str) -> Result<Vec<TaskRow>> {
+        let repo = self.repo()?;
+        namespace::read(&repo, name)?
+            .mapping
+            .into_iter()
+            .map(|(human, stable)| TaskRow::from_binding(&repo, human, stable))
+            .collect()
+    }
+
+    /// Every open task bound in the active namespace, annotated with queue
+    /// index membership. Queue membership is informational here; lifecycle
+    /// comes from the task's `status` property.
+    pub fn open_tasks(&self) -> Result<Vec<OpenTaskEntry>> {
+        let repo = self.repo()?;
+        let mut queues_by_stable: BTreeMap<StableId, Vec<String>> = BTreeMap::new();
+        for queue_name in queue::list_names(&repo)? {
+            for stable in queue::read(&repo, &queue_name)?.index {
+                queues_by_stable
+                    .entry(stable)
+                    .or_default()
+                    .push(queue_name.clone());
+            }
+        }
+
+        let mut out = Vec::new();
+        for (human, stable) in namespace::read(&repo, &self.namespace()?)?.mapping {
+            let Some(task) = object::read(&repo, &stable)? else {
+                continue;
+            };
+            let is_open = task
+                .properties
+                .get(STATUS_KEY)
+                .is_some_and(|values| values.iter().any(|value| value == STATUS_OPEN));
+            if !is_open {
+                continue;
+            }
+            out.push(OpenTaskEntry {
+                id: Id(human),
+                title: task.title().to_string(),
+                queues: queues_by_stable.remove(&stable).unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+}

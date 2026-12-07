@@ -169,6 +169,42 @@ fn share_and_pull_between_clones() {
 }
 
 #[test]
+fn listings_with_a_missing_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_repo_with_commit(path);
+    tsk_ok(path, &["push", "first"]);
+    tsk_ok(path, &["push", "missing"]);
+    tsk_ok(path, &["namespace", "switch", "other"]);
+    tsk_ok(path, &["push", "foreign"]);
+    tsk_ok(path, &["namespace", "switch", "tsk"]);
+    tsk_ok(path, &["push", "last"]);
+
+    // Keep the namespace binding and queue entry after the task ref disappears.
+    let stable = tsk_ok(path, &["show", "-T", "tsk-2", "-i"]);
+    git(
+        path,
+        &[
+            "update-ref",
+            "-d",
+            &format!("refs/tsk/tasks/{}", stable.trim()),
+        ],
+    );
+    assert_eq!(
+        tsk_ok(path, &["list", "-a"]),
+        "tsk-3\tlast\ntsk-2\t\ntsk-1\tfirst\n"
+    );
+    assert_eq!(
+        tsk_ok(path, &["namespace", "tasks"]),
+        "tsk-1\tfirst\ntsk-2\t\ntsk-3\tlast\n"
+    );
+    assert_eq!(
+        tsk_ok(path, &["open"]),
+        "tsk-1\ttsk\tfirst\ntsk-3\ttsk\tlast\n"
+    );
+}
+
+#[test]
 fn open_lists_open_tasks_with_queue_membership() {
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());

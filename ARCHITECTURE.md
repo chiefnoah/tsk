@@ -43,7 +43,7 @@ tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
 serv         -> workspace, page, object (StableId), properties (CLOSED_ON_KEY), presentation, task_link, id
-workspace    -> commit, creation, dependencies, hook_admin, inbox, lifecycle, namespace_page, offline_transfer, property_mutation, property_page, queue_order, queue_page, task_page, repair, sync, hooks, namespace, object, properties, queue, references, id
+workspace    -> commit, creation, dependencies, hook_admin, inbox, lifecycle, namespace_page, offline_transfer, property_mutation, property_page, queue_order, queue_page, task_page, task_queries, repair, sync, hooks, namespace, object, properties, queue, references, id
 creation     -> dependencies, hooks, id, namespace, object, properties, queue, references
 dependencies -> Workspace task creation, save, and push; id, object, properties, references
 hook_admin   -> hooks, Workspace ref history
@@ -57,6 +57,7 @@ property_page -> page, namespace, object
 property_mutation -> hooks, properties, Workspace task load/save
 queue_page   -> page, queue, namespace_page, object
 task_page    -> namespace_page, namespace, object, id
+task_queries -> namespace, object, properties (STATUS_KEY), queue, id
 repair       -> namespace, object, properties, queue, references
 merge        -> namespace, object, properties, queue, references, ref_store
 references   -> namespace, object, properties, markup, task_link, id, task (legacy input acceptance)
@@ -84,6 +85,7 @@ object       -> propvalue, ref_store
 - `src/workspace/namespace_page.rs` counts every binding, newest human ID first. It reads task objects only for the selected page and retains rows for missing tasks.
 - `src/workspace/property_page.rs` reads property keys and matching tasks from namespace task trees. It skips missing tasks and paginates matching bindings in ascending human-ID order.
 - `src/workspace/queue_page.rs` reads the selected queue rows, their bindings, and the full inbox in stored order. Missing tasks retain their positions and labels.
+- `src/workspace/task_queries.rs` lists visible queue entries in stack order and namespace bindings in human-ID order. Both retain blank titles for missing task refs; the open-task query skips them.
 - `src/workspace/task_page.rs` reads stable tasks and first-parent history. The reader resolves task and commit links on demand with the same repository handle.
 - `src/page.rs` defines the page size and clamps page numbers for all browser lists.
 - `src/namespace.rs` owns human-ID allocation and namespace trees.
