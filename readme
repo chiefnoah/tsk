@@ -96,7 +96,9 @@ The server supports semantic highlighting, completion, hover previews, and go-to
 Type `[[` to list tasks in the active namespace. Filter by task ID or title.
 Accept a suggestion to insert a complete link, such as `[[tsk-12]]`.
 Type `[[review/` to list tasks in the `review` namespace.
-The server highlights internal links, including namespace-qualified links, without looking up the target.
+The server highlights internal links even when the target is missing.
+In an unsaved buffer, a warning marks each complete internal link with no task in its namespace.
+Correct the link to clear the warning. Foreign links and unfinished links do not produce warnings.
 
 For Neovim 0.11 or later, load [the example configuration](docs/editors/neovim.lua) from `init.lua`.
 Type `[[` or press Ctrl-Space inside a link to open completion. Use Tab to accept a suggestion.

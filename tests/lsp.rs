@@ -26,7 +26,7 @@ fn notification(method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0", "method":method, "params":params})
 }
 
-fn exchange(cwd: &Path, pinned: Option<&Path>, messages: Vec<Value>) -> Vec<Value> {
+fn transcript(cwd: &Path, pinned: Option<&Path>, messages: Vec<Value>) -> Vec<Value> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tsk"));
     if let Some(path) = pinned {
         command.arg("-C").arg(path);
@@ -58,6 +58,80 @@ fn exchange(cwd: &Path, pinned: Option<&Path>, messages: Vec<Value>) -> Vec<Valu
         replies.push(serde_json::to_value(message).unwrap());
     }
     replies
+}
+
+fn exchange(cwd: &Path, pinned: Option<&Path>, messages: Vec<Value>) -> Vec<Value> {
+    transcript(cwd, pinned, messages)
+        .into_iter()
+        .filter(|m| m.get("id").is_some())
+        .collect()
+}
+
+#[test]
+fn diagnostics_follow_unsaved_changes() {
+    let project = tempfile::tempdir().unwrap();
+    git2::Repository::init(project.path()).unwrap();
+    task(project.path(), &["push", "Local task"]);
+    task(project.path(), &["namespace", "switch", "review"]);
+    task(project.path(), &["push", "Review task"]);
+    task(project.path(), &["drop", "-T", "tsk-1"]);
+    task(project.path(), &["namespace", "switch", "tsk"]);
+    task(project.path(), &["push", "Only in the active namespace"]);
+    let cwd = tempfile::tempdir().unwrap();
+    let uri = "untitled:draft.tsk";
+    let change = |version, text| {
+        notification(
+            "textDocument/didChange",
+            json!({
+                "textDocument":{"uri":uri,"version":version}, "contentChanges":[{"text":text}]
+            }),
+        )
+    };
+    let messages = transcript(
+        cwd.path(),
+        Some(project.path()),
+        vec![
+            request(0, "initialize", json!({"capabilities":{}})),
+            notification("initialized", json!({})),
+            notification(
+                "textDocument/didOpen",
+                json!({"textDocument":{
+                    "uri":uri,"languageId":"tsk","version":1,
+                    "text":"[[tsk-2]]\r\n😀 [[review/tsk-2]] [[jira-9]] [[tsk-"
+                }}),
+            ),
+            change(2, "[[review/tsk-1]] [[tsk-2]]"),
+            change(3, "[[tsk-9]] [[tsk-9]]"),
+            notification("textDocument/didClose", json!({"textDocument":{"uri":uri}})),
+            request(1, "shutdown", Value::Null),
+            notification("exit", Value::Null),
+        ],
+    );
+    let reports: Vec<_> = messages
+        .iter()
+        .filter(|m| m["method"] == "textDocument/publishDiagnostics")
+        .map(|m| &m["params"])
+        .collect();
+    assert_eq!(reports.len(), 4);
+    assert!(reports.iter().all(|r| r["uri"] == uri));
+    let warnings = reports[0]["diagnostics"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(reports[0]["version"], 1);
+    assert_eq!(warnings[0]["severity"], 2);
+    assert!(
+        warnings[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("review/tsk-2")
+    );
+    assert_eq!(
+        warnings[0]["range"],
+        json!({"start":{"line":1,"character":3},"end":{"line":1,"character":19}})
+    );
+    assert_eq!(reports[1]["version"], 2);
+    assert_eq!(reports[1]["diagnostics"], json!([]));
+    assert_eq!(reports[2]["diagnostics"].as_array().unwrap().len(), 2);
+    assert_eq!(reports[3]["diagnostics"], json!([]));
 }
 
 #[test]
@@ -271,15 +345,27 @@ fn neovim_follows_link_and_returns() {
     task(project.path(), &["namespace", "switch", "review"]);
     task(project.path(), &["push", "Review task\n\nReview body"]);
     task(project.path(), &["namespace", "switch", "tsk"]);
+    run_neovim(project.path(), "definition.lua");
+}
 
+#[test]
+#[ignore = "requires Neovim 0.11 or later"]
+fn neovim_clears_link_warning() {
+    let project = tempfile::tempdir().unwrap();
+    git2::Repository::init(project.path()).unwrap();
+    task(project.path(), &["push", "Local task"]);
+    run_neovim(project.path(), "diagnostics.lua");
+}
+
+fn run_neovim(project: &Path, script: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let bin = Path::new(env!("CARGO_BIN_EXE_tsk")).parent().unwrap();
     let paths = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin.to_owned()).chain(std::env::split_paths(&paths));
     let output = Command::new("nvim")
         .args(["--headless", "--clean", "-l"])
-        .arg(root.join("tests/editors/definition.lua"))
-        .current_dir(project.path())
+        .arg(root.join("tests/editors").join(script))
+        .current_dir(project)
         .env("TSK_NVIM_CONFIG", root.join("docs/editors/neovim.lua"))
         .env("PATH", std::env::join_paths(paths).unwrap())
         .env_remove("TSK_ROOT")

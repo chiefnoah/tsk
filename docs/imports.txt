@@ -12,6 +12,7 @@ tsk_cli::fzf -> tsk_cli::errors
 tsk_cli::hooks -> tsk_cli::errors tsk_cli::object tsk_cli::ref_store
 tsk_cli::id -> tsk_cli::errors
 tsk_cli::lsp -> tsk_cli::errors tsk_cli::lsp::links tsk_cli::lsp::views tsk_cli::workspace
+tsk_cli::lsp::diagnostics -> tsk_cli::errors tsk_cli::lsp tsk_cli::lsp::links
 tsk_cli::lsp::links -> tsk_cli::id tsk_cli::markup tsk_cli::name tsk_cli::task_link
 tsk_cli::lsp::views -> tsk_cli::errors tsk_cli::id
 tsk_cli::markup -> tsk_cli::task_link

@@ -26,6 +26,8 @@ vim.lsp.config('tsk', {
     on_dir(vim.fs.root(buf, '.git') or vim.fn.getcwd())
   end,
   on_attach = function(client, buf)
+    local diagnostics = vim.lsp.diagnostic.get_namespace(client.id, false)
+    vim.diagnostic.config({ update_in_insert = true }, diagnostics)
     vim.keymap.set('n', 'gd', vim.lsp.buf.definition, { buffer = buf })
     vim.bo[buf].completeopt = 'menu,menuone,noselect'
     vim.lsp.completion.enable(true, client.id, buf, { autotrigger = true })

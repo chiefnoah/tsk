@@ -7,7 +7,7 @@ use crate::object::{self, StableId};
 use crate::properties::{STATUS_KEY, STATUS_OPEN};
 use crate::{namespace, queue};
 use git2::Repository;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl TaskRow {
     // A missing task still has a visible binding. Its display title is empty.
@@ -22,6 +22,23 @@ impl TaskRow {
 }
 
 impl Workspace {
+    /// Check only the requested IDs against one copy of the namespace bindings.
+    pub(crate) fn missing_task_ids(
+        &self,
+        name: &str,
+        mut ids: BTreeSet<Id>,
+    ) -> Result<BTreeSet<Id>> {
+        let repo = self.repo()?;
+        let bindings = namespace::read(&repo, name)?.mapping;
+        ids.retain(|id| {
+            bindings
+                .get(&id.0)
+                .and_then(|stable| object::commit_tip(&repo, stable))
+                .is_none()
+        });
+        Ok(ids)
+    }
+
     fn linked_task(&self, name: &str, id: Id) -> Result<Option<object::Task>> {
         let repo = self.repo()?;
         let Some(stable) = namespace::lookup(&repo, name, id.0)? else {

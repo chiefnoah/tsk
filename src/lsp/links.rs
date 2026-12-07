@@ -65,26 +65,30 @@ pub(super) fn link_at(text: &str, cursor: Position) -> Option<Link<'_>> {
         .find(|link| (link.range.start..link.range.end).contains(&cursor))
 }
 
+pub(super) fn all(text: &str) -> impl Iterator<Item = Link<'_>> {
+    lines(text)
+        .enumerate()
+        .flat_map(|(n, line)| internal_links(line, n as u32))
+}
+
 pub(super) fn tokens(text: &str) -> SemanticTokens {
     let mut data = Vec::new();
     let mut previous = Position::default();
-    for (line_no, line) in lines(text).enumerate() {
-        for link in internal_links(line, line_no as u32) {
-            let start = link.range.start;
-            let delta_line = start.line - previous.line;
-            data.push(SemanticToken {
-                delta_line,
-                delta_start: if delta_line == 0 {
-                    start.character - previous.character
-                } else {
-                    start.character
-                },
-                length: link.range.end.character - start.character,
-                token_type: 0, // First entry in the server's semantic-token legend.
-                token_modifiers_bitset: 0,
-            });
-            previous = start;
-        }
+    for link in all(text) {
+        let start = link.range.start;
+        let delta_line = start.line - previous.line;
+        data.push(SemanticToken {
+            delta_line,
+            delta_start: if delta_line == 0 {
+                start.character - previous.character
+            } else {
+                start.character
+            },
+            length: link.range.end.character - start.character,
+            token_type: 0, // First entry in the server's semantic-token legend.
+            token_modifiers_bitset: 0,
+        });
+        previous = start;
     }
     SemanticTokens {
         result_id: None,

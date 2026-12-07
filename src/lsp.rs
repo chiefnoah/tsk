@@ -1,5 +1,6 @@
 //! Stdio editor adapter. Document requests use the client's unsaved buffer.
 
+mod diagnostics;
 mod links;
 mod views;
 
@@ -8,6 +9,7 @@ use crate::workspace::Workspace;
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Exit, Notification as _,
+    PublishDiagnostics,
 };
 use lsp_types::request::{
     Completion, GotoDefinition, HoverRequest, Request as LspRequest, SemanticTokensFullRequest,
@@ -15,8 +17,8 @@ use lsp_types::request::{
 use lsp_types::{
     CompletionList, CompletionParams, CompletionResponse, GotoDefinitionParams,
     GotoDefinitionResponse, Hover, HoverContents, HoverParams, InitializeParams, Location,
-    MarkupContent, MarkupKind, Range, SemanticTokenType, SemanticTokensResult,
-    TextDocumentPositionParams, TextDocumentSyncKind, Url,
+    MarkupContent, MarkupKind, PublishDiagnosticsParams, Range, SemanticTokenType,
+    SemanticTokensResult, TextDocumentPositionParams, TextDocumentSyncKind, Url,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -30,35 +32,46 @@ struct Session {
 }
 
 impl Session {
-    fn notify(&mut self, notification: Notification) {
-        match notification.method.as_str() {
+    fn notify(&mut self, notification: Notification) -> Option<PublishDiagnosticsParams> {
+        let (uri, version) = match notification.method.as_str() {
             DidOpenTextDocument::METHOD => {
-                if let Ok(p) = serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(
+                let doc = serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(
                     notification.params,
-                ) {
-                    self.documents
-                        .insert(p.text_document.uri, p.text_document.text);
-                }
+                )
+                .ok()?
+                .text_document;
+                self.documents.insert(doc.uri.clone(), doc.text);
+                (doc.uri, Some(doc.version))
             }
             DidChangeTextDocument::METHOD => {
-                if let Ok(p) = serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(
+                let p = serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(
                     notification.params,
-                ) && let Some(buffer) = self.documents.get_mut(&p.text_document.uri)
-                    && let Some(change) = p.content_changes.into_iter().last()
-                    && change.range.is_none()
-                {
-                    *buffer = change.text;
+                )
+                .ok()?;
+                let doc = p.text_document;
+                let change = p.content_changes.into_iter().last()?;
+                if change.range.is_some() {
+                    return None;
                 }
+                *self.documents.get_mut(&doc.uri)? = change.text;
+                (doc.uri, Some(doc.version))
             }
             DidCloseTextDocument::METHOD => {
-                if let Ok(p) = serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(
+                let doc = serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(
                     notification.params,
-                ) {
-                    self.documents.remove(&p.text_document.uri);
-                }
+                )
+                .ok()?
+                .text_document;
+                self.documents.remove(&doc.uri)?;
+                return Some(PublishDiagnosticsParams::new(doc.uri, Vec::new(), None));
             }
-            _ => {}
-        }
+            _ => return None,
+        };
+        let warnings = self.diagnostics(&uri).unwrap_or_else(|error| {
+            eprintln!("Cannot check task links: {error}");
+            Vec::new()
+        });
+        Some(PublishDiagnosticsParams::new(uri, warnings, version))
     }
 
     fn workspace(&self, uri: &Url) -> Result<Option<Workspace>> {
@@ -248,7 +261,15 @@ pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<
             Message::Notification(n) if n.method == Exit::METHOD => {
                 return Err(Error::Parse("LSP exit before shutdown".into()));
             }
-            Message::Notification(n) => session.notify(n),
+            Message::Notification(n) => {
+                if let Some(report) = session.notify(n) {
+                    let message = Notification::new(PublishDiagnostics::METHOD.to_owned(), report);
+                    connection
+                        .sender
+                        .send(message.into())
+                        .map_err(|e| Error::Parse(e.to_string()))?;
+                }
+            }
             Message::Response(_) => {}
         }
     }
