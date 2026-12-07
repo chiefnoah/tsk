@@ -178,5 +178,9 @@ Compared with binaries built from `b8b10b1`:
 - **tsk-130:** A closed output pipe can produce a panic. Specify silent success or a pipe-related exit status before changing the CLI output path.
 - **tsk-137:** For `before [[tsk-1]](https://example.org) after`, `fd0d8cd` stores no reference with color disabled and `[[tsk-1]]` with color forced. Choose one persistence rule before removing the compatibility check.
 - **tsk-151:** The save and cleanup prototypes now cover missing targets and rebound IDs. Before adoption, settle the boundary with concurrent writers (`tsk-118`). The audit branch still needs `clean` after some partial saves.
+  `b33cb09` checks both ref tips in the existing repository before publishing a backlink and its index entry.
+  Against `4fd3a6f`, a stale removal now conflicts instead of overwriting another source's addition.
+  Rejection moved zero refs after the other save. Retry updated the target and index and retired the removal record. Repeat moved zero refs.
+  Tests also repaired either partial publication state. This unmerged prototype does not establish atomic visibility or concurrent `clean` safety.
 - **tsk-154:** Define typed inputs and results for MCP tools and a migration path for clients that pass CLI arguments.
 - **tsk-161:** A repeated stored snapshot does not prove a loop. Decide whether a limit can reject finite hook-driven progress. `tsk-164` resolved nested relationship preservation independently.
