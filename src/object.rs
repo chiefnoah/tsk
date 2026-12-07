@@ -113,8 +113,18 @@ pub fn create(repo: &Repository, task: &Task, message: &str) -> Result<StableId>
 pub fn update(repo: &Repository, id: &StableId, task: &Task, message: &str) -> Result<bool> {
     let content_oid = repo.blob(task.content.as_bytes())?;
     let tree_oid = build_tree(repo, content_oid, &task.properties)?;
+    commit_tree(repo, &id.refname(), tree_oid, message)
+}
+
+/// Append only changed trees. Preserve the parent fallback and unconditional ref update.
+pub(crate) fn commit_tree(
+    repo: &Repository,
+    refname: &str,
+    tree_oid: Oid,
+    message: &str,
+) -> Result<bool> {
     let parent = repo
-        .find_reference(&id.refname())
+        .find_reference(refname)
         .ok()
         .and_then(|r| r.target())
         .and_then(|o| repo.find_commit(o).ok());
@@ -133,7 +143,7 @@ pub fn update(repo: &Repository, id: &StableId, task: &Task, message: &str) -> R
         &repo.find_tree(tree_oid)?,
         &parents,
     )?;
-    repo.reference(&id.refname(), commit, true, message)?;
+    repo.reference(refname, commit, true, message)?;
     Ok(true)
 }
 
@@ -179,7 +189,139 @@ pub fn list_all(repo: &Repository) -> Result<Vec<StableId>> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::{hooks, namespace, properties, queue};
     use std::path::Path;
+
+    fn write_history(repo: &Repository, kind: &str, value: &str, message: &str) {
+        let stable = StableId("task".into());
+        match kind {
+            "tasks" => {
+                update(repo, &stable, &Task::new(value), message).unwrap();
+            }
+            "namespaces" => {
+                let ns = namespace::Namespace {
+                    next: 1,
+                    mapping: BTreeMap::from([(1, StableId(value.into()))]),
+                };
+                namespace::write(repo, "history", &ns, message).unwrap();
+            }
+            "queues" => {
+                let mut q = queue::Queue::new("history");
+                q.index.push(StableId(value.into()));
+                queue::write(repo, "history", &q, message).unwrap();
+            }
+            "properties" => {
+                properties::set(repo, "history", &stable, &[value.into()], message).unwrap();
+            }
+            "hooks" => {
+                let id = hooks::HookId::index(hooks::HookPhase::Pre, hooks::IndexOp::Push);
+                hooks::write(repo, &id, value.as_bytes(), message).unwrap();
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    const HISTORY_REFS: &[(&str, &str)] = &[
+        ("tasks", "refs/tsk/tasks/task"),
+        ("namespaces", "refs/tsk/namespaces/history"),
+        ("queues", "refs/tsk/queues/history"),
+        ("properties", "refs/tsk/properties/history"),
+        ("hooks", hooks::HOOKS_REF),
+    ];
+
+    #[test]
+    fn linear_writer_history() {
+        for &(kind, refname) in HISTORY_REFS {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = init_repo(dir.path());
+            repo.reference_ensure_log(refname).unwrap();
+
+            // Every writer starts a root, skips identical trees, then appends.
+            write_history(&repo, kind, "first", "birth");
+            let birth = repo.refname_to_id(refname).unwrap();
+            let root = repo.find_commit(birth).unwrap();
+            assert_eq!(root.parent_count(), 0, "{kind}");
+            assert_eq!(root.message().unwrap(), "birth");
+            assert_eq!(root.author().name().unwrap(), "Test");
+            assert_eq!(root.committer().email().unwrap(), "t@e");
+            let log_len = repo.reflog(refname).unwrap().len();
+
+            write_history(&repo, kind, "first", "noop");
+            assert_eq!(repo.refname_to_id(refname).unwrap(), birth, "{kind}");
+            assert_eq!(repo.reflog(refname).unwrap().len(), log_len, "{kind}");
+
+            write_history(&repo, kind, "second", "edit");
+            let tip = repo.refname_to_id(refname).unwrap();
+            let commit = repo.find_commit(tip).unwrap();
+            assert_eq!(commit.parent_count(), 1, "{kind}");
+            assert_eq!(commit.parent_id(0).unwrap(), birth, "{kind}");
+            assert_ne!(commit.tree_id(), root.tree_id(), "{kind}");
+            assert_eq!(commit.message().unwrap(), "edit");
+            let log = repo.reflog(refname).unwrap();
+            let entry = log.get(0).unwrap();
+            assert_eq!(entry.id_old(), birth);
+            assert_eq!(entry.id_new(), tip);
+            assert_eq!(entry.message().unwrap(), Some("edit"));
+        }
+    }
+
+    #[test]
+    fn non_commit_parent_starts_root() {
+        for &(kind, refname) in HISTORY_REFS {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = init_repo(dir.path());
+            let blob = repo.blob(b"not a commit").unwrap();
+            repo.reference(refname, blob, true, "seed").unwrap();
+
+            // These entry points read the old tree before the writer's fallback.
+            if kind == "properties" {
+                assert!(
+                    properties::set(
+                        &repo,
+                        "history",
+                        &StableId("task".into()),
+                        &["first".into()],
+                        "birth"
+                    )
+                    .is_err()
+                );
+                assert_eq!(repo.refname_to_id(refname).unwrap(), blob);
+                continue;
+            }
+            if kind == "hooks" {
+                let id = hooks::HookId::index(hooks::HookPhase::Pre, hooks::IndexOp::Push);
+                assert!(hooks::write(&repo, &id, b"first", "birth").is_err());
+                assert_eq!(repo.refname_to_id(refname).unwrap(), blob);
+                continue;
+            }
+
+            // Preserve the existing fallback when the ref does not name a commit.
+            write_history(&repo, kind, "first", "birth");
+            let tip = repo.refname_to_id(refname).unwrap();
+            assert_eq!(repo.find_commit(tip).unwrap().parent_count(), 0, "{kind}");
+        }
+    }
+
+    #[test]
+    fn create_preserves_birth_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let task = Task::new("birth");
+        let stable = create(&repo, &task, "birth").unwrap();
+        assert_eq!(
+            stable.0,
+            repo.blob(task.content.as_bytes()).unwrap().to_string()
+        );
+        update(&repo, &stable, &Task::new("edited"), "edit").unwrap();
+
+        // Birth remains parentless even when the stable ref already exists.
+        assert_eq!(create(&repo, &task, "birth again").unwrap(), stable);
+        let tip = repo.refname_to_id(&stable.refname()).unwrap();
+        let commit = repo.find_commit(tip).unwrap();
+        assert_eq!(commit.parent_count(), 0);
+        assert_eq!(commit.message().unwrap(), "birth again");
+        assert_eq!(read(&repo, &stable).unwrap().unwrap(), task);
+    }
 
     fn init_repo(p: &Path) -> Repository {
         let r = Repository::init(p).unwrap();
@@ -213,7 +355,7 @@ mod test {
         let id = create(&repo, &t, "create").unwrap();
         let mut t2 = t.clone();
         t2.content = "v2".into();
-        update(&repo, &id, &t2, "edit").unwrap();
+        assert!(update(&repo, &id, &t2, "edit").unwrap());
         // Two commits in the chain.
         let head = repo
             .find_reference(&id.refname())
@@ -237,7 +379,7 @@ mod test {
             .unwrap()
             .target()
             .unwrap();
-        update(&repo, &id, &t, "noop").unwrap();
+        assert!(!update(&repo, &id, &t, "noop").unwrap());
         let head2 = repo
             .find_reference(&id.refname())
             .unwrap()

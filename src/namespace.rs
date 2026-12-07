@@ -110,27 +110,7 @@ pub fn build_tree(repo: &Repository, ns: &Namespace) -> Result<Oid> {
 pub fn write(repo: &Repository, name: &str, ns: &Namespace, message: &str) -> Result<()> {
     validate_name(name)?;
     let tree_oid = build_tree(repo, ns)?;
-    let parent = repo
-        .find_reference(&refname(name))
-        .ok()
-        .and_then(|r| r.target())
-        .and_then(|o| repo.find_commit(o).ok());
-    if let Some(p) = &parent
-        && p.tree_id() == tree_oid
-    {
-        return Ok(());
-    }
-    let sig = object::signature(repo);
-    let parents: Vec<&git2::Commit> = parent.iter().collect();
-    let commit = repo.commit(
-        None,
-        &sig,
-        &sig,
-        message,
-        &repo.find_tree(tree_oid)?,
-        &parents,
-    )?;
-    repo.reference(&refname(name), commit, true, message)?;
+    object::commit_tree(repo, &refname(name), tree_oid, message)?;
     Ok(())
 }
 

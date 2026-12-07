@@ -674,29 +674,7 @@ fn commit_tree(
         root_tb.insert(phase.as_str(), phase_oid, TREE_MODE)?;
     }
     let tree_oid = root_tb.write()?;
-
-    let parent = repo
-        .find_reference(HOOKS_REF)
-        .ok()
-        .and_then(|r| r.target())
-        .and_then(|oid| repo.find_commit(oid).ok());
-    if let Some(p) = &parent
-        && p.tree_id() == tree_oid
-    {
-        return Ok(());
-    }
-
-    let sig = object::signature(repo);
-    let parents: Vec<&git2::Commit> = parent.iter().collect();
-    let commit = repo.commit(
-        None,
-        &sig,
-        &sig,
-        message,
-        &repo.find_tree(tree_oid)?,
-        &parents,
-    )?;
-    repo.reference(HOOKS_REF, commit, true, message)?;
+    object::commit_tree(repo, HOOKS_REF, tree_oid, message)?;
     Ok(())
 }
 

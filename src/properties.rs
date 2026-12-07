@@ -77,27 +77,7 @@ fn write_index(
         tb.insert(stable.0.as_str(), oid, 0o100644)?;
     }
     let tree_oid: Oid = tb.write()?;
-    let parent = repo
-        .find_reference(&refname(key))
-        .ok()
-        .and_then(|r| r.target())
-        .and_then(|o| repo.find_commit(o).ok());
-    if let Some(p) = &parent
-        && p.tree_id() == tree_oid
-    {
-        return Ok(());
-    }
-    let sig = object::signature(repo);
-    let parents: Vec<&git2::Commit> = parent.iter().collect();
-    let commit = repo.commit(
-        None,
-        &sig,
-        &sig,
-        message,
-        &repo.find_tree(tree_oid)?,
-        &parents,
-    )?;
-    repo.reference(&refname(key), commit, true, message)?;
+    object::commit_tree(repo, &refname(key), tree_oid, message)?;
     Ok(())
 }
 

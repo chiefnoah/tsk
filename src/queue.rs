@@ -151,27 +151,7 @@ fn normalize_inbox_order(q: &mut Queue) {
 pub fn write(repo: &Repository, name: &str, q: &Queue, message: &str) -> Result<()> {
     validate_name(name)?;
     let tree_oid = build_tree(repo, q)?;
-    let parent = repo
-        .find_reference(&refname(name))
-        .ok()
-        .and_then(|r| r.target())
-        .and_then(|o| repo.find_commit(o).ok());
-    if let Some(p) = &parent
-        && p.tree_id() == tree_oid
-    {
-        return Ok(());
-    }
-    let sig = object::signature(repo);
-    let parents: Vec<&git2::Commit> = parent.iter().collect();
-    let commit = repo.commit(
-        None,
-        &sig,
-        &sig,
-        message,
-        &repo.find_tree(tree_oid)?,
-        &parents,
-    )?;
-    repo.reference(&refname(name), commit, true, message)?;
+    object::commit_tree(repo, &refname(name), tree_oid, message)?;
     Ok(())
 }
 
