@@ -8,6 +8,7 @@
 pub(crate) mod commit;
 mod creation;
 mod dependencies;
+mod hook_admin;
 mod inbox;
 mod lifecycle;
 mod namespace_page;
@@ -24,9 +25,7 @@ pub use inbox::InboxItem;
 pub use repair::CleanReport;
 
 use crate::errors::{Error, Result};
-use crate::hooks::{
-    self, HookEntry, HookId, HookPhase, HookPolicy, IndexContext, IndexOp, RefSnapshot,
-};
+use crate::hooks::{self, HookPhase, HookPolicy, IndexContext, IndexOp, RefSnapshot};
 use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
 use crate::patch;
@@ -542,61 +541,6 @@ impl Workspace {
             current = c.parent(0).ok();
         }
         Ok(out)
-    }
-
-    pub fn log_hooks(&self) -> Result<Vec<LogCommit>> {
-        self.log_ref(hooks::HOOKS_REF)
-    }
-
-    pub fn list_hooks(&self) -> Result<Vec<HookEntry>> {
-        hooks::list(&self.repo()?, &self.path)
-    }
-
-    pub fn read_hook(&self, id: &HookId) -> Result<Option<Vec<u8>>> {
-        Ok(hooks::read(&self.repo()?, id)?.map(|(_, bytes)| bytes))
-    }
-
-    pub fn create_hook(&self, id: &HookId, script: &[u8]) -> Result<()> {
-        let repo = self.repo()?;
-        if hooks::read(&repo, id)?.is_some() {
-            return Err(Error::Parse(format!(
-                "Hook '{id}' already exists. Use `tsk hook edit {id}` to modify it."
-            )));
-        }
-        let msg = format!("create hook {id}");
-        let oid = hooks::write(&repo, id, script, &msg)?;
-        hooks::trust_hook(&self.path, id, oid)
-    }
-
-    pub fn edit_hook(&self, id: &HookId, script: &[u8]) -> Result<()> {
-        let repo = self.repo()?;
-        if hooks::read(&repo, id)?.is_none() {
-            return Err(Error::Parse(format!(
-                "Hook '{id}' does not exist. Use `tsk hook create {id}` first."
-            )));
-        }
-        let msg = format!("edit hook {id}");
-        let oid = hooks::write(&repo, id, script, &msg)?;
-        hooks::trust_hook(&self.path, id, oid)
-    }
-
-    pub fn delete_hook(&self, id: &HookId) -> Result<bool> {
-        let repo = self.repo()?;
-        let msg = format!("delete hook {id}");
-        let deleted = hooks::delete(&repo, id, &msg)?;
-        let _ = hooks::untrust_hook(&self.path, id)?;
-        Ok(deleted)
-    }
-
-    pub fn trust_hook(&self, id: &HookId) -> Result<()> {
-        let repo = self.repo()?;
-        let (oid, _) = hooks::read(&repo, id)?
-            .ok_or_else(|| Error::Parse(format!("Hook '{id}' not found")))?;
-        hooks::trust_hook(&self.path, id, oid)
-    }
-
-    pub fn untrust_hook(&self, id: &HookId) -> Result<bool> {
-        hooks::untrust_hook(&self.path, id)
     }
 
     /// Export multiple tasks as a single concatenated mbox stream.

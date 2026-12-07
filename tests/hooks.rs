@@ -650,6 +650,36 @@ fn hook_crud_and_log_history() {
 }
 
 #[test]
+fn shared_write_precedes_trust() {
+    const HOOK: &str = "pre/index/rot";
+    const SCRIPT: &str = "#!/bin/sh\nexit 0\n";
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    init_git_repo(dir);
+    checked_tsk(dir, &["init"], None);
+
+    // Block the local approval. The script must still be readable from the shared ref.
+    let repo = git2::Repository::open(dir).unwrap();
+    let trust = repo.path().join("tsk/trusted-hooks");
+    std::fs::create_dir(&trust).unwrap();
+    let result = run_tsk(dir, &["hook", "create", HOOK, "-f", "-"], Some(SCRIPT));
+    assert!(!result.status.success());
+    assert_eq!(
+        checked_tsk(dir, &["hook", "show", HOOK], None).stdout,
+        SCRIPT.as_bytes()
+    );
+    let tip = repo.refname_to_id("refs/tsk/hooks").unwrap();
+
+    // A same-byte edit approves the existing blob without adding a history entry.
+    std::fs::remove_dir(trust).unwrap();
+    let list = || String::from_utf8(checked_tsk(dir, &["hook", "list"], None).stdout).unwrap();
+    assert!(list().starts_with("pre/index/rot\tuntrusted\t"));
+    checked_tsk(dir, &["hook", "edit", HOOK, "-f", "-"], Some(SCRIPT));
+    assert!(list().starts_with("pre/index/rot\ttrusted\t"));
+    assert_eq!(repo.refname_to_id("refs/tsk/hooks").unwrap(), tip);
+}
+
+#[test]
 fn pulled_hooks_require_explicit_local_trust() {
     let tmp = tempfile::tempdir().unwrap();
     let bare = tmp.path().join("remote.git");

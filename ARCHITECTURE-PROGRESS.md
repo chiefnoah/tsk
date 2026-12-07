@@ -38,7 +38,8 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-143 | `workspace/queue_order.rs` owns the five reorder operations. Swap and both rotations share one hook sequence. | All 36 hook cases and 382 CLI cases (814 steps) matched `ae19743`. None of the 256 successful no-ops added a commit. |
 | tsk-144 | `workspace/creation.rs` owns task birth, binding reuse, and queue admission. Creation and edits share dependency expansion. | Against `a0e6b1a`, 58 steps matched for stable IDs, output, task trees, and history. All 21 hook cases matched, including partial writes during dependency creation. |
 | tsk-145 | `workspace/dependencies.rs` owns placeholder recognition, child creation, and dependency links for both creation and edits. | Against `e66d221`, 171 operations across 63 scenarios matched for IDs, links, queue order, output, and history. All 24 nested hook comparisons also matched. |
-| tsk-146 | `workspace/property_mutation.rs` owns add, set, unset, and their shared hook sequence. Task saves still own persistence and indexing. | All 48 hook comparisons matched `96d3c0e`. All three operations also matched for task values, index refs, and hook traces after a locked index and a retry. |
+| tsk-146 | `workspace/property_mutation.rs` owns add, set, unset, and their shared hook sequence. Task saves still own persistence and indexing. | All 117 CLI cases and 48 hook cases matched `96d3c0e`. Locked-index failures and retries also matched for all three operations. |
+| tsk-147 | `workspace/hook_admin.rs` owns hook administration. Create and edit share the script-write and local-approval sequence. | All 32 CLI cases matched `f952921` for output, history, scripts, and approval files. Two-clone transfers preserved blob-specific trust and execution behavior. |
 
 ## Scope of review
 
@@ -110,6 +111,7 @@ After tsk-143, 264 tests passed with default features and 258 without them. Both
 After tsk-144, 265 tests passed with default features and 259 without them. Both configurations passed strict Clippy.
 After tsk-145, 266 tests passed with default features and 260 without them. Both configurations passed strict Clippy.
 After tsk-146, 267 tests passed with default features and 261 without them. Both configurations passed strict Clippy.
+After tsk-147, 268 tests passed with default features and 262 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 
