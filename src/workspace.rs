@@ -24,7 +24,6 @@ pub(crate) mod task_page;
 mod task_queries;
 
 pub use dependencies::CreatedDependency;
-pub use inbox::InboxItem;
 pub use repair::CleanReport;
 
 use crate::errors::{Error, Result};
@@ -75,6 +74,15 @@ impl From<Id> for TaskIdentifier {
 /// A namespace-scoped task ID, its stable ID, and its display title.
 pub(crate) struct TaskRow {
     pub id: Id,
+    pub stable: StableId,
+    pub title: String,
+}
+
+/// One pending inbox item in the active queue.
+pub struct InboxItem {
+    pub key: String,
+    pub source_queue: String,
+    #[allow(dead_code)] // exposed for callers; constructed by workspace
     pub stable: StableId,
     pub title: String,
 }

@@ -1,21 +1,12 @@
 //! Inbox transfers and the refs each operation sends or receives.
 
-use super::{TaskIdentifier, Workspace};
+use super::{InboxItem, TaskIdentifier, Workspace};
 use crate::errors::{Error, Result};
 use crate::id::Id;
 use crate::object::StableId;
 use crate::properties::{STATUS_KEY, STATUS_OPEN};
 use crate::{namespace, properties, queue};
 use git2::Repository;
-
-/// One pending inbox item in the active queue.
-pub struct InboxItem {
-    pub key: String,
-    pub source_queue: String,
-    #[allow(dead_code)] // exposed for callers; constructed by workspace
-    pub stable: StableId,
-    pub title: String,
-}
 
 impl Workspace {
     /// Move a task from the active queue's index into `target_queue`'s inbox.

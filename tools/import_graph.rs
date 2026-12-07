@@ -247,6 +247,13 @@ mod tests {
     }
 
     #[test]
+    fn workspace_does_not_import_inbox() -> Result<()> {
+        let edges = local_edges(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;
+        assert_no_path(&edges, "tsk_cli::workspace", &["tsk_cli::workspace::inbox"]);
+        Ok(())
+    }
+
+    #[test]
     fn repair_does_not_import_workspace() -> Result<()> {
         let edges = local_edges(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;
         assert_no_path(
