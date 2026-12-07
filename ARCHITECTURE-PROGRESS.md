@@ -25,6 +25,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-128 | Lifecycle writes and user mutation guards share the same `status` and `closed-on` definitions. | Tests check literal CLI keys independently of the internal list. |
 | tsk-129 | Storage writers share signatures, linear commits, and sorted ref enumeration in `src/ref_store.rs`. | Enumeration tests check prefix scope, order, invalid names, and Git read errors. |
 | tsk-131 | The commit page reads metadata and first-parent changes through one workspace query. HTML rendering receives no Git objects. | All 34 GET and HEAD responses matched `a494503` byte for byte, including root, merge, binary, empty, host-only, and missing commits. |
+| tsk-132 | Namespace pages use read-only workspace queries. All browser lists share page bounds. | All 94 GET and HEAD responses matched `193d30d` byte for byte. Cases include empty namespaces, missing tasks, page limits, and history. |
 
 ## Scope of review
 
@@ -61,11 +62,15 @@ Task birth starts a new history. Merge and import supply their own parents and a
 **ADR 6: Keep Git diff policy in the read query.** `Workspace::read_commit` selects the base tree and emits typed file changes.
 The renderer owns escaping, line markers, and HTML. The query visits files individually instead of retaining a second copy of the whole diff.
 
+**ADR 7: Page namespace bindings before reading their tasks.** Missing tasks count toward the total. An unreadable task outside the requested page does not prevent a response.
+The CLI's all-task query stays separate: it reads every binding in ascending order and uses different missing-title semantics.
+
 ## Compatibility checks
 
 At `a494503`, `cargo test --locked` passed 233 tests. Without default features, 227 passed.
 Formatting, strict Clippy in both configurations, and the locked release build passed.
 After tsk-131, 237 tests passed with default features and 231 without them. Both configurations passed strict Clippy.
+After tsk-132, 239 tests passed with default features and 233 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 

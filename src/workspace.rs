@@ -6,6 +6,7 @@
 //! `<git-dir>/tsk/namespace` and `<git-dir>/tsk/queue`.
 
 pub(crate) mod commit;
+mod namespace_page;
 mod repair;
 
 pub use repair::CleanReport;

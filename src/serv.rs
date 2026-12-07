@@ -1,6 +1,7 @@
 use crate::errors::Result;
 use crate::id::Id;
 use crate::object::{self, StableId};
+use crate::page::Page;
 use crate::presentation::format_unix;
 use crate::properties::CLOSED_ON_KEY;
 use crate::task_link::{self, Target};
@@ -16,7 +17,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use url::{Url, form_urlencoded};
 
-const PAGE_SIZE: usize = 25;
+const MISSING_TASK_TITLE: &str = "<missing>";
 
 #[derive(Args, Clone)]
 pub struct ServeArgs {
@@ -166,12 +167,12 @@ fn render_queue(ws: &Workspace, name: &str, page_num: usize) -> Result<String> {
     let repo = repo(ws)?;
     let q = queue::read(&repo, name)?;
     let bindings = all_bindings(ws, &repo)?;
-    let page_slice = paginate(&q.index, page_num);
+    let window = Page::new(q.index.len(), page_num);
     let mut rows = String::new();
-    for (offset, stable) in page_slice.items.iter().enumerate() {
+    for (offset, stable) in q.index[window.range.clone()].iter().enumerate() {
         let title = title_for(&repo, stable)?;
         rows.push_str(&table_row([
-            (page_slice.start + offset + 1).to_string(),
+            (window.range.start + offset + 1).to_string(),
             binding_links(bindings.get(stable)),
             task_anchor(stable, h(&title)),
             render_task_commit(&repo, stable),
@@ -196,7 +197,7 @@ fn render_queue(ws: &Workspace, name: &str, page_num: usize) -> Result<String> {
         }
         format!("<ul>{items}</ul>")
     };
-    let pagination = pagination_nav(&format!("/queues/{}", h(name)), &page_slice);
+    let pagination = pagination_nav(&format!("/queues/{}", h(name)), &window);
     page(
         ws,
         &format!("Queue {name}"),
@@ -255,24 +256,22 @@ fn render_namespaces(ws: &Workspace) -> Result<String> {
 }
 
 fn render_namespace(ws: &Workspace, name: &str, page_num: usize) -> Result<String> {
-    namespace::validate_name(name)?;
-    let repo = repo(ws)?;
-    let ns = namespace::read(&repo, name)?;
-    let mut mapping: Vec<_> = ns.mapping.into_iter().collect();
-    mapping.reverse();
-    let page_slice = paginate(&mapping, page_num);
+    let (window, bindings) = ws.namespace_page(name, page_num)?;
     let mut rows = String::new();
-    for (human, stable) in page_slice.items {
+    for row in bindings {
         rows.push_str(&table_row([
-            format!("{}-{} ", h(name), human),
-            task_anchor(stable, h(&title_for(&repo, stable)?)),
-            render_task_commit(&repo, stable),
+            format!("{}-{} ", h(name), row.human),
+            task_anchor(
+                &row.stable,
+                h(row.title.as_deref().unwrap_or(MISSING_TASK_TITLE)),
+            ),
+            task_commit_link(&row.stable, row.commit.as_deref()),
         ]));
     }
     if rows.is_empty() {
         rows.push_str(&empty_table_row(3, "No tasks"));
     }
-    let pagination = pagination_nav(&format!("/namespaces/{}", h(name)), &page_slice);
+    let pagination = pagination_nav(&format!("/namespaces/{}", h(name)), &window);
     page(
         ws,
         &format!("Namespace {name}"),
@@ -288,7 +287,6 @@ fn render_namespace(ws: &Workspace, name: &str, page_num: usize) -> Result<Strin
 }
 
 fn render_namespace_log(ws: &Workspace, name: &str, page: usize) -> Result<String> {
-    namespace::validate_name(name)?;
     render_log_page(
         ws,
         &format!("Namespace {name} Log"),
@@ -298,7 +296,7 @@ fn render_namespace_log(ws: &Workspace, name: &str, page: usize) -> Result<Strin
             &format!("Namespace {}", h(name)),
         ),
         &format!("/namespaces/{}/log", h(name)),
-        ws.log_namespace(name)?,
+        ws.namespace_page_log(name)?,
         page,
     )
 }
@@ -313,9 +311,9 @@ fn render_properties(ws: &Workspace, page_num: usize) -> Result<String> {
     let namespace_name = ws.namespace()?;
     let entries = ws.namespace_property_keys(&namespace_name)?;
 
-    let page_slice = paginate(&entries, page_num);
+    let window = Page::new(entries.len(), page_num);
     let mut items = String::new();
-    for key in page_slice.items {
+    for key in &entries[window.range.clone()] {
         items.push_str(&format!(
             "<li><a href=\"/properties/{}\"><code>{}</code></a></li>",
             property_path_segment(key),
@@ -325,7 +323,7 @@ fn render_properties(ws: &Workspace, page_num: usize) -> Result<String> {
     if items.is_empty() {
         items.push_str("<li><em>No properties</em></li>");
     }
-    let pagination = pagination_nav("/properties", &page_slice);
+    let pagination = pagination_nav("/properties", &window);
     page(
         ws,
         "Properties",
@@ -359,9 +357,9 @@ fn render_property(ws: &Workspace, key: &str, page_num: usize) -> Result<String>
     }
     entries.sort_by_key(|entry| entry.id);
 
-    let page_slice = paginate(&entries, page_num);
+    let window = Page::new(entries.len(), page_num);
     let mut items = String::new();
-    for row in page_slice.items {
+    for row in &entries[window.range.clone()] {
         items.push_str(&format!(
             "<li>{} {}</li>",
             task_anchor(&row.stable, row.id.to_string()),
@@ -372,7 +370,7 @@ fn render_property(ws: &Workspace, key: &str, page_num: usize) -> Result<String>
         items.push_str("<li><em>No tasks</em></li>");
     }
     let href = format!("/properties/{}", property_path_segment(&key));
-    let pagination = pagination_nav(&href, &page_slice);
+    let pagination = pagination_nav(&href, &window);
     page(
         ws,
         &format!("Property {key}"),
@@ -552,9 +550,9 @@ fn render_log_page(
     commits: Vec<LogCommit>,
     page_num: usize,
 ) -> Result<String> {
-    let page_slice = paginate(&commits, page_num);
+    let window = Page::new(commits.len(), page_num);
     let mut rows = String::new();
-    for commit in page_slice.items {
+    for commit in &commits[window.range.clone()] {
         let short = &commit.oid[..commit.oid.len().min(8)];
         rows.push_str(&table_row([
             commit_anchor(&commit.oid, format!("<code>{}</code>", h(short))),
@@ -566,7 +564,7 @@ fn render_log_page(
     if rows.is_empty() {
         rows.push_str(&empty_table_row(4, "No commits"));
     }
-    let pagination = pagination_nav(page_href, &page_slice);
+    let pagination = pagination_nav(page_href, &window);
     page(
         ws,
         title,
@@ -781,18 +779,15 @@ fn render_git_commit(repo: &Repository, value: &str) -> Option<String> {
 }
 
 fn render_task_commit(repo: &Repository, stable: &StableId) -> String {
-    let stable_html = oid_code(&stable.0);
-    let Some(commit_oid) = repo
-        .find_reference(&stable.refname())
-        .ok()
-        .and_then(|reference| reference.target())
-    else {
-        return stable_html;
-    };
-    if repo.find_commit(commit_oid).is_err() {
-        return stable_html;
+    let commit = object::commit_tip(repo, stable).map(|oid| oid.to_string());
+    task_commit_link(stable, commit.as_deref())
+}
+
+fn task_commit_link(stable: &StableId, commit: Option<&str>) -> String {
+    match commit {
+        Some(oid) => commit_link(oid, &stable.0),
+        None => oid_code(&stable.0),
     }
-    commit_link(&commit_oid.to_string(), &stable.0)
 }
 
 fn commit_link(commit_oid: &str, label_oid: &str) -> String {
@@ -929,7 +924,7 @@ fn binding_links(bindings: Option<&Vec<(String, u32)>>) -> String {
 fn title_for(repo: &Repository, stable: &StableId) -> Result<String> {
     Ok(object::read(repo, stable)?
         .map(|task| task.title().to_string())
-        .unwrap_or_else(|| "<missing>".to_string()))
+        .unwrap_or_else(|| MISSING_TASK_TITLE.to_string()))
 }
 
 fn repo(ws: &Workspace) -> Result<Repository> {
@@ -955,47 +950,24 @@ fn page_from_target(target: &str) -> usize {
         .unwrap_or(1)
 }
 
-struct PageSlice<'a, T> {
-    items: &'a [T],
-    page: usize,
-    total_pages: usize,
-    total: usize,
-    start: usize,
-}
-
-fn paginate<T>(items: &[T], requested_page: usize) -> PageSlice<'_, T> {
-    let total = items.len();
-    let total_pages = total.div_ceil(PAGE_SIZE).max(1);
-    let page = requested_page.clamp(1, total_pages);
-    let start = ((page - 1) * PAGE_SIZE).min(total);
-    let end = (start + PAGE_SIZE).min(total);
-    PageSlice {
-        items: &items[start..end],
-        page,
-        total_pages,
-        total,
-        start,
-    }
-}
-
-fn pagination_nav<T>(base_href: &str, page: &PageSlice<'_, T>) -> String {
-    if page.total <= PAGE_SIZE {
+fn pagination_nav(base_href: &str, page: &Page) -> String {
+    if page.pages <= 1 {
         return String::new();
     }
-    let prev = if page.page > 1 {
+    let prev = if page.number > 1 {
         format!(
             "<a href=\"{}?page={}\">Previous</a>",
             h(base_href),
-            page.page - 1
+            page.number - 1
         )
     } else {
         "<span>Previous</span>".to_string()
     };
-    let next = if page.page < page.total_pages {
+    let next = if page.number < page.pages {
         format!(
             "<a href=\"{}?page={}\">Next</a>",
             h(base_href),
-            page.page + 1
+            page.number + 1
         )
     } else {
         "<span>Next</span>".to_string()
@@ -1004,7 +976,7 @@ fn pagination_nav<T>(base_href: &str, page: &PageSlice<'_, T>) -> String {
         "<nav class=\"pagination\" aria-label=\"Pagination\"><ul>\
          <li>{prev}</li><li>Page {} of {} ({} entries)</li><li>{next}</li>\
          </ul></nav>",
-        page.page, page.total_pages, page.total
+        page.number, page.pages, page.total
     )
 }
 
@@ -1175,7 +1147,9 @@ fn write_response(
 
 #[cfg(test)]
 mod tests {
+    use crate::page::PAGE_SIZE;
     mod commits;
+    mod namespaces;
 
     use super::*;
 

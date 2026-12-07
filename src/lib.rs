@@ -8,6 +8,7 @@ mod mcp;
 mod merge;
 mod namespace;
 mod object;
+mod page;
 mod patch;
 mod presentation;
 mod properties;

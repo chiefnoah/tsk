@@ -108,6 +108,12 @@ pub fn update(repo: &Repository, id: &StableId, task: &Task, message: &str) -> R
     ref_store::commit_tree(repo, &id.refname(), tree_oid, message)
 }
 
+/// A browser link needs a direct ref to a commit. Missing or invalid tips have no link.
+pub(crate) fn commit_tip(repo: &Repository, id: &StableId) -> Option<Oid> {
+    let target = repo.find_reference(&id.refname()).ok()?.target()?;
+    repo.find_commit(target).ok().map(|commit| commit.id())
+}
+
 pub fn read(repo: &Repository, id: &StableId) -> Result<Option<Task>> {
     let Ok(r) = repo.find_reference(&id.refname()) else {
         return Ok(None);

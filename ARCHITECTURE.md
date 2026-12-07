@@ -42,8 +42,9 @@ tsk, git-tsk -> lib (Clap, dispatch) -> commands, workspace, serv, mcp
 tsk-serv     -> lib -> serv
 mcp          -> Clap model, child CLI
 commands     -> Clap types, workspace, hooks, merge, fzf, presentation, task, id
-serv         -> workspace, namespace, queue, object, properties, presentation, task_link, id
-workspace    -> commit, repair, hooks, merge, namespace, object, patch, properties, queue, references, id
+serv         -> workspace, page, namespace, queue, object, properties, presentation, task_link, id
+workspace    -> commit, namespace_page, repair, hooks, merge, namespace, object, patch, properties, queue, references, id
+namespace_page -> page, namespace, object
 repair       -> namespace, object, properties, queue, references
 merge        -> namespace, object, properties, queue, references, ref_store
 references   -> namespace, object, properties, task, id
@@ -58,6 +59,8 @@ object       -> propvalue, ref_store
 - `src/object.rs` owns task trees and task birth. `src/ref_store.rs` owns Git signatures, sorted ref names, and linear commits.
 - `src/workspace/repair.rs` prunes orphan refs and repairs derived data. Interactive operations do not depend on its internals.
 - `src/workspace/commit.rs` reads host commits for the browser. It lists all parents and compares the tree against the first parent.
+- `src/workspace/namespace_page.rs` counts every binding, newest human ID first. It reads task objects only for the selected page and retains rows for missing tasks.
+- `src/page.rs` defines the page size and clamps page numbers for all browser lists.
 - `src/namespace.rs` owns human-ID allocation and namespace trees.
 - `src/queue.rs` owns ordered worklists, inboxes, and pull policy.
 - `src/properties.rs` owns property indices, protected keys, and task-update/reindex coordination.
