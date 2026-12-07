@@ -257,6 +257,17 @@ If a dependency's pre-push hook fails, its task and the unexpanded parent can al
 These operations do not form one atomic multi-ref transaction.
 Repair handles specific partial-write states, not every possible interruption.
 
+**Ancestor revisits (`35e0939`).** A reused child resolves a placeholder by birth ID and reads the ancestor's **stored** text.
+An active edit alone does not make its pending text visible to that lookup.
+
+- **Plain stored ancestor:** The nested push finishes before the child's push. The outer edit can overwrite the ancestor's nested `blocks` and `referenced-by` changes.
+  Repeating the same edit produced identical ref trees but advanced the ancestor and `referenced-by` index histories.
+- **Pending stored ancestor:** The lookup starts the stored plan again. In `stored_ancestor_revisit`, its first sibling completed a push before the return edge.
+  A fixture hook rejected that sibling's second pre-push. The sibling remained queued; both pending task tips stayed unchanged.
+  An unchanged retry repeated the hooks without changing any `refs/tsk/*` tip. After removal of the child's return edge, the retry succeeded.
+
+The fixture rejection is not a native cycle diagnostic. `tsk-161` tracks the policy for these two cases.
+
 Hooks cover the named index operations and explicit property mutations.
 They are not universal callbacks for every internal write or imported change.
 Hook context uses stdin and `TSK_*` environment variables.

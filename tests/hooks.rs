@@ -191,6 +191,183 @@ fn retry_partial_dependency_birth() {
     );
 }
 
+// Replace only the current content; a placeholder still resolves through the original birth ID.
+fn seed_pending(repo: &git2::Repository, birth: &str, body: &str) -> String {
+    let stable = git2::Oid::hash_object(git2::ObjectType::Blob, birth.as_bytes()).unwrap();
+    let name = format!("refs/tsk/tasks/{stable}");
+    let parent = repo
+        .find_reference(&name)
+        .unwrap()
+        .peel_to_commit()
+        .unwrap();
+    let mut tree = repo.treebuilder(Some(&parent.tree().unwrap())).unwrap();
+    let content = repo.blob(format!("{birth}\n\n{body}").as_bytes()).unwrap();
+    tree.insert("content", content, 0o100644).unwrap();
+    let tree = repo.find_tree(tree.write().unwrap()).unwrap();
+    let sig = repo.signature().unwrap();
+    repo.commit(
+        Some(&name),
+        &sig,
+        &sig,
+        "seed pending text",
+        &tree,
+        &[&parent],
+    )
+    .unwrap();
+    name
+}
+
+fn task_ref_tips(repo: &git2::Repository) -> std::collections::BTreeMap<String, git2::Oid> {
+    repo.references_glob("refs/tsk/*")
+        .unwrap()
+        .map(|r| {
+            let r = r.unwrap();
+            (r.name().unwrap().to_owned(), r.target().unwrap())
+        })
+        .collect()
+}
+
+fn ancestor_repo() -> (tempfile::TempDir, git2::Repository) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    init_git_repo(dir);
+    for title in ["ancestor", "child"] {
+        checked_tsk(dir, &["push", "--", title], None);
+    }
+    let repo = git2::Repository::open(dir).unwrap();
+    (tmp, repo)
+}
+
+fn record_index_hooks(dir: &Path, check: &str) {
+    let hook = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s/%s %s\n' "$TSK_HOOK_PHASE" "$TSK_OP" "$TSK_TITLE" >> "$TSK_ROOT/events"
+{check}
+"#
+    );
+    for name in [
+        "pre/index/append",
+        "post/index/append",
+        "pre/index/push",
+        "post/index/push",
+    ] {
+        checked_tsk(dir, &["hook", "create", name, "-f", "-"], Some(&hook));
+    }
+}
+
+#[test]
+fn stored_ancestor_revisit() {
+    let (tmp, repo) = ancestor_repo();
+    let dir = tmp.path();
+    let ancestor = seed_pending(&repo, "ancestor", "[>marker<] [>child<]");
+    let child = seed_pending(&repo, "child", "[>ancestor<]");
+
+    // The first child witnesses each visit. Stop on its second pre-hook, before another descent.
+    record_index_hooks(
+        dir,
+        r#"
+if [ "$TSK_HOOK_PHASE/$TSK_OP $TSK_TITLE" = 'pre/push marker' ]; then
+    mkdir "$TSK_ROOT/seen-marker" 2>/dev/null || { echo 'fixture: repeated marker' >&2; exit 1; }
+fi"#,
+    );
+    let tips = || task_ref_tips(&repo);
+    let events = repo.path().join("events");
+    let seen = repo.path().join("seen-marker");
+    let args = ["append", "--", "ancestor"];
+    let before = tips();
+    let attempt = || {
+        std::fs::write(&events, "").unwrap();
+        let output = run_tsk(dir, &args, None);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("fixture: repeated marker"));
+        assert_eq!(
+            std::fs::read_to_string(&events).unwrap(),
+            "pre/append ancestor\npre/push marker\npost/push marker\npre/push marker\n"
+        );
+        std::fs::remove_dir(&seen).unwrap();
+        tips()
+    };
+    let failed = attempt();
+    assert_eq!(failed[&ancestor], before[&ancestor]);
+    assert_eq!(failed[&child], before[&child]);
+    assert_eq!(
+        checked_tsk(dir, &["list", "-i"], None).stdout,
+        b"tsk-3\ntsk-2\ntsk-1\n"
+    );
+    assert_eq!(
+        checked_tsk(dir, &["prop", "get", "-t", "3", "blocks"], None).stdout,
+        b"[[tsk-1]]\n"
+    );
+    assert_eq!(attempt(), failed, "identical retry changed tsk ref tips");
+
+    // Remove just the stored return edge. The same invocation can now publish the ancestor.
+    checked_tsk(dir, &["edit", "-t", "2", "-b", "resolved"], None);
+    std::fs::write(&events, "").unwrap();
+    checked_tsk(dir, &args, None);
+    assert_eq!(
+        std::fs::read_to_string(&events).unwrap(),
+        "pre/append ancestor\npre/push marker\npost/push marker\npre/push child\npost/push child\npost/append ancestor\n"
+    );
+    assert_eq!(
+        checked_tsk(dir, &["show", "-t", "1", "-R"], None).stdout,
+        b"ancestor\n\n[[tsk-3]] [[tsk-2]]\n"
+    );
+}
+
+#[test]
+fn unsaved_ancestor_revisit() {
+    let (tmp, repo) = ancestor_repo();
+    let dir = tmp.path();
+    seed_pending(&repo, "child", "[>ancestor<]");
+    record_index_hooks(dir, "");
+    let events = repo.path().join("events");
+    let edit = || {
+        std::fs::write(&events, "").unwrap();
+        let output = checked_tsk(dir, &["edit", "-t", "1", "-b", "[>child<]"], None);
+        assert_eq!(output.stderr, b"Created blocking task [[tsk-2]]\tchild\n");
+        std::fs::read_to_string(&events).unwrap()
+    };
+
+    // The nested lookup sees the stored birth, not the active edit.
+    assert_eq!(
+        edit(),
+        "pre/push ancestor\npost/push ancestor\npre/push child\npost/push child\n"
+    );
+    let first = task_ref_tips(&repo);
+    let stable = git2::Oid::hash_object(git2::ObjectType::Blob, b"ancestor").unwrap();
+    let ancestor = format!("refs/tsk/tasks/{stable}");
+    let tree = repo.find_commit(first[&ancestor]).unwrap().tree().unwrap();
+    assert_eq!(
+        checked_tsk(dir, &["prop", "get", "-t", "1", "depends-on"], None).stdout,
+        b"[[tsk-2]]\n"
+    );
+    assert_eq!(
+        checked_tsk(dir, &["prop", "get", "-t", "2", "depends-on"], None).stdout,
+        b"[[tsk-1]]\n"
+    );
+    assert!(tree.get_name("blocks").is_none());
+    assert!(tree.get_name("referenced-by").is_none());
+
+    // The retry restores and then removes the ancestor backlink. Trees match, histories differ.
+    assert_eq!(edit(), "pre/push child\npost/push child\n");
+    let second = task_ref_tips(&repo);
+    assert!(first.keys().eq(second.keys()));
+    for (name, old) in first {
+        let new = second[&name];
+        assert_eq!(
+            repo.find_commit(old).unwrap().tree_id(),
+            repo.find_commit(new).unwrap().tree_id(),
+            "{name}"
+        );
+        assert_eq!(
+            old != new,
+            name == ancestor || name == "refs/tsk/properties/referenced-by",
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn failed_dependency_edit() {
     let tmp = tempfile::tempdir().unwrap();

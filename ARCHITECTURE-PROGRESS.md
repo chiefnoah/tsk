@@ -50,6 +50,7 @@ Each implementation commit names its task. The `closed-on` property identifies t
 | tsk-157 | `workspace` defines `CreatedDependency` beside `SaveTaskOutcome`. The source import graph has 46 modules, 184 edges, and no cycles. | Against `dbf5ffa`, 40 dependency report operations and 24 nested-hook scenarios matched, including persisted state after 12 failures and retries. |
 | tsk-158 | A child link write uses the prepared edit writer. It no longer calls the general save workflow. | A two-child push entered expansion once instead of three times. Against `ef7ddcb`, 40 report checks and 39 hook scenarios matched, including 24 failures and retries. |
 | tsk-159 | `placeholders` parses the parent once. The executor consumes its plan after birth. | Two blank and two valid placeholders needed one scan and four pair visits, down from two scans and seven visits. Against `54e253a`, 40 report checks and 39 hook scenarios matched. |
+| tsk-160 | Characterized active ancestor revisits without changing the executor. A stored plan can repeat; a pending edit can instead overwrite nested properties. | Both fixtures passed on `35e0939`. The bounded stored-plan replay matched for all ref names and trees at five checkpoints, including failure, retry, and recovery. |
 
 ## Scope of review
 
@@ -138,6 +139,7 @@ After tsk-156, 275 tests passed with default features and 269 without them. Both
 After tsk-157, 276 tests passed with default features and 270 without them. Both configurations passed strict Clippy. The cycle test failed before the move and passed afterward.
 After tsk-158, 277 tests passed with default features and 271 without them. Both configurations passed strict Clippy. The import graph remains acyclic.
 After tsk-159, 278 tests passed with default features and 272 without them. Both configurations passed strict Clippy. The old and new parsers agreed on 111,111 generated inputs.
+After tsk-160, 280 tests passed with default features and 274 without them. Both configurations passed strict Clippy.
 
 Compared with binaries built from `b8b10b1`:
 
@@ -159,3 +161,4 @@ Compared with binaries built from `b8b10b1`:
 - **tsk-137:** For `before [[tsk-1]](https://example.org) after`, `fd0d8cd` stores no reference with color disabled and `[[tsk-1]]` with color forced. Choose one persistence rule before removing the compatibility check.
 - **tsk-151:** If backlink removal fails after the source commit, repeating the edit can leave the old backlink intact. `clean` repairs it. Both versions exhibited this behavior.
 - **tsk-154:** Define typed inputs and results for MCP tools and a migration path for clients that pass CLI arguments.
+- **tsk-161:** Decide how to handle an active ancestor with a pending stored plan versus a plain stored ancestor. Specify failure state and nested property preservation.
