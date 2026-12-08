@@ -1649,6 +1649,219 @@ fn retry_repairs_missing_backlink() {
 }
 
 #[test]
+fn retry_removes_old_backlink() {
+    check_removal_retry(LockedWrite::Target);
+}
+
+#[test]
+fn retry_repairs_backlink_index() {
+    check_removal_retry(LockedWrite::Index);
+}
+
+enum LockedWrite {
+    Target,
+    Index,
+}
+
+fn check_removal_retry(fault: LockedWrite) {
+    const INDEX: &str = "refs/tsk/properties/referenced-by";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_repo_with_commit(path);
+    tsk_ok(path, &["push", "target"]);
+    for title in ["source", "other"] {
+        tsk_ok(path, &["push", "-b", "[[tsk-1]]", "--", title]);
+    }
+    let task_ref = |id| {
+        format!(
+            "refs/tsk/tasks/{}",
+            tsk_ok(path, &["show", "-t", id, "-i"]).trim()
+        )
+    };
+    let target = task_ref("1");
+    let source = task_ref("2");
+    let tip = |name: &str| git(path, &["rev-parse", name]);
+    let target_before = tip(&target);
+    let index_before = tip(INDEX);
+    let locked_ref = match fault {
+        LockedWrite::Target => &target,
+        LockedWrite::Index => INDEX,
+    };
+    let lock = path.join(".git").join(format!("{locked_ref}.lock"));
+    let args = ["edit", "-t", "2", "-b", "link removed"];
+    let backlinks = || tsk_ok(path, &["prop", "get", "-t", "1", "referenced-by"]);
+    let indexed = || tsk_ok(path, &["prop", "find", "referenced-by", "[[tsk-2]]"]);
+    let all_tips = || {
+        git(
+            path,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/tsk",
+            ],
+        )
+    };
+
+    std::fs::write(&lock, b"fixture").unwrap();
+    assert_eq!(tsk(path, &args).0, 2);
+    assert_eq!(
+        tsk_ok(path, &["show", "-t", "2", "-R"]),
+        "source\n\nlink removed\n"
+    );
+    assert_eq!(
+        tsk_ok(path, &["prop", "find", "references", "[[tsk-1]]"]),
+        "tsk-3\tother\n"
+    );
+    let source_after = tip(&source);
+    let target_after = tip(&target);
+    assert_eq!(
+        target_after, target_before,
+        "neither ref can move if either lock fails"
+    );
+    assert_eq!(backlinks(), "[[tsk-2]]\n[[tsk-3]]\n");
+    assert_eq!(tip(INDEX), index_before);
+    assert_eq!(indexed(), "tsk-1\ttarget\n");
+    let partial = all_tips();
+    assert_eq!(tsk(path, &args).0, 2);
+    assert_eq!(all_tips(), partial);
+
+    // A retry must finish the target and its index, without committing the source twice.
+    std::fs::remove_file(lock).unwrap();
+    tsk_ok(path, &args);
+    assert_eq!(tip(&source), source_after);
+    assert_eq!(backlinks(), "[[tsk-3]]\n");
+    assert_eq!(indexed(), "");
+    assert_ne!(tip(&target), target_after);
+    assert_ne!(tip(INDEX), index_before);
+    let repaired = all_tips();
+    tsk_ok(path, &args);
+    assert_eq!(all_tips(), repaired);
+}
+
+#[test]
+fn retry_without_reverse_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_repo_with_commit(path);
+    tsk_ok(path, &["push", "target"]);
+    tsk_ok(path, &["push", "-b", "[[tsk-1]]", "--", "source"]);
+    let stable = tsk_ok(path, &["show", "-t", "2", "-i"]);
+    let pending = format!("refs/tsk-local/backlink-removals/{}", stable.trim());
+    let target = tsk_ok(path, &["show", "-t", "1", "-i"]);
+    let lock = path
+        .join(".git/refs/tsk/tasks")
+        .join(format!("{}.lock", target.trim()));
+    git(
+        path,
+        &["update-ref", "-d", "refs/tsk/properties/referenced-by"],
+    );
+    std::fs::write(&lock, b"fixture").unwrap();
+    let edit = ["edit", "-t", "2", "-b", "removed"];
+    assert_eq!(tsk(path, &edit).0, 2);
+    assert_eq!(
+        tsk_ok(path, &["prop", "get", "-t", "1", "referenced-by"]),
+        "[[tsk-2]]\n"
+    );
+    assert_eq!(
+        git(path, &["for-each-ref", "--format=%(refname)", &pending]).trim(),
+        pending
+    );
+    std::fs::remove_file(lock).unwrap();
+    // A rejected hook can undo a successful child retry. Its repair obligation must return too.
+    let hook = "pre/index/push";
+    let script = path.join("reject-after-repair");
+    std::fs::write(&script, "#!/bin/sh\nset -eu\n\"$TSK_BIN\" -C \"$TSK_ROOT/..\" --no-hooks edit -t 2 -b removed\necho 'fixture veto' >&2\nexit 1\n").unwrap();
+    tsk_ok(
+        path,
+        &["hook", "create", hook, "-f", script.to_str().unwrap()],
+    );
+    let tips = || git(path, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+    let partial = tips();
+    let (code, _, error) = tsk(path, &["push", "rejected"]);
+    assert_eq!(code, 2);
+    assert!(error.contains("fixture veto"));
+    assert_eq!(tips(), partial);
+    tsk_ok(path, &edit);
+    assert_ne!(tsk(path, &["prop", "get", "-t", "1", "referenced-by"]).0, 0);
+    assert_eq!(git(path, &["for-each-ref", &pending]), "");
+}
+
+#[test]
+fn failed_source_keeps_live_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_repo_with_commit(path);
+    tsk_ok(path, &["push", "target"]);
+    tsk_ok(path, &["push", "-b", "[[tsk-1]]", "--", "source"]);
+    let source = tsk_ok(path, &["show", "-t", "2", "-i"]);
+    let lock = path
+        .join(".git/refs/tsk/tasks")
+        .join(format!("{}.lock", source.trim()));
+    let tips = || {
+        git(
+            path,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/tsk",
+            ],
+        )
+    };
+    let original = tips();
+    std::fs::write(&lock, b"fixture").unwrap();
+    assert_eq!(tsk(path, &["edit", "-t", "2", "-b", "removed"]).0, 2);
+    assert_eq!(tips(), original);
+    let records = || {
+        git(
+            path,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/tsk-local/backlink-removals",
+            ],
+        )
+    };
+    assert!(!records().is_empty());
+    std::fs::remove_file(lock).unwrap();
+
+    // Cancel the edit instead of retrying it. A queued removal is not authority to unlink.
+    tsk_ok(path, &["edit", "-t", "2", "-b", "[[tsk-1]]"]);
+    assert_eq!(tips(), original);
+    assert_eq!(records(), "");
+}
+
+#[test]
+fn rejected_hook_drops_new_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_repo_with_commit(path);
+    tsk_ok(path, &["push", "target"]);
+    tsk_ok(path, &["push", "-b", "[[tsk-1]]", "--", "source"]);
+    let stable = tsk_ok(path, &["show", "-t", "1", "-i"]);
+    let script = path.join("reject-partial-edit");
+    std::fs::write(&script, format!("#!/bin/sh\nset -eu\nlock=\"$TSK_ROOT/refs/tsk/tasks/{}.lock\"\n: > \"$lock\"\ntrap 'rm -f \"$lock\"' EXIT\nif \"$TSK_BIN\" -C \"$TSK_ROOT/..\" --no-hooks edit -t 2 -b removed; then exit 1; fi\ngit -C \"$TSK_ROOT/..\" for-each-ref --format='%(refname)' refs/tsk-local > \"$TSK_ROOT/pre-record\"\nexit 1\n", stable.trim())).unwrap();
+    tsk_ok(
+        path,
+        &[
+            "hook",
+            "create",
+            "pre/index/push",
+            "-f",
+            script.to_str().unwrap(),
+        ],
+    );
+    let tips = || git(path, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+    let before = tips();
+    assert_eq!(tsk(path, &["push", "rejected"]).0, 2);
+    assert!(
+        std::fs::read_to_string(path.join(".git/pre-record"))
+            .unwrap()
+            .starts_with("refs/tsk-local/backlink-removals/")
+    );
+    assert_eq!(tips(), before);
+}
+
+#[test]
 fn edit_body_flag_replaces_body_without_editor() {
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());

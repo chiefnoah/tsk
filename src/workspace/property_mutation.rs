@@ -17,9 +17,8 @@ impl Workspace {
     }
 
     fn run_prop_hook(&self, ctx: PropContext) -> Result<()> {
-        let repo = self.repo()?;
         let spec = hooks::build_prop_spec(&self.git_dir, &ctx);
-        hooks::run(&repo, &self.path, self.hook_policy, &spec)
+        self.run_hook(spec)
     }
 
     // Apply the same mutation to the proposal and the task after pre-hook edits.

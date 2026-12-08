@@ -281,8 +281,7 @@ fn validate_prop_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Snapshot of all `refs/tsk/*` OIDs used to roll back partial mutations when a
-/// pre-operation hook fails after running child `tsk` commands.
+/// A pre-hook rollback restores both shared task data and its local repair obligations.
 pub struct RefSnapshot {
     refs: BTreeMap<String, Oid>,
 }
@@ -290,7 +289,10 @@ pub struct RefSnapshot {
 impl RefSnapshot {
     pub fn capture(repo: &Repository) -> Result<Self> {
         let mut refs = BTreeMap::new();
-        for r in repo.references_glob(TSK_REF_GLOB)? {
+        for r in repo
+            .references_glob(TSK_REF_GLOB)?
+            .chain(repo.references_glob(&format!("{}*", ref_store::BACKLINK_REPAIR_PREFIX))?)
+        {
             let r = r?;
             if let (Ok(name), Some(oid)) = (r.name(), r.target()) {
                 refs.insert(name.to_string(), oid);
@@ -301,7 +303,10 @@ impl RefSnapshot {
 
     pub fn restore(&self, repo: &Repository) -> Result<()> {
         let mut current = Vec::new();
-        for r in repo.references_glob(TSK_REF_GLOB)? {
+        for r in repo
+            .references_glob(TSK_REF_GLOB)?
+            .chain(repo.references_glob(&format!("{}*", ref_store::BACKLINK_REPAIR_PREFIX))?)
+        {
             let r = r?;
             if let Ok(name) = r.name() {
                 current.push(name.to_string());

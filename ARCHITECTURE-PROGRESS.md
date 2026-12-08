@@ -171,13 +171,13 @@ Compared with binaries built from `b8b10b1`:
   Prototype `4fd3a6f` reported a rollback conflict (exit 2) and moved zero refs on rejection.
   Retry advanced only the source from the independent writer's exact tip and the `stage` index. Repeat moved zero refs.
   The same result held across linked worktrees. See `docs/hook-rollback-conflict.md` on `experiment/tsk-118-hook-conflict`.
-  This unmerged policy covers independent participating CLI writers. It does not establish atomic saves, queue transfers, or protection against direct Git writes.
+  This policy covers independent participating CLI writers. It does not establish atomic saves, queue transfers, or protection against direct Git writes.
 - **tsk-119:** Decide which host commits remote browser users can read. The workspace query boundary preserves the existing access rules.
 - **tsk-120:** A two-clone pull lost a `prop find` result while the task retained its property. `clean` restored the result.
   Candidate `79bc38d` did not pass independent review. It kept empty index refs that ordinary writes delete. Decide how remote index deletion propagates before adopting a repair.
 - **tsk-130:** A closed output pipe can produce a panic. Specify silent success or a pipe-related exit status before changing the CLI output path.
 - **tsk-137:** For `before [[tsk-1]](https://example.org) after`, `fd0d8cd` stores no reference with color disabled and `[[tsk-1]]` with color forced. Choose one persistence rule before removing the compatibility check.
-- **tsk-151:** The save and cleanup prototypes now cover missing targets and rebound IDs. Before adoption, settle the boundary with concurrent writers (`tsk-118`). The audit branch still needs `clean` after some partial saves.
+- **tsk-151:** The integration candidate combines pending removal recovery, cleanup, and writer coordination with the audit branch's editor support.
   `b33cb09` checks both ref tips in the existing repository before publishing a backlink and its index entry.
   Against `4fd3a6f`, a stale removal now conflicts instead of overwriting another source's addition.
   Rejection moved zero refs after the other save. Retry updated the target and index and retired the removal record. Repeat moved zero refs.
@@ -186,6 +186,7 @@ Compared with binaries built from `b8b10b1`:
   On `b33cb09`, `clean` overwrote a successful edit made after its task scan. `85a1852` excludes cooperating writers until pending retirement finishes.
   Both overlap orders now report a clean conflict before the refused command changes refs, including across linked worktrees.
   A failed retirement kept the record. Retry removed only that record; another clean moved zero refs.
-  The prototype remains unmerged. Namespace rebinding and concurrent edits to the same source outside `clean` remain open.
+  The combined build serves LSP hover under the maintenance lock and refuses a competing edit before it changes any refs.
+  Namespace rebinding and concurrent edits to the same source outside `clean` remain open.
 - **tsk-154:** Define typed inputs and results for MCP tools and a migration path for clients that pass CLI arguments.
 - **tsk-161:** A repeated stored snapshot does not prove a loop. Decide whether a limit can reject finite hook-driven progress. `tsk-164` resolved nested relationship preservation independently.

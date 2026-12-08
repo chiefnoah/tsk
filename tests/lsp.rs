@@ -554,6 +554,56 @@ fn run_neovim(project: &Path, script: &str) {
 }
 
 #[test]
+fn hover_remains_available_during_clean() {
+    let project = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(project.path()).unwrap();
+    task(project.path(), &["push", "Original title"]);
+
+    // Hold the same exclusive lease as clean for the duration of both CLI calls.
+    let lease = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(repo.commondir().join("tsk/clean-writers"))
+        .unwrap();
+    lease.lock().unwrap();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_tsk"))
+        .arg("-C")
+        .arg(project.path())
+        .args(["edit", "-t", "1", "-b", "blocked"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("clean conflict"));
+
+    let uri = "untitled:reader.tsk";
+    let replies = exchange(
+        project.path(),
+        Some(project.path()),
+        vec![
+            request(0, "initialize", json!({"capabilities":{}})),
+            notification("initialized", json!({})),
+            notification(
+                "textDocument/didOpen",
+                json!({"textDocument":{
+                    "uri":uri, "version":1, "languageId":"tsk", "text":"[[tsk-1]]"
+                }}),
+            ),
+            request(
+                1,
+                "textDocument/hover",
+                json!({"textDocument":{"uri":uri},"position":{"line":0,"character":4}}),
+            ),
+            request(2, "shutdown", Value::Null),
+            notification("exit", Value::Null),
+        ],
+    );
+    assert_eq!(
+        replies[1]["result"]["contents"]["value"],
+        "Original title\nStatus: open"
+    );
+}
+
+#[test]
 fn explicit_root_is_read_only() {
     let empty = tempfile::tempdir().unwrap();
     let repo = git2::Repository::init(empty.path()).unwrap();

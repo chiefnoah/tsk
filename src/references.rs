@@ -1,8 +1,9 @@
+use crate::backlinks::{self, Change};
 use crate::errors::Result;
 use crate::id::Id;
 use crate::markup;
 use crate::namespace;
-use crate::object::{self, StableId, Task};
+use crate::object::{StableId, Task};
 use crate::properties;
 use crate::task;
 use crate::task_link::Target;
@@ -148,27 +149,12 @@ pub fn sync_referenced_by(
         if &target_stable == source_stable {
             continue;
         }
-        let Some(mut target) = object::read(repo, &target_stable)? else {
-            continue;
-        };
-        let mut backlinks: BTreeSet<String> = target
-            .properties
-            .get(properties::REFERENCED_BY_KEY)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        if new_refs.contains(&target_ref) {
-            backlinks.insert(source_ref.to_string());
+        let change = if new_refs.contains(&target_ref) {
+            Change::Add
         } else {
-            backlinks.remove(source_ref);
-        }
-        set_calculated_property(
-            &mut target.properties,
-            properties::REFERENCED_BY_KEY,
-            backlinks,
-        );
-        properties::update_task(repo, &target_stable, &target, "update-backlinks")?;
+            Change::Remove
+        };
+        backlinks::apply(repo, &target_stable, source_ref, change)?;
     }
     Ok(())
 }

@@ -7,7 +7,7 @@ use crate::properties::CLOSED_ON_KEY;
 use crate::task_link::{self, Target};
 use crate::workspace::commit::{CommitLookup, FileChange, LineKind};
 use crate::workspace::task_page::TaskReader;
-use crate::workspace::{LogCommit, Workspace};
+use crate::workspace::{Access, LogCommit, Workspace};
 use clap::{Args, Parser};
 use pulldown_cmark::{CowStr, Event, Options, Parser as MarkdownParser, html};
 use std::collections::BTreeSet;
@@ -41,7 +41,7 @@ struct ServeCli {
 pub fn run() -> Result<()> {
     let cli = ServeCli::parse();
     let dir = cli.dir.unwrap_or(std::env::current_dir()?);
-    serve(Workspace::from_path(dir)?, cli.args)
+    serve(Workspace::from_path(dir, Access::Read)?, cli.args)
 }
 
 pub fn serve(ws: Workspace, args: ServeArgs) -> Result<()> {
@@ -1095,7 +1095,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         run_git_init(dir.path());
         Workspace::init(dir.path().to_path_buf()).unwrap();
-        let ws = Workspace::from_path(dir.path().to_path_buf()).unwrap();
+        let ws = Workspace::from_path(dir.path().to_path_buf(), Access::Write).unwrap();
         (dir, ws)
     }
 
@@ -1198,6 +1198,7 @@ mod tests {
             dir.path().to_path_buf(),
             Some("selected".into()),
             crate::hooks::HookPolicy::Run,
+            Access::Write,
         )
         .unwrap();
 
