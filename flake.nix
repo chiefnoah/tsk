@@ -53,7 +53,6 @@
               rustPackages.clippy
               plan9port
               pandoc
-              codeberg-cli
             ]
             ++ pre-commit-check.enabledPackages;
             inherit (pre-commit-check) shellHook;
