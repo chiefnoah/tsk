@@ -181,6 +181,8 @@ Compared with binaries built from `b8b10b1`:
   `b33cb09` checks both ref tips in the existing repository before publishing a backlink and its index entry.
   Against `4fd3a6f`, a stale removal now conflicts instead of overwriting another source's addition.
   Rejection moved zero refs after the other save. Retry updated the target and index and retired the removal record. Repeat moved zero refs.
-  Tests also repaired either partial publication state. This unmerged prototype does not establish atomic visibility or concurrent `clean` safety.
+  **Accepted visibility contract:** keep separate task and index refs. Readers can see one update before the other during publication.
+  If a removal stops between ref updates, its pending record must survive until retry repairs the pair. Tests covered either partial state.
+  The prototype remains unmerged. Concurrent `clean`, namespace rebinding, and same-source edits remain open.
 - **tsk-154:** Define typed inputs and results for MCP tools and a migration path for clients that pass CLI arguments.
 - **tsk-161:** A repeated stored snapshot does not prove a loop. Decide whether a limit can reject finite hook-driven progress. `tsk-164` resolved nested relationship preservation independently.
