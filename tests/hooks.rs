@@ -89,6 +89,122 @@ fn checked_tsk(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
 }
 
 #[test]
+fn clean_refuses_active_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    init_git_repo(dir);
+    for args in [
+        &["commit", "--allow-empty", "-qm", "fixture"][..],
+        &["worktree", "add", "--detach", "-q", "peer"],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    checked_tsk(dir, &["push", "target"], None);
+    checked_tsk(dir, &["push", "-b", "[[tsk-1]]", "--", "source"], None);
+    checked_tsk(dir, &["push", "unrelated"], None);
+    let stable = |id| {
+        String::from_utf8(checked_tsk(dir, &["show", "-t", id, "-i"], None).stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let record = format!("refs/tsk-local/backlink-removals/{}", stable("2"));
+    let target = format!("refs/tsk/tasks/{}", stable("1"));
+    let lock = dir.join(".git").join(format!("{target}.lock"));
+    std::fs::write(&lock, "").unwrap();
+    assert_eq!(
+        run_tsk(dir, &["edit", "-t", "2", "-b", "removed"], None)
+            .status
+            .code(),
+        Some(2)
+    );
+    std::fs::remove_file(lock).unwrap();
+    let pre = r#"#!/bin/sh
+set -eu
+"$TSK_BIN" --no-hooks prop set -t 3 tag touched
+cd "$TSK_ROOT/.."
+git for-each-ref --format='%(refname) %(objectname)' > "$TSK_ROOT/before-clean"
+unset TSK_ROLLBACK_FAMILY
+rc=0
+"$TSK_BIN" -C peer clean 2>"$TSK_ROOT/clean-error" || rc=$?
+echo "$rc" > "$TSK_ROOT/clean-exit"
+git for-each-ref --format='%(refname) %(objectname)' > "$TSK_ROOT/after-clean"
+exit 7
+"#;
+    checked_tsk(
+        dir,
+        &["hook", "create", "pre/prop/stage", "-f", "-"],
+        Some(pre),
+    );
+    let repo = git2::Repository::open(dir).unwrap();
+    let pending_tip = repo.refname_to_id(&record).unwrap();
+    let before = task_ref_tips(&repo);
+    let output = run_tsk(dir, &["prop", "set", "-t", "3", "stage", "ready"], None);
+    let read = |name| std::fs::read_to_string(repo.path().join(name)).unwrap();
+    assert_eq!(read("clean-exit"), "2\n");
+    assert!(read("clean-error").contains("clean conflict"));
+    assert_eq!(read("after-clean"), read("before-clean"));
+    assert_eq!(output.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("exit 7") && !err.contains("rollback conflict"),
+        "{err}"
+    );
+    assert_eq!(
+        task_ref_tips(&repo),
+        before,
+        "child write did not roll back"
+    );
+    assert_eq!(repo.refname_to_id(&record).unwrap(), pending_tip);
+
+    // Fail retirement after the shared rebuild. A later writer must be able to enter.
+    let retirement_lock = repo.path().join(format!("{record}.lock"));
+    std::fs::write(&retirement_lock, "").unwrap();
+    assert_eq!(
+        run_tsk(&dir.join("peer"), &["clean"], None).status.code(),
+        Some(2)
+    );
+    assert_eq!(repo.refname_to_id(&record).unwrap(), pending_tip);
+    std::fs::remove_file(retirement_lock).unwrap();
+    checked_tsk(
+        dir,
+        &[
+            "--no-hooks",
+            "prop",
+            "set",
+            "-t",
+            "3",
+            "note",
+            "after failure",
+        ],
+        None,
+    );
+    let before_retire = task_ref_tips(&repo);
+    checked_tsk(&dir.join("peer"), &["clean"], None);
+    assert_eq!(
+        task_ref_tips(&repo),
+        before_retire,
+        "retry changed rebuilt shared refs"
+    );
+    assert!(repo.find_reference(&record).is_err());
+    assert!(
+        repo.find_reference("refs/tsk/properties/referenced-by")
+            .is_err()
+    );
+    let repaired = task_ref_tips(&repo);
+    assert_ne!(repaired[&target], before[&target]);
+    checked_tsk(dir, &["clean"], None);
+    assert_eq!(task_ref_tips(&repo), repaired);
+}
+
+#[test]
 fn queued_content_and_pre_hook() {
     // Each CLI process owns its script writes and execs, outside multithreaded libtest.
     for op in ["push", "append"] {

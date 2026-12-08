@@ -38,6 +38,9 @@ merge and leaves the local task ref unchanged. Incompatible property edits are
 resolved last-one-wins by the task commit timestamps, and the merge commit
 message records each property conflict and the side that won.
 
+`tsk clean` repairs calculated properties and prunes stale task metadata across the local repository.
+If it overlaps another `tsk` writer or clean, the later command exits `2` with a clean conflict.
+Retry that command after the first one finishes. Read-only commands remain available during the rebuild.
 
 Installation
 ------------

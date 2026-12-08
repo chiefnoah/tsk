@@ -119,7 +119,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Tor => open()?.tor(),
         Commands::Prioritize { task_id } => commands::command_prioritize(&open()?, task_id),
         Commands::Deprioritize { task_id } => commands::command_deprioritize(&open()?, task_id),
-        Commands::Clean => commands::clean(&open()?),
+        Commands::Clean => commands::clean(dir),
         Commands::Export {
             ids,
             r#where,

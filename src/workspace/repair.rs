@@ -8,6 +8,9 @@ use crate::{namespace, properties, queue, references};
 use git2::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+mod overlap;
+
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct CleanReport {
     pub queue_entries_pruned: usize,
@@ -183,6 +186,8 @@ pub(super) fn clean(repo: &Repository, active_namespace: &str) -> Result<CleanRe
         tasks.insert(stable, task);
     }
 
+    #[cfg(test)]
+    overlap::after_scan();
     for (stable, mut task) in tasks {
         references::set_calculated_property(
             &mut task.properties,

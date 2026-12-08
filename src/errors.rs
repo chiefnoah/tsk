@@ -20,6 +20,8 @@ pub enum Error {
     Parse(String),
     #[error("rollback conflict: another writer overlapped; retained current refs")]
     RollbackConflict,
+    #[error("clean conflict: repository busy; retry after the current write or clean finishes")]
+    CleanConflict,
     #[error("{hook}; {rollback}")]
     HookRollback {
         hook: Box<Error>,

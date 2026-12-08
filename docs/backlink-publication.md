@@ -26,8 +26,24 @@ Another retry moves zero refs. Separate tests change only the index, only the ta
 Run `cargo test --locked --lib backlinks::tests` and `cargo test --locked --test multi_user retry_`.
 The unit tests interleave independent workspace saves at the publication boundary. Production builds contain no test barrier.
 
+## Concurrent clean
+
+`tsk clean` takes an exclusive maintenance lock in the common Git directory before it scans task refs.
+It holds the lock through the rebuild and retirement of pending removals. Ordinary writers take that lock in shared mode before rollback admission.
+If a writer is active, `clean` exits 2 before it changes any ref. A refused clean does not revoke a parent's hook rollback.
+During `clean`, another clean or a writer also exits 2. Readers can still inspect the repository.
+After a conflict, retry the refused command once the active operation finishes.
+
+On `b33cb09`, a save after the task scan returned success. The subsequent rebuild overwrote that save from the stale scan.
+The regression test uses a pending removal from A and a new link from B to the same target.
+The new build refuses B, repairs the target and index, and retires only the completed removal.
+B's retry adds its link. A second clean moves no refs.
+
+Run `cargo test --lib save_during_clean` and `cargo test --test hooks clean_refuses_active_writer`.
+
 ## Limits
 
 The Git transaction does not provide atomic visibility across refs. A reader can observe one update before the other.
 Tests construct both partial states and verify that retry repairs only the missing side before retiring the record.
-They do not simulate power loss. Concurrent namespace rebindings, `clean`, and arbitrary edits to the same source are separate contracts.
+They do not simulate power loss. Direct Git writes, incoming pushes, and older binaries can bypass the writer lock.
+Concurrent namespace rebindings and arbitrary edits to the same source outside `clean` remain separate contracts.

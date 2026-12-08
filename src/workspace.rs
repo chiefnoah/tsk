@@ -550,6 +550,14 @@ impl Workspace {
         ))
     }
 
+    pub(crate) fn clean_at(path: PathBuf) -> Result<CleanReport> {
+        // A clean takes its own exclusive lease, without first joining a rollback family.
+        let ws = Self::from_path(path, Access::Read)?;
+        let repo = ws.repo()?;
+        let _exclusive = Writer::reserve_clean(&repo.commondir().join(STATE_DIR))?;
+        ws.clean()
+    }
+
     /// Repair calculated state from canonical task data.
     ///
     /// Task bodies own `references` / `referenced-by`; the protected `status`
@@ -557,7 +565,7 @@ impl Workspace {
     /// overwritten when they disagree, because they are informational caches.
     /// Status is only inferred from queue membership for legacy tasks that do
     /// not yet have an open/done status value.
-    pub fn clean(&self) -> Result<CleanReport> {
+    fn clean(&self) -> Result<CleanReport> {
         let repo = self.repo()?;
         let active_namespace = self.namespace()?;
         repair::clean(&repo, &active_namespace)

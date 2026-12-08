@@ -9,11 +9,41 @@ use uuid::Uuid;
 pub(crate) const FAMILY_ENV: &str = "TSK_ROLLBACK_FAMILY";
 const GATE: &str = "rollback-gate";
 const ACTIVE: &str = "rollback-writers";
+const CLEAN_LOCK: &str = "clean-writers";
+
+enum LeaseMode {
+    Shared,
+    Exclusive,
+}
+
+/// Independent of rollback admission. A failed clean must not change rollback ownership.
+pub(crate) struct CleanLease(File);
+
+impl CleanLease {
+    fn acquire(dir: &Path, mode: LeaseMode) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let file = open(&dir.join(CLEAN_LOCK))?;
+        match mode {
+            LeaseMode::Shared => file.try_lock_shared(),
+            LeaseMode::Exclusive => file.try_lock(),
+        }
+        .map_err(busy)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for CleanLease {
+    fn drop(&mut self) {
+        // Release now even if a concurrent fork still holds the descriptor before exec.
+        let _ = self.0.unlock();
+    }
+}
 
 pub(crate) struct Writer {
     gate: PathBuf,
     family: Option<String>,
     _active: File,
+    _maintenance: CleanLease,
 }
 
 fn open(path: &Path) -> Result<File> {
@@ -38,12 +68,16 @@ fn owner(file: &mut File) -> Result<String> {
 }
 
 impl Writer {
+    pub(crate) fn reserve_clean(dir: &Path) -> Result<CleanLease> {
+        CleanLease::acquire(dir, LeaseMode::Exclusive)
+    }
+
     pub(crate) fn enter(dir: &Path) -> Result<Self> {
         Self::join(dir, std::env::var(FAMILY_ENV).ok().as_deref())
     }
 
     fn join(dir: &Path, inherited: Option<&str>) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        let maintenance = CleanLease::acquire(dir, LeaseMode::Shared)?;
         let gate = dir.join(GATE);
         let mut admission = locked(&gate)?;
         let active = open(&dir.join(ACTIVE))?;
@@ -72,6 +106,7 @@ impl Writer {
             gate,
             family,
             _active: active,
+            _maintenance: maintenance,
         })
     }
 
@@ -89,9 +124,35 @@ impl Writer {
     }
 }
 
+fn busy(e: TryLockError) -> Error {
+    match e {
+        TryLockError::WouldBlock => Error::CleanConflict,
+        TryLockError::Error(e) => e.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_does_not_wait_on_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
+        let w = Writer::join(&dir, None).unwrap();
+        w.rollback(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(matches!(
+                    Writer::reserve_clean(&dir),
+                    Err(Error::CleanConflict)
+                ));
+            });
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn exclusion_lasts_until_all_writers_leave() {

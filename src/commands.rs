@@ -13,8 +13,8 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, Stdio, exit};
 
-pub(crate) fn clean(ws: &Workspace) -> Result<()> {
-    let report = ws.clean()?;
+pub(crate) fn clean(path: std::path::PathBuf) -> Result<()> {
+    let report = Workspace::clean_at(path)?;
     println!(
         "clean: repaired {} task(s), pruned {} queue entries, {} empty queues, \
          {} orphan property entries, {} ghost namespace bindings",
