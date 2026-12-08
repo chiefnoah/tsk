@@ -183,6 +183,9 @@ Compared with binaries built from `b8b10b1`:
   Rejection moved zero refs after the other save. Retry updated the target and index and retired the removal record. Repeat moved zero refs.
   **Accepted visibility contract:** keep separate task and index refs. Readers can see one update before the other during publication.
   If a removal stops between ref updates, its pending record must survive until retry repairs the pair. Tests covered either partial state.
-  The prototype remains unmerged. Concurrent `clean`, namespace rebinding, and same-source edits remain open.
+  On `b33cb09`, `clean` overwrote a successful edit made after its task scan. `85a1852` excludes cooperating writers until pending retirement finishes.
+  Both overlap orders now report a clean conflict before the refused command changes refs, including across linked worktrees.
+  A failed retirement kept the record. Retry removed only that record; another clean moved zero refs.
+  The prototype remains unmerged. Namespace rebinding and concurrent edits to the same source outside `clean` remain open.
 - **tsk-154:** Define typed inputs and results for MCP tools and a migration path for clients that pass CLI arguments.
 - **tsk-161:** A repeated stored snapshot does not prove a loop. Decide whether a limit can reject finite hook-driven progress. `tsk-164` resolved nested relationship preservation independently.
