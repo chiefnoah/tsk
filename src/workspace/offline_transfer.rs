@@ -1,6 +1,6 @@
 //! Transfer task histories by mbox and optionally bind them in the recipient namespace.
 
-use super::{ImportOutcome, TaskIdentifier, Workspace};
+use super::{ImportOutcome, ImportedCommits, TaskIdentifier, Workspace};
 use crate::errors::Result;
 use crate::{namespace, patch};
 
@@ -41,7 +41,7 @@ impl Workspace {
             };
             out.push(ImportOutcome {
                 stable: res.stable,
-                commits_imported: res.commits_imported.0,
+                commits_imported: ImportedCommits(res.commits_imported.0),
                 bound_human,
             });
         }

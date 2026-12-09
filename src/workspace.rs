@@ -29,7 +29,7 @@ pub use repair::CleanReport;
 pub(crate) use text_cache::TextCache;
 
 use crate::errors::{Error, Result};
-use crate::hooks::{self, HookPhase, HookPolicy, IndexContext, IndexOp, RefSnapshot};
+use crate::hooks::{self, HookPhase, HookPolicy, IndexContext, IndexOp, IndexTarget, RefSnapshot};
 use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
 use crate::writer::{FAMILY_ENV, Writer};
@@ -45,10 +45,19 @@ pub enum QueueEnd {
     Bottom,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImportedCommits(pub usize);
+
+impl Display for ImportedCommits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 #[derive(Debug)]
 pub struct ImportOutcome {
     pub stable: StableId,
-    pub commits_imported: usize,
+    pub commits_imported: ImportedCommits,
     pub bound_human: Option<u32>,
 }
 
@@ -61,11 +70,14 @@ pub const DEFAULT_REMOTE: &str = "origin";
 /// working tree). Each clone gets its own active namespace + queue.
 const STATE_DIR: &str = "tsk";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueueOffset(pub u32);
+
 #[derive(Clone)]
 pub enum TaskIdentifier {
     Id(Id),
     /// Index into the active queue's stack (0 = top).
-    Relative(u32),
+    Relative(QueueOffset),
 }
 
 impl From<Id> for TaskIdentifier {
@@ -91,21 +103,33 @@ pub struct InboxItem {
 }
 
 /// A browser row retains the stable ID even when the task ref is missing.
+pub(crate) struct TaskPreviewHead {
+    pub title: String,
+    pub commit: String,
+}
+
 pub(crate) struct TaskPreview {
     pub stable: StableId,
-    pub title: Option<String>,
-    pub commit: Option<String>,
+    pub head: Option<TaskPreviewHead>,
 }
 
 impl TaskPreview {
     fn read(repo: &Repository, stable: StableId) -> Result<Self> {
-        let title = object::read_title(repo, &stable)?;
-        let commit = object::commit_tip(repo, &stable).map(|oid| oid.to_string());
-        Ok(Self {
-            stable,
-            title,
-            commit,
-        })
+        let head = object::read_title(repo, &stable)?.and_then(|title| {
+            object::commit_tip(repo, &stable).map(|oid| TaskPreviewHead {
+                title,
+                commit: oid.to_string(),
+            })
+        });
+        Ok(Self { stable, head })
+    }
+
+    pub(crate) fn title(&self) -> Option<&str> {
+        self.head.as_ref().map(|head| head.title.as_str())
+    }
+
+    pub(crate) fn commit(&self) -> Option<&str> {
+        self.head.as_ref().map(|head| head.commit.as_str())
     }
 }
 
@@ -156,10 +180,13 @@ impl Display for Task {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct UnixTimestamp(pub i64);
+
 /// One commit on a tsk ref's history.
 pub struct LogCommit {
     pub oid: String,
-    pub timestamp: i64,
+    pub timestamp: UnixTimestamp,
     pub author: String,
     pub summary: String,
 }
@@ -168,6 +195,11 @@ pub struct LogCommit {
 pub(crate) enum Access {
     Read,
     Write,
+}
+
+enum WriteAccess {
+    ReadOnly,
+    Locked(Writer),
 }
 
 pub struct Workspace {
@@ -180,7 +212,7 @@ pub struct Workspace {
     dir: PathBuf,
     queue_override: Option<String>,
     hook_policy: HookPolicy,
-    writer: Option<Writer>,
+    writer: WriteAccess,
 }
 
 impl Workspace {
@@ -220,7 +252,8 @@ impl Workspace {
             Self::init(ws.dir.clone())?;
         }
         if let Access::Write = access {
-            ws.writer = Some(Writer::enter(&ws.repo()?.commondir().join(STATE_DIR))?);
+            ws.writer =
+                WriteAccess::Locked(Writer::enter(&ws.repo()?.commondir().join(STATE_DIR))?);
         }
         ws.queue_override = queue_override;
         ws.hook_policy = hook_policy;
@@ -236,7 +269,7 @@ impl Workspace {
             dir: path,
             queue_override: None,
             hook_policy: HookPolicy::Skip,
-            writer: None,
+            writer: WriteAccess::ReadOnly,
         })
     }
 
@@ -328,13 +361,14 @@ impl Workspace {
     fn resolve(&self, identifier: TaskIdentifier) -> Result<(Id, StableId)> {
         match identifier {
             TaskIdentifier::Id(id) => {
-                let stable = namespace::lookup(&self.repo()?, &self.namespace()?, id.0)?
-                    .ok_or_else(|| Error::Parse(format!("Task {id} not found in namespace")))?;
+                let stable =
+                    namespace::lookup(&self.repo()?, &self.namespace()?, namespace::HumanId(id.0))?
+                        .ok_or_else(|| Error::Parse(format!("Task {id} not found in namespace")))?;
                 Ok((id, stable))
             }
             TaskIdentifier::Relative(r) => {
                 let stack = self.read_stack()?;
-                let entry = stack.into_iter().nth(r as usize).ok_or(Error::NoTasks)?;
+                let entry = stack.into_iter().nth(r.0 as usize).ok_or(Error::NoTasks)?;
                 Ok((entry.id, entry.stable))
             }
         }
@@ -368,30 +402,50 @@ impl Workspace {
     pub fn task_in_namespace(&self, name: &str, id: Id) -> Result<Task> {
         namespace::validate_name(name)?;
         let repo = self.repo()?;
-        let stable = namespace::lookup(&repo, name, id.0)?
+        let stable = namespace::lookup(&repo, name, namespace::HumanId(id.0))?
             .ok_or_else(|| Error::Parse(format!("Task {name}/{id} not found in namespace")))?;
         let obj = Self::read_task_obj(&repo, &stable)?;
         Ok(Self::make_task(id, stable, obj))
     }
 
     fn with_pre_rollback<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let writer = self
-            .writer
-            .as_ref()
-            .ok_or_else(|| Error::Parse("pre-hook requires write access".into()))?;
+        let WriteAccess::Locked(writer) = &self.writer else {
+            return Err(Error::Parse("pre-hook requires write access".into()));
+        };
         let repo = self.repo()?;
         let snapshot = RefSnapshot::capture(&repo)?;
-        match f() {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if let Err(rollback) = writer.rollback(|| snapshot.restore(&repo)) {
-                    return Err(Error::HookRollback {
-                        hook: Box::new(err),
-                        rollback: Box::new(rollback),
-                    });
-                }
-                Err(err)
-            }
+        let err = match f() {
+            Ok(val) => return Ok(val),
+            Err(err) => err,
+        };
+        if let Err(rollback) = writer.rollback(|| snapshot.restore(&repo)) {
+            return Err(Error::HookRollback {
+                hook: Box::new(err),
+                rollback: Box::new(rollback),
+            });
+        }
+        Err(err)
+    }
+
+    pub(super) fn run_task_index_hook(
+        &self,
+        phase: HookPhase,
+        op: IndexOp,
+        queue: String,
+        namespace: String,
+        target: IndexTarget,
+    ) -> Result<()> {
+        let ctx = IndexContext {
+            phase,
+            op,
+            queue,
+            namespace,
+            target: Some(target),
+            stdin: String::new(),
+        };
+        match phase {
+            HookPhase::Pre => self.with_pre_rollback(|| self.run_index_hook(ctx)),
+            HookPhase::Post => self.run_index_hook(ctx),
         }
     }
 
@@ -401,7 +455,7 @@ impl Workspace {
     }
 
     fn run_hook(&self, mut spec: hooks::HookSpec) -> Result<()> {
-        if let Some(writer) = &self.writer {
+        if let WriteAccess::Locked(writer) = &self.writer {
             spec.env.insert(FAMILY_ENV.into(), writer.family().into());
         }
         hooks::run(&self.repo()?, &self.path, self.hook_policy, &spec)
@@ -447,21 +501,9 @@ impl Workspace {
         let Some(target) = r.target() else {
             return Ok(Vec::new());
         };
-        let mut out = Vec::new();
-        let mut current = repo.find_commit(target).ok();
-        while let Some(c) = current {
-            out.push(LogCommit {
-                oid: c.id().to_string(),
-                timestamp: c.time().seconds(),
-                author: format!(
-                    "{} <{}>",
-                    c.author().name().unwrap_or(""),
-                    c.author().email().unwrap_or("")
-                ),
-                summary: c.summary().ok().flatten().unwrap_or("").to_string(),
-            });
-            current = c.parent(0).ok();
-        }
+        let out = std::iter::successors(repo.find_commit(target).ok(), |c| c.parent(0).ok())
+            .map(|c| log_commit(&c))
+            .collect();
         Ok(out)
     }
 
@@ -518,32 +560,36 @@ impl Workspace {
         let initial = self.task(TaskIdentifier::Id(id))?;
         let queue_name = self.queue()?;
         let active_ns = self.namespace()?;
-        self.with_pre_rollback(|| {
-            self.run_index_hook(IndexContext {
-                phase: HookPhase::Pre,
-                op: IndexOp::Abandon,
-                queue: queue_name.clone(),
-                namespace: active_ns.clone(),
+        self.run_task_index_hook(
+            HookPhase::Pre,
+            IndexOp::Abandon,
+            queue_name.clone(),
+            active_ns.clone(),
+            IndexTarget {
                 task_id: Some(id.to_string()),
-                stable_id: Some(stable.clone()),
-                title: Some(initial.title.clone()),
-                stdin: String::new(),
-            })
-        })?;
-        let msg = self.queue_task_message("abandon", id, &stable)?;
-        queue::remove(&self.repo()?, &queue_name, &stable, &msg)?;
-        let reloaded = self.task(TaskIdentifier::Id(id))?;
-        self.run_index_hook(IndexContext {
-            phase: HookPhase::Post,
-            op: IndexOp::Abandon,
-            queue: queue_name,
-            namespace: active_ns,
-            task_id: Some(id.to_string()),
-            stable_id: Some(stable),
-            title: Some(reloaded.title),
-            stdin: String::new(),
-        })?;
+                stable_id: stable.clone(),
+                title: initial.title,
+            },
+        )?;
+        let title = self.abandon_from_queue(id, &stable, &queue_name)?;
+        self.run_task_index_hook(
+            HookPhase::Post,
+            IndexOp::Abandon,
+            queue_name,
+            active_ns,
+            IndexTarget {
+                task_id: Some(id.to_string()),
+                stable_id: stable,
+                title,
+            },
+        )?;
         Ok(id)
+    }
+
+    fn abandon_from_queue(&self, id: Id, stable: &StableId, queue_name: &str) -> Result<String> {
+        let msg = self.queue_task_message("abandon", id, stable)?;
+        queue::remove(&self.repo()?, queue_name, stable, &msg)?;
+        Ok(self.task(TaskIdentifier::Id(id))?.title)
     }
 
     fn queue_task_message(&self, action: &str, id: Id, stable: &StableId) -> Result<String> {
@@ -596,29 +642,62 @@ impl Workspace {
     /// index. Only allowed if the source queue's `can_pull` is true.
     pub fn pull_from_queue(&self, source_queue: &str, identifier: TaskIdentifier) -> Result<Id> {
         let cur = self.queue()?;
-        if source_queue == cur {
-            return Err(Error::Parse("Source queue equals active queue".into()));
-        }
         let repo = self.repo()?;
-        let src = queue::read(&repo, source_queue)?;
-        if !src.can_pull {
-            return Err(Error::Parse(format!(
-                "Queue '{source_queue}' has can-pull=false; refusing"
-            )));
-        }
+        let src = read_pullable_queue(&repo, source_queue, &cur)?;
         let (id, stable) = self.resolve(identifier)?;
         if !src.index.iter().any(|s| s == &stable) {
             return Err(Error::Parse(format!(
                 "Task not present in queue '{source_queue}'"
             )));
         }
+        self.transfer_pulled_task(&repo, source_queue, &cur, id, stable)
+    }
+
+    fn transfer_pulled_task(
+        &self,
+        repo: &Repository,
+        source_queue: &str,
+        active_queue: &str,
+        id: Id,
+        stable: StableId,
+    ) -> Result<Id> {
         let pulled_out_msg = self.queue_task_message("pulled-out", id, &stable)?;
-        queue::remove(&repo, source_queue, &stable, &pulled_out_msg)?;
+        queue::remove(repo, source_queue, &stable, &pulled_out_msg)?;
         let pull_msg = self.queue_task_message("pull", id, &stable)?;
-        queue::push_top(&repo, &cur, stable.clone(), &pull_msg)?;
-        let human = namespace::ensure_bound(&repo, &self.namespace()?, stable, "pull-bind")?;
+        queue::push_top(repo, active_queue, stable.clone(), &pull_msg)?;
+        let human = namespace::ensure_bound(repo, &self.namespace()?, stable, "pull-bind")?;
         Ok(Id(human))
     }
+}
+
+fn log_commit(c: &git2::Commit<'_>) -> LogCommit {
+    LogCommit {
+        oid: c.id().to_string(),
+        timestamp: UnixTimestamp(c.time().seconds()),
+        author: format!(
+            "{} <{}>",
+            c.author().name().unwrap_or(""),
+            c.author().email().unwrap_or("")
+        ),
+        summary: c.summary().ok().flatten().unwrap_or("").to_string(),
+    }
+}
+
+fn read_pullable_queue(
+    repo: &Repository,
+    source_queue: &str,
+    active_queue: &str,
+) -> Result<queue::Queue> {
+    if source_queue == active_queue {
+        return Err(Error::Parse("Source queue equals active queue".into()));
+    }
+    let src = queue::read(repo, source_queue)?;
+    if !src.can_pull {
+        return Err(Error::Parse(format!(
+            "Queue '{source_queue}' has can-pull=false; refusing"
+        )));
+    }
+    Ok(src)
 }
 
 /// `stable → human` reverse of a namespace mapping for O(log n) visibility checks.
@@ -641,6 +720,7 @@ mod test {
     mod pending_clean;
     use super::*;
     use crate::properties::{STATUS_DONE, STATUS_KEY, STATUS_OPEN};
+    use crate::workspace::repair::RepairCount;
 
     fn run_git_init(p: &std::path::Path) {
         let s = std::process::Command::new("git")
@@ -691,6 +771,13 @@ mod test {
         });
     }
 
+    fn set_task_content(ws: &Workspace, stable: &StableId, content: &str, message: &str) {
+        let repo = ws.repo().unwrap();
+        let mut obj = object::read(&repo, stable).unwrap().unwrap();
+        obj.content = content.into();
+        object::update(&repo, stable, &obj, message).unwrap();
+    }
+
     #[test]
     fn scoped_transfer_refs() {
         let (_dir, ws) = fresh_workspace();
@@ -710,19 +797,23 @@ mod test {
             "refs/tsk/properties/status".to_string(),
             "refs/tsk/properties/zeta".to_string(),
         ];
-        let mut assigned = vec!["refs/tsk/queues/target".to_string(), task.stable.refname()];
-        assigned.extend(property_refs.clone());
+        let assigned: Vec<_> = ["refs/tsk/queues/target".to_string(), task.stable.refname()]
+            .into_iter()
+            .chain(property_refs.iter().cloned())
+            .collect();
         assert_eq!(
             ws.refs_for_assign_out("target", &task.stable).unwrap(),
             assigned
         );
 
-        let mut accepted = vec![
+        let accepted: Vec<_> = [
             "refs/tsk/queues/source".to_string(),
             "refs/tsk/namespaces/reviewer".to_string(),
             task.stable.refname(),
-        ];
-        accepted.extend(property_refs);
+        ]
+        .into_iter()
+        .chain(property_refs)
+        .collect();
         assert_eq!(
             ws.refs_for_accept_unassigned(&task.stable).unwrap(),
             accepted
@@ -1031,15 +1122,20 @@ mod test {
     fn reused_child_resolves_grandchild() {
         let (_dir, ws) = fresh_workspace();
         let child = ws.new_task("child".into(), String::new()).unwrap();
-        let mut parent = ws.new_task("parent".into(), String::new()).unwrap();
+        let parent = ws.new_task("parent".into(), String::new()).unwrap();
 
         // Model a stored child whose birth ID predates its current, unexpanded text.
-        let repo = ws.repo().unwrap();
-        let mut obj = Workspace::read_task_obj(&repo, &child.stable).unwrap();
-        obj.content = "renamed\r\n\r\n[> leaf <] and [>   <]".into();
-        object::update(&repo, &child.stable, &obj, "interrupted edit").unwrap();
+        set_task_content(
+            &ws,
+            &child.stable,
+            "renamed\r\n\r\n[> leaf <] and [>   <]",
+            "interrupted edit",
+        );
 
-        parent.body = "[> child <]".into();
+        let parent = Task {
+            body: "[> child <]".into(),
+            ..parent
+        };
         let outcome = ws.save_task_with_outcome(&parent).unwrap();
         assert_eq!(
             outcome.created_dependencies,
@@ -1084,8 +1180,8 @@ mod test {
         );
 
         let report = ws.clean().unwrap();
-        assert_eq!(report.queue_entries_pruned, 0);
-        assert_eq!(report.tasks_repaired, 3);
+        assert_eq!(report.queue_entries_pruned, RepairCount(0));
+        assert_eq!(report.tasks_repaired, RepairCount(3));
 
         let source = ws.task(TaskIdentifier::Id(source_id)).unwrap();
         assert_eq!(
@@ -1121,8 +1217,8 @@ mod test {
         );
 
         let report = ws.clean().unwrap();
-        assert_eq!(report.queue_entries_pruned, 0);
-        assert_eq!(report.tasks_repaired, 0);
+        assert_eq!(report.queue_entries_pruned, RepairCount(0));
+        assert_eq!(report.tasks_repaired, RepairCount(0));
         assert_eq!(
             ws.task(TaskIdentifier::Id(open_unqueued_id))
                 .unwrap()
@@ -1155,8 +1251,8 @@ mod test {
         queue::push_top(&repo, "tsk", orphan, "orphan-push").unwrap();
 
         let report = ws.clean().unwrap();
-        assert_eq!(report.queue_entries_pruned, 1);
-        assert_eq!(report.tasks_repaired, 0);
+        assert_eq!(report.queue_entries_pruned, RepairCount(1));
+        assert_eq!(report.tasks_repaired, RepairCount(0));
         assert!(queue::read(&repo, "tsk").unwrap().index.is_empty());
     }
 
@@ -1257,11 +1353,16 @@ mod test {
             match rejection {
                 Invalid => assert!(matches!(result, Err(Error::Parse(_))), "{key}"),
                 Remove(source) => assert_eq!(result.unwrap(), source),
-                Return(return_key) => {
-                    assert_eq!(result.unwrap(), Some(listed_source));
-                    let returned = queue::read(&repo, listed_source).unwrap();
-                    assert_eq!(returned.ordered_inbox().next(), Some((return_key, &stable)));
-                }
+                Return(return_key) => assert_eq!(
+                    (
+                        result.unwrap(),
+                        queue::read(&repo, listed_source)
+                            .unwrap()
+                            .ordered_inbox()
+                            .next(),
+                    ),
+                    (Some(listed_source), Some((return_key, &stable))),
+                ),
             }
             // Even an invalid sender loses its entry before the return fails.
             assert!(queue::read(&repo, RECEIVER).unwrap().inbox.is_empty());
@@ -1586,7 +1687,11 @@ mod test {
         assert!(!read.attributes.contains_key(STATUS_KEY));
 
         let report = ws.clean().unwrap();
-        assert_eq!(report.tasks_repaired, 1, "only the legacy task is repaired");
+        assert_eq!(
+            report.tasks_repaired,
+            RepairCount(1),
+            "only the legacy task is repaired"
+        );
 
         // Legacy is now open, fresh-open stays open, dropped stays done.
         let read = ws.task(TaskIdentifier::Id(Id(h_legacy))).unwrap();
@@ -1740,7 +1845,7 @@ mod test {
         // Manually unbind from `tsk` (simulating "this content lives only
         // in another namespace").
         let repo = ws.repo().unwrap();
-        namespace::unassign_id(&repo, "tsk", id.0, "test-unbind").unwrap();
+        namespace::unassign_id(&repo, "tsk", namespace::HumanId(id.0), "test-unbind").unwrap();
         // Now creating with the same content should refuse.
         let err = ws
             .new_task("file taxes".into(), "".into())
@@ -1761,7 +1866,7 @@ mod test {
         ws.push_task(t).unwrap();
         // Forcibly unbind everywhere to simulate an orphaned task ref.
         let repo = ws.repo().unwrap();
-        namespace::unassign_id(&repo, "tsk", id.0, "test-unbind").unwrap();
+        namespace::unassign_id(&repo, "tsk", namespace::HumanId(id.0), "test-unbind").unwrap();
         // Same content again should re-bind into active ns with a new id.
         let again = ws.new_task("legacy task".into(), "".into()).unwrap();
         assert_eq!(
@@ -1786,16 +1891,22 @@ mod test {
         queue::push_top(&repo, "tsk", orphan.clone(), "orphan-push").unwrap();
 
         let report = ws.clean().unwrap();
-        assert_eq!(report.queues_pruned, 1, "empty queue pruned");
+        assert_eq!(report.queues_pruned, RepairCount(1), "empty queue pruned");
         assert_eq!(
-            report.property_orphans_pruned, 1,
+            report.property_orphans_pruned,
+            RepairCount(1),
             "orphan property entry pruned"
         );
         assert_eq!(
-            report.ghost_bindings_pruned, 1,
+            report.ghost_bindings_pruned,
+            RepairCount(1),
             "ghost namespace binding dropped"
         );
-        assert_eq!(report.queue_entries_pruned, 1, "orphan queue entry pruned");
+        assert_eq!(
+            report.queue_entries_pruned,
+            RepairCount(1),
+            "orphan queue entry pruned"
+        );
         assert!(repo.find_reference(&queue::refname("empty")).is_err());
         assert!(repo.find_reference(&properties::refname("ghost")).is_err());
         assert!(
@@ -1897,9 +2008,9 @@ mod test {
         assert_eq!(
             ws.clean().unwrap(),
             CleanReport {
-                tasks_repaired: 2,
-                queue_entries_pruned: 3,
-                queues_pruned: 1,
+                tasks_repaired: RepairCount(2),
+                queue_entries_pruned: RepairCount(3),
+                queues_pruned: RepairCount(1),
                 ..CleanReport::default()
             }
         );

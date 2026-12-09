@@ -41,7 +41,7 @@ impl Workspace {
 
     fn linked_task(&self, name: &str, id: Id) -> Result<Option<object::Task>> {
         let repo = self.repo()?;
-        let Some(stable) = namespace::lookup(&repo, name, id.0)? else {
+        let Some(stable) = namespace::lookup(&repo, name, namespace::HumanId(id.0))? else {
             return Ok(None);
         };
         object::read(&repo, &stable)
@@ -50,25 +50,13 @@ impl Workspace {
     /// Offer other namespaces only if the original target is still missing.
     pub(crate) fn link_candidates(&self, name: &str, id: Id) -> Result<Vec<(String, String)>> {
         let repo = self.repo()?;
-        let live = |ns: &str| -> Result<Option<StableId>> {
-            Ok(namespace::lookup(&repo, ns, id.0)?
-                .filter(|stable| object::commit_tip(&repo, stable).is_some()))
-        };
-        if live(name)?.is_some() {
+        if live_task(&repo, name, id)?.is_some() {
             return Ok(Vec::new());
         }
-        let mut candidates = Vec::new();
-        for ns in namespace::list_names(&repo)? {
-            if ns == name || namespace::validate_name(&ns).is_err() {
-                continue;
-            }
-            if let Some(stable) = live(&ns)?
-                && let Some(title) = object::read_title(&repo, &stable)?
-            {
-                candidates.push((ns, title));
-            }
-        }
-        Ok(candidates)
+        namespace::list_names(&repo)?
+            .into_iter()
+            .filter_map(|ns| candidate_entry(&repo, ns, name, id).transpose())
+            .collect()
     }
 
     pub(crate) fn task_text(&self, name: &str, id: Id) -> Result<Option<String>> {
@@ -127,34 +115,67 @@ impl Workspace {
     /// comes from the task's `status` property.
     pub fn open_tasks(&self) -> Result<Vec<OpenTaskEntry>> {
         let repo = self.repo()?;
-        let mut queues_by_stable: BTreeMap<StableId, Vec<String>> = BTreeMap::new();
-        for queue_name in queue::list_names(&repo)? {
-            for stable in queue::read(&repo, &queue_name)?.index {
-                queues_by_stable
-                    .entry(stable)
-                    .or_default()
-                    .push(queue_name.clone());
-            }
-        }
-
-        let mut out = Vec::new();
-        for (human, stable) in namespace::read(&repo, &self.namespace()?)?.mapping {
-            let Some(task) = object::read(&repo, &stable)? else {
-                continue;
-            };
-            let is_open = task
-                .properties
-                .get(STATUS_KEY)
-                .is_some_and(|values| values.iter().any(|value| value == STATUS_OPEN));
-            if !is_open {
-                continue;
-            }
-            out.push(OpenTaskEntry {
-                id: Id(human),
-                title: task.title().to_string(),
-                queues: queues_by_stable.remove(&stable).unwrap_or_default(),
-            });
-        }
-        Ok(out)
+        let mut queues_by_stable = queues_by_task(&repo)?;
+        namespace::read(&repo, &self.namespace()?)?
+            .mapping
+            .into_iter()
+            .filter_map(|(human, stable)| {
+                let queues = queues_by_stable.remove(&stable).unwrap_or_default();
+                open_task_entry(&repo, human, &stable, queues).transpose()
+            })
+            .collect()
     }
+}
+
+fn live_task(repo: &Repository, ns: &str, id: Id) -> Result<Option<StableId>> {
+    Ok(namespace::lookup(repo, ns, namespace::HumanId(id.0))?
+        .filter(|stable| object::commit_tip(repo, stable).is_some()))
+}
+
+fn candidate_entry(
+    repo: &Repository,
+    ns: String,
+    exclude: &str,
+    id: Id,
+) -> Result<Option<(String, String)>> {
+    if ns == exclude || namespace::validate_name(&ns).is_err() {
+        return Ok(None);
+    }
+    let Some(stable) = live_task(repo, &ns, id)? else {
+        return Ok(None);
+    };
+    Ok(object::read_title(repo, &stable)?.map(|title| (ns, title)))
+}
+
+fn queues_by_task(repo: &Repository) -> Result<BTreeMap<StableId, Vec<String>>> {
+    let mut map: BTreeMap<StableId, Vec<String>> = BTreeMap::new();
+    for queue_name in queue::list_names(repo)? {
+        for stable in queue::read(repo, &queue_name)?.index {
+            map.entry(stable).or_default().push(queue_name.clone());
+        }
+    }
+    Ok(map)
+}
+
+fn open_task_entry(
+    repo: &Repository,
+    human: u32,
+    stable: &StableId,
+    queues: Vec<String>,
+) -> Result<Option<OpenTaskEntry>> {
+    let Some(task) = object::read(repo, stable)? else {
+        return Ok(None);
+    };
+    let is_open = task
+        .properties
+        .get(STATUS_KEY)
+        .is_some_and(|values| values.iter().any(|value| value == STATUS_OPEN));
+    if !is_open {
+        return Ok(None);
+    }
+    Ok(Some(OpenTaskEntry {
+        id: Id(human),
+        title: task.title().to_string(),
+        queues,
+    }))
 }

@@ -2,7 +2,7 @@
 
 use super::{QueueEnd, TaskIdentifier, Workspace};
 use crate::errors::Result;
-use crate::hooks::{HookPhase, IndexContext, IndexOp};
+use crate::hooks::{HookPhase, IndexContext, IndexOp, IndexTarget};
 use crate::object::StableId;
 use crate::queue;
 use git2::Repository;
@@ -39,9 +39,7 @@ impl Workspace {
                 op,
                 queue: queue_name.clone(),
                 namespace: active_ns.clone(),
-                task_id: None,
-                stable_id: None,
-                title: None,
+                target: None,
                 stdin,
             })
         })?;
@@ -60,9 +58,7 @@ impl Workspace {
             op,
             queue: queue_name,
             namespace: active_ns,
-            task_id: None,
-            stable_id: None,
-            title: None,
+            target: None,
             stdin: post_stdin,
         })
     }
@@ -76,18 +72,17 @@ impl Workspace {
         let initial = self.task(TaskIdentifier::Id(id))?;
         let queue_name = self.queue()?;
         let active_ns = self.namespace()?;
-        self.with_pre_rollback(|| {
-            self.run_index_hook(IndexContext {
-                phase: HookPhase::Pre,
-                op,
-                queue: queue_name.clone(),
-                namespace: active_ns.clone(),
+        self.run_task_index_hook(
+            HookPhase::Pre,
+            op,
+            queue_name.clone(),
+            active_ns.clone(),
+            IndexTarget {
                 task_id: Some(id.to_string()),
-                stable_id: Some(stable.clone()),
-                title: Some(initial.title.clone()),
-                stdin: String::new(),
-            })
-        })?;
+                stable_id: stable.clone(),
+                title: initial.title,
+            },
+        )?;
         let msg = self.queue_task_message(op.as_str(), id, &stable)?;
         self.mutate_index(
             |idx| {
@@ -100,16 +95,17 @@ impl Workspace {
             &msg,
         )?;
         let reloaded = self.task(TaskIdentifier::Id(id))?;
-        self.run_index_hook(IndexContext {
-            phase: HookPhase::Post,
+        self.run_task_index_hook(
+            HookPhase::Post,
             op,
-            queue: queue_name,
-            namespace: active_ns,
-            task_id: Some(id.to_string()),
-            stable_id: Some(stable),
-            title: Some(reloaded.title),
-            stdin: String::new(),
-        })
+            queue_name,
+            active_ns,
+            IndexTarget {
+                task_id: Some(id.to_string()),
+                stable_id: stable,
+                title: reloaded.title,
+            },
+        )
     }
 
     pub fn prioritize(&self, identifier: TaskIdentifier) -> Result<()> {

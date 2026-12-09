@@ -2,13 +2,22 @@
 
 use super::{QueueEnd, Task, TaskIdentifier, Workspace, dependencies, task_write};
 use crate::errors::{Error, Result};
-use crate::hooks::{HookPhase, IndexContext, IndexOp};
+use crate::hooks::{HookPhase, IndexContext, IndexOp, IndexTarget};
 use crate::id::Id;
 use crate::object::{self, StableId, Task as TaskObj};
 use crate::placeholders::Plan;
 use crate::properties::{self, STATUS_DONE, STATUS_KEY, STATUS_OPEN};
 use crate::{namespace, queue, references};
 use git2::Repository;
+
+struct QueueBirth {
+    op: IndexOp,
+    end: QueueEnd,
+    queue_name: String,
+    active_ns: String,
+    title: String,
+    content: String,
+}
 
 impl Workspace {
     /// Create a task from its birth content, or reuse an existing task with the same stable ID.
@@ -46,31 +55,55 @@ impl Workspace {
         let msg = format!("create {active_ns}-{human} {stable}");
 
         // Dependencies can refer back to the parent, so its birth must precede theirs.
-        if let Some(plan) = Plan::parse(&obj.content) {
-            write_birth(repo, &obj, &stable, &msg)?;
-            dependencies::execute(self, id, plan)?.apply(repo, &stable, &mut obj)?;
-            task_write::persist(
-                repo,
-                &self.namespace()?,
-                &stable,
-                &mut obj,
-                id,
-                "expand-dependencies",
-            )?;
+        let raw = obj.content.clone();
+        if let Some(plan) = Plan::parse(&raw) {
+            self.finish_planned_birth(repo, &stable, &mut obj, id, &msg, plan)?;
         } else {
-            let refresh =
-                references::refresh_task(repo, &self.namespace()?, &mut obj, id, &stable)?;
-            write_birth(repo, &obj, &stable, &msg)?;
-            properties::reindex_task(repo, &stable, &obj.properties)?;
-            references::sync_referenced_by(
-                repo,
-                &stable,
-                &refresh.source_ref,
-                &refresh.old_refs,
-                &refresh.new_refs,
-            )?;
+            self.finish_plain_birth(repo, &stable, &mut obj, id, &msg)?;
         }
         Ok(Self::make_task(id, stable, obj))
+    }
+
+    fn finish_planned_birth(
+        &self,
+        repo: &Repository,
+        stable: &StableId,
+        obj: &mut TaskObj,
+        id: Id,
+        msg: &str,
+        plan: Plan<'_>,
+    ) -> Result<()> {
+        write_birth(repo, obj, stable, msg)?;
+        dependencies::execute(self, id, plan)?.apply(repo, stable, obj)?;
+        task_write::persist(
+            repo,
+            &self.namespace()?,
+            stable,
+            obj,
+            id,
+            "expand-dependencies",
+        )?;
+        Ok(())
+    }
+
+    fn finish_plain_birth(
+        &self,
+        repo: &Repository,
+        stable: &StableId,
+        obj: &mut TaskObj,
+        id: Id,
+        msg: &str,
+    ) -> Result<()> {
+        let refresh = references::refresh_task(repo, &self.namespace()?, obj, id, stable)?;
+        write_birth(repo, obj, stable, msg)?;
+        properties::reindex_task(repo, stable, &obj.properties)?;
+        references::sync_referenced_by(
+            repo,
+            stable,
+            &refresh.source_ref,
+            &refresh.old_refs,
+            &refresh.new_refs,
+        )
     }
 
     fn reuse_bound(
@@ -104,21 +137,7 @@ impl Workspace {
 
     fn bind_unclaimed(&self, repo: &Repository, active_ns: &str, stable: StableId) -> Result<Task> {
         // Preserve foreign bindings; report every conflict before allocating a local ID.
-        let mut elsewhere = Vec::new();
-        for ns_name in namespace::list_names(repo)? {
-            if ns_name == active_ns {
-                continue;
-            }
-            if let Some(h) = namespace::human_for(repo, &ns_name, &stable)? {
-                elsewhere.push(format!("{ns_name}-{h}"));
-            }
-        }
-        if !elsewhere.is_empty() {
-            return Err(Error::Parse(format!(
-                "task with this content is already bound at {} — use `tsk share {active_ns} -T <id>` or `tsk reopen -T <id>` to bind it into '{active_ns}'",
-                elsewhere.join(", ")
-            )));
-        }
+        ensure_unclaimed(repo, active_ns, &stable)?;
         let mut obj = Self::read_task_obj(repo, &stable)?;
         let human = namespace::assign_id(repo, active_ns, stable.clone(), "assign-id")?;
         if !dependencies::expand(self, repo, &stable, &mut obj, Id(human))?.is_empty() {
@@ -138,53 +157,65 @@ impl Workspace {
     /// before creating the task (rolling back `refs/tsk/*` on failure) and runs
     /// `post/index/<op>` after the task is committed and queued.
     pub fn create_and_queue(&self, title: String, body: String, end: QueueEnd) -> Result<Task> {
-        let op = match end {
-            QueueEnd::Top => IndexOp::Push,
-            QueueEnd::Bottom => IndexOp::Append,
+        let birth = QueueBirth {
+            op: match end {
+                QueueEnd::Top => IndexOp::Push,
+                QueueEnd::Bottom => IndexOp::Append,
+            },
+            end,
+            queue_name: self.queue()?,
+            active_ns: self.namespace()?,
+            content: Task::content(&title, &body),
+            title,
         };
-        let content = Task::content(&title, &body);
-        let repo = self.repo()?;
-        let stable = StableId(repo.blob(content.as_bytes())?.to_string());
-        let active_ns = self.namespace()?;
-        let queue_name = self.queue()?;
-        let existing_id =
-            namespace::human_for(&repo, &active_ns, &stable)?.map(|h| Id(h).to_string());
+        self.pre_create_and_queue(&birth)?;
+        let task = self.new_task(birth.title.clone(), body)?;
+        self.finish_create_and_queue(birth, &task)?;
+        Ok(task)
+    }
 
+    fn pre_create_and_queue(&self, birth: &QueueBirth) -> Result<()> {
+        let repo = self.repo()?;
+        let stable = StableId(repo.blob(birth.content.as_bytes())?.to_string());
+        let existing_id =
+            namespace::human_for(&repo, &birth.active_ns, &stable)?.map(|h| Id(h).to_string());
         self.with_pre_rollback(|| {
             self.run_index_hook(IndexContext {
                 phase: HookPhase::Pre,
-                op,
-                queue: queue_name.clone(),
-                namespace: active_ns.clone(),
-                task_id: existing_id.clone(),
-                stable_id: Some(stable.clone()),
-                title: Some(title.clone()),
-                stdin: content.clone(),
+                op: birth.op,
+                queue: birth.queue_name.clone(),
+                namespace: birth.active_ns.clone(),
+                target: Some(IndexTarget {
+                    task_id: existing_id,
+                    stable_id: stable,
+                    title: birth.title.clone(),
+                }),
+                stdin: birth.content.clone(),
             })
-        })?;
+        })
+    }
 
-        let task = self.new_task(title.clone(), body)?;
-        let msg = self.queue_task_message(op.as_str(), task.id, &task.stable)?;
-        match end {
-            QueueEnd::Top => {
-                queue::push_top(&self.repo()?, &queue_name, task.stable.clone(), &msg)?
-            }
+    fn finish_create_and_queue(&self, birth: QueueBirth, task: &Task) -> Result<()> {
+        let msg = self.queue_task_message(birth.op.as_str(), task.id, &task.stable)?;
+        let repo = self.repo()?;
+        match birth.end {
+            QueueEnd::Top => queue::push_top(&repo, &birth.queue_name, task.stable.clone(), &msg)?,
             QueueEnd::Bottom => {
-                queue::push_bottom(&self.repo()?, &queue_name, task.stable.clone(), &msg)?
+                queue::push_bottom(&repo, &birth.queue_name, task.stable.clone(), &msg)?
             }
         }
-
         self.run_index_hook(IndexContext {
             phase: HookPhase::Post,
-            op,
-            queue: queue_name,
-            namespace: active_ns,
-            task_id: Some(task.id.to_string()),
-            stable_id: Some(task.stable.clone()),
-            title: Some(title),
-            stdin: content,
-        })?;
-        Ok(task)
+            op: birth.op,
+            queue: birth.queue_name,
+            namespace: birth.active_ns,
+            target: Some(IndexTarget {
+                task_id: Some(task.id.to_string()),
+                stable_id: task.stable.clone(),
+                title: birth.title,
+            }),
+            stdin: birth.content,
+        })
     }
 
     pub fn push_task(&self, task: Task) -> Result<()> {
@@ -199,9 +230,11 @@ impl Workspace {
                 op,
                 queue: queue_name.clone(),
                 namespace: active_ns.clone(),
-                task_id: Some(id.to_string()),
-                stable_id: Some(stable.clone()),
-                title: Some(task.title.clone()),
+                target: Some(IndexTarget {
+                    task_id: Some(id.to_string()),
+                    stable_id: stable.clone(),
+                    title: task.title.clone(),
+                }),
                 stdin: task.to_string(),
             })
         })?;
@@ -213,12 +246,33 @@ impl Workspace {
             op,
             queue: queue_name,
             namespace: active_ns,
-            task_id: Some(id.to_string()),
-            stable_id: Some(stable),
-            title: Some(reloaded.title.clone()),
+            target: Some(IndexTarget {
+                task_id: Some(id.to_string()),
+                stable_id: stable,
+                title: reloaded.title.clone(),
+            }),
             stdin: reloaded.to_string(),
         })
     }
+}
+
+fn ensure_unclaimed(repo: &Repository, active_ns: &str, stable: &StableId) -> Result<()> {
+    let mut elsewhere = Vec::new();
+    for ns_name in namespace::list_names(repo)? {
+        if ns_name == active_ns {
+            continue;
+        }
+        if let Some(h) = namespace::human_for(repo, &ns_name, stable)? {
+            elsewhere.push(format!("{ns_name}-{h}"));
+        }
+    }
+    if !elsewhere.is_empty() {
+        return Err(Error::Parse(format!(
+            "task with this content is already bound at {} — use `tsk share {active_ns} -T <id>` or `tsk reopen -T <id>` to bind it into '{active_ns}'",
+            elsewhere.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 fn write_birth(repo: &Repository, obj: &TaskObj, expected: &StableId, message: &str) -> Result<()> {

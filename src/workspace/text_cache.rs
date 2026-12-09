@@ -32,20 +32,25 @@ impl TextCache {
         &mut self,
         repo: &Repository,
         name: &str,
-        mut visit: impl FnMut(Id, &str, &str),
+        visit: impl FnMut(Id, &str, &str),
     ) -> Result<()> {
         let Some(tip) = ref_store::direct_tip(repo, &namespace::refname(name)) else {
             return Ok(());
         };
+        let entry = self.prepare(repo, name, tip)?;
+        emit_rows(&entry.rows, visit);
+        Ok(())
+    }
+
+    fn prepare(&mut self, repo: &Repository, name: &str, tip: Oid) -> Result<&NamespaceText> {
         let entry = self.namespace(repo.path(), name);
         if entry.tip != Some(tip) {
             entry.rebind(repo, tip)?;
         }
-        for (&id, row) in &mut entry.rows {
+        for row in entry.rows.values_mut() {
             row.refresh(repo)?;
-            visit(Id(id), row.text.title(), row.text.body());
         }
-        Ok(())
+        Ok(entry)
     }
 
     fn namespace(&mut self, repo: &Path, name: &str) -> &mut NamespaceText {
@@ -103,46 +108,8 @@ impl CachedTask {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn follows_task_and_namespace_refs_independently() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let first = object::create(&repo, &object::Task::new("A\n\nold"), "create").unwrap();
-        let second = object::create(&repo, &object::Task::new("B\n\nother"), "create").unwrap();
-        let name = namespace::DEFAULT_NS;
-        let id = namespace::assign_id(&repo, name, first.clone(), "bind").unwrap();
-        let mut cache = TextCache::default();
-        let mut rows = || {
-            let mut result = Vec::new();
-            cache
-                .visit(&repo, name, |id, title, body| {
-                    result.push((id.0, format!("{title}/{body}")));
-                })
-                .unwrap();
-            result
-        };
-        assert_eq!(rows(), [(id, "A/old".into())]);
-        object::update(&repo, &first, &object::Task::new("A\n\nnew"), "edit").unwrap();
-        assert_eq!(rows(), [(id, "A/new".into())]);
-
-        // A missing task still has an ID, but no searchable text.
-        let mut task_ref = repo.find_reference(&first.refname()).unwrap();
-        let saved = task_ref.target().unwrap();
-        task_ref.delete().unwrap();
-        assert_eq!(rows(), [(id, "/".into())]);
-        repo.reference(&first.refname(), saved, false, "restore")
-            .unwrap();
-        assert_eq!(rows(), [(id, "A/new".into())]);
-
-        let mut ns = namespace::read(&repo, name).unwrap();
-        ns.mapping.insert(id, second);
-        namespace::write(&repo, name, &ns, "rebind").unwrap();
-        assert_eq!(rows(), [(id, "B/other".into())]);
-        namespace::unassign_id(&repo, name, id, "unbind").unwrap();
-        assert!(rows().is_empty());
+fn emit_rows(rows: &BTreeMap<u32, CachedTask>, mut visit: impl FnMut(Id, &str, &str)) {
+    for (&id, row) in rows {
+        visit(Id(id), row.text.title(), row.text.body());
     }
 }

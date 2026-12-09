@@ -132,14 +132,12 @@ pub(crate) fn read_at_commit(repo: &Repository, target: Oid) -> Result<Task> {
     for entry in tree.iter() {
         let name = entry.name().unwrap_or("").to_string();
         let blob = entry.to_object(repo)?.peel_to_blob()?;
-        let val = String::from_utf8_lossy(blob.content()).into_owned();
-        match name.as_str() {
-            CONTENT_FILE => task.content = val,
-            TITLE_FILE => {} // cache only; canonical title is content's first line
-            _ => {
-                let values = propvalue::decode(blob.content());
-                task.properties.insert(name, values);
-            }
+        if name == CONTENT_FILE {
+            task.content = String::from_utf8_lossy(blob.content()).into_owned();
+        } else if name != TITLE_FILE {
+            // Skip TITLE_FILE cache; canonical title is content's first line.
+            task.properties
+                .insert(name, propvalue::decode(blob.content()));
         }
     }
     Ok(task)
@@ -172,7 +170,7 @@ mod test {
             }
             "namespaces" => {
                 let ns = namespace::Namespace {
-                    next: 1,
+                    next: namespace::HumanId(1),
                     mapping: BTreeMap::from([(1, StableId(value.into()))]),
                 };
                 namespace::write(repo, "history", &ns, message).unwrap();
@@ -376,10 +374,8 @@ mod test {
         let repo = init_repo(dir.path());
         let a = create(&repo, &Task::new("a"), "c").unwrap();
         let b = create(&repo, &Task::new("b"), "c").unwrap();
-        let mut got = list_all(&repo).unwrap();
-        got.sort();
-        let mut want = vec![a, b];
-        want.sort();
+        let got: std::collections::BTreeSet<_> = list_all(&repo).unwrap().into_iter().collect();
+        let want = std::collections::BTreeSet::from([a, b]);
         assert_eq!(got, want);
     }
 

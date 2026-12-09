@@ -52,7 +52,7 @@ pub fn resolve_human_ref(repo: &Repository, value: &str) -> Result<Option<Stable
     let Some((namespace, id)) = split_human_ref(value) else {
         return Ok(None);
     };
-    namespace::lookup(repo, &namespace, id.0)
+    namespace::lookup(repo, &namespace, namespace::HumanId(id.0))
 }
 
 pub fn linked_refs(active_namespace: &str, content: &str) -> BTreeSet<String> {
@@ -106,18 +106,15 @@ pub fn refresh_task(
     let self_linked = new_refs.iter().any(resolves_to_source);
     let self_was_linked = old_refs.iter().any(resolves_to_source);
     if self_linked || self_was_linked {
-        let mut backlinks: BTreeSet<String> = task
+        let backlinks: BTreeSet<String> = task
             .properties
             .get(properties::REFERENCED_BY_KEY)
-            .cloned()
-            .unwrap_or_default()
             .into_iter()
+            .flatten()
+            .filter(|r| r.as_str() != source_ref)
+            .cloned()
+            .chain(self_linked.then(|| source_ref.clone()))
             .collect();
-        if self_linked {
-            backlinks.insert(source_ref.clone());
-        } else {
-            backlinks.remove(&source_ref);
-        }
         set_calculated_property(
             &mut task.properties,
             properties::REFERENCED_BY_KEY,
@@ -174,13 +171,11 @@ pub(crate) fn bindings_in(
     let mut bindings: BindingMap = BTreeMap::new();
     for namespace_name in namespaces {
         let ns = namespace::read(repo, &namespace_name)?;
-        for (human, stable) in ns.mapping {
-            if include(&stable) {
-                bindings
-                    .entry(stable)
-                    .or_default()
-                    .push((namespace_name.clone(), Id(human)));
-            }
+        for (human, stable) in ns.mapping.into_iter().filter(|(_, s)| include(s)) {
+            bindings
+                .entry(stable)
+                .or_default()
+                .push((namespace_name.clone(), Id(human)));
         }
     }
     for values in bindings.values_mut() {
@@ -202,6 +197,16 @@ pub fn canonical_binding(
         .cloned()
 }
 
+fn rewrite_renumbered_value(value: &mut String, renumbers: &[(u32, u32)]) {
+    for (old, new) in renumbers {
+        if *value == format!("tsk-{old}") {
+            *value = format!("tsk-{new}");
+        } else if *value == format!("[[tsk-{old}]]") {
+            *value = format!("[[tsk-{new}]]");
+        }
+    }
+}
+
 pub fn rewrite_renumbered_properties(
     attrs: &mut BTreeMap<String, Vec<String>>,
     renumbers: &[(u32, u32)],
@@ -217,13 +222,7 @@ pub fn rewrite_renumbered_properties(
             continue;
         };
         for value in &mut *values {
-            for (old, new) in renumbers {
-                if value == &format!("tsk-{old}") {
-                    *value = format!("tsk-{new}");
-                } else if value == &format!("[[tsk-{old}]]") {
-                    *value = format!("[[tsk-{new}]]");
-                }
-            }
+            rewrite_renumbered_value(value, renumbers);
         }
         values.sort();
         values.dedup();

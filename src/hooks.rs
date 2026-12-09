@@ -286,50 +286,63 @@ pub struct RefSnapshot {
     refs: BTreeMap<String, Oid>,
 }
 
+fn list_snapshot_refs(repo: &Repository) -> Result<Vec<(String, Option<Oid>)>> {
+    let mut out = Vec::new();
+    for r in repo
+        .references_glob(TSK_REF_GLOB)?
+        .chain(repo.references_glob(&format!("{}*", ref_store::BACKLINK_REPAIR_PREFIX))?)
+    {
+        let r = r?;
+        if let Ok(name) = r.name() {
+            out.push((name.to_string(), r.target()));
+        }
+    }
+    Ok(out)
+}
+
+fn delete_extra_refs(
+    repo: &Repository,
+    current: Vec<(String, Option<Oid>)>,
+    kept: &BTreeMap<String, Oid>,
+) -> Result<()> {
+    for (name, _) in current {
+        if kept.contains_key(&name) {
+            continue;
+        }
+        if let Ok(mut r) = repo.find_reference(&name) {
+            r.delete()?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_saved_refs(repo: &Repository, refs: &BTreeMap<String, Oid>) -> Result<()> {
+    for (name, oid) in refs {
+        let unchanged = repo
+            .find_reference(name)
+            .ok()
+            .and_then(|r| r.target())
+            .is_some_and(|cur| cur == *oid);
+        if !unchanged {
+            repo.reference(name, *oid, true, "hook-rollback")?;
+        }
+    }
+    Ok(())
+}
+
 impl RefSnapshot {
     pub fn capture(repo: &Repository) -> Result<Self> {
-        let mut refs = BTreeMap::new();
-        for r in repo
-            .references_glob(TSK_REF_GLOB)?
-            .chain(repo.references_glob(&format!("{}*", ref_store::BACKLINK_REPAIR_PREFIX))?)
-        {
-            let r = r?;
-            if let (Ok(name), Some(oid)) = (r.name(), r.target()) {
-                refs.insert(name.to_string(), oid);
-            }
-        }
+        let refs = list_snapshot_refs(repo)?
+            .into_iter()
+            .filter_map(|(name, oid)| oid.map(|id| (name, id)))
+            .collect();
         Ok(Self { refs })
     }
 
     pub fn restore(&self, repo: &Repository) -> Result<()> {
-        let mut current = Vec::new();
-        for r in repo
-            .references_glob(TSK_REF_GLOB)?
-            .chain(repo.references_glob(&format!("{}*", ref_store::BACKLINK_REPAIR_PREFIX))?)
-        {
-            let r = r?;
-            if let Ok(name) = r.name() {
-                current.push(name.to_string());
-            }
-        }
-        for name in current {
-            if !self.refs.contains_key(&name)
-                && let Ok(mut r) = repo.find_reference(&name)
-            {
-                r.delete()?;
-            }
-        }
-        for (name, oid) in &self.refs {
-            let unchanged = repo
-                .find_reference(name)
-                .ok()
-                .and_then(|r| r.target())
-                .is_some_and(|cur| cur == *oid);
-            if !unchanged {
-                repo.reference(name, *oid, true, "hook-rollback")?;
-            }
-        }
-        Ok(())
+        let current = list_snapshot_refs(repo)?;
+        delete_extra_refs(repo, current, &self.refs)?;
+        restore_saved_refs(repo, &self.refs)
     }
 }
 
@@ -341,14 +354,19 @@ pub struct HookEntry {
 }
 
 #[derive(Clone, Debug)]
+pub struct IndexTarget {
+    pub task_id: Option<String>,
+    pub stable_id: StableId,
+    pub title: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct IndexContext {
     pub phase: HookPhase,
     pub op: IndexOp,
     pub queue: String,
     pub namespace: String,
-    pub task_id: Option<String>,
-    pub stable_id: Option<StableId>,
-    pub title: Option<String>,
+    pub target: Option<IndexTarget>,
     pub stdin: String,
 }
 
@@ -377,11 +395,15 @@ pub struct HookSpec {
 
 pub fn build_index_spec(git_dir: &Path, ctx: &IndexContext) -> HookSpec {
     let hook_id = HookId::index(ctx.phase, ctx.op);
-    let task_id = ctx.task_id.clone().unwrap_or_default();
-    let stable_id = ctx
-        .stable_id
+    let task_id = ctx
+        .target
         .as_ref()
-        .map(|s| s.0.clone())
+        .and_then(|t| t.task_id.clone())
+        .unwrap_or_default();
+    let stable_id = ctx
+        .target
+        .as_ref()
+        .map(|t| t.stable_id.0.clone())
         .unwrap_or_default();
 
     let args = vec![
@@ -399,8 +421,8 @@ pub fn build_index_spec(git_dir: &Path, ctx: &IndexContext) -> HookSpec {
     if !stable_id.is_empty() {
         env.insert("TSK_STABLE_ID".into(), stable_id);
     }
-    if let Some(title) = &ctx.title {
-        env.insert("TSK_TITLE".into(), title.clone());
+    if let Some(target) = &ctx.target {
+        env.insert("TSK_TITLE".into(), target.title.clone());
     }
 
     HookSpec {
@@ -442,17 +464,12 @@ pub fn build_prop_spec(git_dir: &Path, ctx: &PropContext) -> HookSpec {
         ctx.new_values.first().cloned().unwrap_or_default(),
     );
 
-    let mut stdin = String::new();
-    for v in &ctx.old_values {
-        stdin.push_str("old: ");
-        stdin.push_str(v);
-        stdin.push('\n');
-    }
-    for v in &ctx.new_values {
-        stdin.push_str("new: ");
-        stdin.push_str(v);
-        stdin.push('\n');
-    }
+    let stdin: String = ctx
+        .old_values
+        .iter()
+        .map(|v| format!("old: {v}\n"))
+        .chain(ctx.new_values.iter().map(|v| format!("new: {v}\n")))
+        .collect();
 
     HookSpec {
         hook_id,
@@ -484,14 +501,12 @@ pub fn parse_trust(text: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let Some((oid, path)) = trimmed.split_once(' ') else {
             continue;
-        }
-        if let Some((oid, path)) = trimmed.split_once(' ') {
-            let path = path.trim();
-            if !oid.is_empty() && !path.is_empty() {
-                map.insert(path.to_string(), oid.to_string());
-            }
+        };
+        let path = path.trim();
+        if !trimmed.starts_with('#') && !oid.is_empty() && !path.is_empty() {
+            map.insert(path.to_string(), oid.to_string());
         }
     }
     map
@@ -614,20 +629,38 @@ pub fn list(repo: &Repository, state_dir: &Path) -> Result<Vec<HookEntry>> {
         .collect())
 }
 
+fn child_tree<'repo>(
+    repo: &'repo Repository,
+    tree: &git2::Tree<'_>,
+    name: &str,
+) -> Result<Option<git2::Tree<'repo>>> {
+    let Some(entry) = tree.get_name(name) else {
+        return Ok(None);
+    };
+    Ok(Some(entry.to_object(repo)?.peel_to_tree()?))
+}
+
+fn lookup_subtree<'repo>(
+    repo: &'repo Repository,
+    root: &git2::Tree<'_>,
+    phase: &str,
+    kind: &str,
+) -> Result<Option<git2::Tree<'repo>>> {
+    let Some(phase_tree) = child_tree(repo, root, phase)? else {
+        return Ok(None);
+    };
+    child_tree(repo, &phase_tree, kind)
+}
+
 pub fn read(repo: &Repository, id: &HookId) -> Result<Option<(Oid, Vec<u8>)>> {
     let Some(target) = repo.find_reference(HOOKS_REF).ok().and_then(|r| r.target()) else {
         return Ok(None);
     };
-    let tree = repo.find_commit(target)?.tree()?;
+    let root = repo.find_commit(target)?.tree()?;
     let (phase, kind, name) = id.parts();
-    let Some(phase_entry) = tree.get_name(phase) else {
+    let Some(subtree) = lookup_subtree(repo, &root, phase, kind)? else {
         return Ok(None);
     };
-    let phase_tree = phase_entry.to_object(repo)?.peel_to_tree()?;
-    let Some(kind_entry) = phase_tree.get_name(kind) else {
-        return Ok(None);
-    };
-    let subtree = kind_entry.to_object(repo)?.peel_to_tree()?;
     let Some(item) = subtree.get_name(name) else {
         return Ok(None);
     };
@@ -652,6 +685,59 @@ pub fn delete(repo: &Repository, id: &HookId, message: &str) -> Result<bool> {
     Ok(true)
 }
 
+enum HookKind {
+    Index,
+    Prop,
+}
+
+fn hook_items(
+    entries: &BTreeMap<HookId, (Oid, Vec<u8>)>,
+    phase: HookPhase,
+    kind: HookKind,
+) -> Vec<(&str, Oid)> {
+    entries
+        .iter()
+        .filter(|(id, _)| id.phase == phase)
+        .filter_map(|(id, (oid, _))| match (&id.target, &kind) {
+            (HookTarget::Index(op), HookKind::Index) => Some((op.as_str(), *oid)),
+            (HookTarget::Prop(key), HookKind::Prop) => Some((key.as_str(), *oid)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn build_subdir_oid(repo: &Repository, items: &[(&str, Oid)]) -> Result<Option<Oid>> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let mut tb = repo.treebuilder(None)?;
+    for (name, oid) in items {
+        tb.insert(*name, *oid, EXEC_MODE)?;
+    }
+    Ok(Some(tb.write()?))
+}
+
+fn build_phase_tree(
+    repo: &Repository,
+    entries: &BTreeMap<HookId, (Oid, Vec<u8>)>,
+    phase: HookPhase,
+) -> Result<Option<Oid>> {
+    let index_oid = build_subdir_oid(repo, &hook_items(entries, phase, HookKind::Index))?;
+    let prop_oid = build_subdir_oid(repo, &hook_items(entries, phase, HookKind::Prop))?;
+    let subdirs: Vec<_> = [(INDEX_DIR, index_oid), (PROP_DIR, prop_oid)]
+        .into_iter()
+        .filter_map(|(dir, oid)| oid.map(|id| (dir, id)))
+        .collect();
+    if subdirs.is_empty() {
+        return Ok(None);
+    }
+    let mut phase_tb = repo.treebuilder(None)?;
+    for (dir, oid) in subdirs {
+        phase_tb.insert(dir, oid, TREE_MODE)?;
+    }
+    Ok(Some(phase_tb.write()?))
+}
+
 fn commit_tree(
     repo: &Repository,
     entries: &BTreeMap<HookId, (Oid, Vec<u8>)>,
@@ -659,46 +745,12 @@ fn commit_tree(
 ) -> Result<()> {
     let mut root_tb = repo.treebuilder(None)?;
     for phase in [HookPhase::Pre, HookPhase::Post] {
-        let mut index_items: Vec<(&str, Oid)> = Vec::new();
-        let mut prop_items: Vec<(&str, Oid)> = Vec::new();
-        for (id, (oid, _)) in entries {
-            if id.phase != phase {
-                continue;
-            }
-            match &id.target {
-                HookTarget::Index(op) => index_items.push((op.as_str(), *oid)),
-                HookTarget::Prop(key) => prop_items.push((key.as_str(), *oid)),
-            }
+        if let Some(phase_oid) = build_phase_tree(repo, entries, phase)? {
+            root_tb.insert(phase.as_str(), phase_oid, TREE_MODE)?;
         }
-        if index_items.is_empty() && prop_items.is_empty() {
-            continue;
-        }
-        let mut phase_tb = repo.treebuilder(None)?;
-        insert_subdir(repo, &mut phase_tb, INDEX_DIR, &index_items)?;
-        insert_subdir(repo, &mut phase_tb, PROP_DIR, &prop_items)?;
-        let phase_oid = phase_tb.write()?;
-        root_tb.insert(phase.as_str(), phase_oid, TREE_MODE)?;
     }
     let tree_oid = root_tb.write()?;
     ref_store::commit_tree(repo, HOOKS_REF, tree_oid, message)?;
-    Ok(())
-}
-
-fn insert_subdir(
-    repo: &Repository,
-    parent: &mut git2::TreeBuilder<'_>,
-    dir: &str,
-    items: &[(&str, Oid)],
-) -> Result<()> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    let mut tb = repo.treebuilder(None)?;
-    for (name, oid) in items {
-        tb.insert(*name, *oid, EXEC_MODE)?;
-    }
-    let sub_oid = tb.write()?;
-    parent.insert(dir, sub_oid, TREE_MODE)?;
     Ok(())
 }
 
@@ -707,6 +759,77 @@ fn current_hook_depth() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0)
+}
+
+fn check_trust_and_depth(state_dir: &Path, id: &HookId, oid: Oid) -> Result<usize> {
+    let depth = current_hook_depth();
+    if depth >= MAX_HOOK_DEPTH {
+        return Err(Error::Parse(format!(
+            "Hook recursion depth limit ({MAX_HOOK_DEPTH}) exceeded while running '{id}'. \
+             Pass `--no-hooks` to break the cycle."
+        )));
+    }
+    let trust = read_trust(state_dir)?;
+    if trust_state(&trust, id, oid) == TrustState::Untrusted {
+        let oid_str = oid.to_string();
+        let short = &oid_str[..oid_str.len().min(SHORT_OID_LEN)];
+        let path = id.path();
+        return Err(Error::Parse(format!(
+            "Hook '{path}' (blob {short}) is not trusted. \
+             Inspect with `tsk hook show {path}`, approve with `tsk hook trust {path}`, \
+             or bypass with `--no-hooks`."
+        )));
+    }
+    Ok(depth)
+}
+
+fn write_hook_stdin(stdin: Option<std::process::ChildStdin>, data: &[u8]) {
+    if let Some(mut pipe) = stdin {
+        let _ = pipe.write_all(data);
+    }
+}
+
+fn exec_hook_process(
+    script_path: &Path,
+    spec: &HookSpec,
+    depth: usize,
+) -> Result<std::process::Output> {
+    let mut child = Command::new(script_path)
+        .args(&spec.args)
+        .envs(&spec.env)
+        .env(HOOK_DEPTH_ENV, (depth + 1).to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            Error::Parse(format!(
+                "Hook '{}' failed to start (ensure it has a #! shebang): {err}",
+                spec.hook_id
+            ))
+        })?;
+    write_hook_stdin(child.stdin.take(), &spec.stdin);
+    Ok(child.wait_with_output()?)
+}
+
+fn handle_hook_output(id: &HookId, output: std::process::Output) -> Result<()> {
+    if !output.stdout.is_empty() {
+        let _ = io::stdout().write_all(&output.stdout);
+    }
+    if !output.stderr.is_empty() {
+        let _ = io::stderr().write_all(&output.stderr);
+    }
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        return Err(Error::Parse(format!(
+            "Hook '{id}' rejected operation (exit {code})"
+        )));
+    }
+    Ok(())
 }
 
 /// Execute a hook if it exists and policy allows it.
@@ -720,77 +843,28 @@ pub fn run(repo: &Repository, state_dir: &Path, policy: HookPolicy, spec: &HookS
     let Some((oid, script)) = read(repo, &spec.hook_id)? else {
         return Ok(());
     };
-
-    let depth = current_hook_depth();
-    if depth >= MAX_HOOK_DEPTH {
-        return Err(Error::Parse(format!(
-            "Hook recursion depth limit ({MAX_HOOK_DEPTH}) exceeded while running '{}'. \
-             Pass `--no-hooks` to break the cycle.",
-            spec.hook_id
-        )));
-    }
-
-    let trust = read_trust(state_dir)?;
-    if trust_state(&trust, &spec.hook_id, oid) == TrustState::Untrusted {
-        let oid_str = oid.to_string();
-        let short = &oid_str[..oid_str.len().min(SHORT_OID_LEN)];
-        let path = spec.hook_id.path();
-        return Err(Error::Parse(format!(
-            "Hook '{path}' (blob {short}) is not trusted. \
-             Inspect with `tsk hook show {path}`, approve with `tsk hook trust {path}`, \
-             or bypass with `--no-hooks`."
-        )));
-    }
-
+    let depth = check_trust_and_depth(state_dir, &spec.hook_id, oid)?;
     let temp_dir = TempHookDir::create()?;
     let script_path = temp_dir.write_script(&spec.hook_id, &script)?;
-
-    let mut cmd = Command::new(&script_path);
-    cmd.args(&spec.args)
-        .envs(&spec.env)
-        .env(HOOK_DEPTH_ENV, (depth + 1).to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|err| {
-        Error::Parse(format!(
-            "Hook '{}' failed to start (ensure it has a #! shebang): {err}",
-            spec.hook_id
-        ))
-    })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&spec.stdin);
-    }
-
-    let output = child.wait_with_output()?;
-    if !output.stdout.is_empty() {
-        let _ = io::stdout().write_all(&output.stdout);
-    }
-    if !output.stderr.is_empty() {
-        let _ = io::stderr().write_all(&output.stderr);
-    }
-
-    if !output.status.success() {
-        let code = output
-            .status
-            .code()
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "signal".to_string());
-        return Err(Error::Parse(format!(
-            "Hook '{}' rejected operation (exit {code})",
-            spec.hook_id
-        )));
-    }
-
-    Ok(())
+    let output = exec_hook_process(&script_path, spec, depth)?;
+    handle_hook_output(&spec.hook_id, output)
 }
 
 /// Private temporary directory for executing a materialized hook script.
 /// Cleaned up automatically on drop.
 struct TempHookDir {
     path: PathBuf,
+}
+
+fn open_exec_file(path: &Path) -> Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o700);
+    }
+    Ok(opts.open(path)?)
 }
 
 impl TempHookDir {
@@ -816,15 +890,7 @@ impl TempHookDir {
     fn write_script(&self, id: &HookId, script: &[u8]) -> Result<PathBuf> {
         let (_, _, name) = id.parts();
         let file_path = self.path.join(name);
-
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o700);
-        }
-        let mut file = opts.open(&file_path)?;
+        let mut file = open_exec_file(&file_path)?;
         file.write_all(script)?;
         file.sync_all()?;
         // File drops here before exec to avoid ETXTBSY on Linux.
@@ -982,9 +1048,7 @@ mod test {
             op: IndexOp::Swap,
             queue: "tsk".into(),
             namespace: "tsk".into(),
-            task_id: None,
-            stable_id: None,
-            title: None,
+            target: None,
             stdin: String::new(),
         };
         let spec = build_index_spec(dir.path(), &ctx);

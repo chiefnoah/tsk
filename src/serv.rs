@@ -228,8 +228,8 @@ fn render_queue(ws: &Workspace, name: &str, page_num: usize) -> Result<String> {
             table_row([
                 (start + offset + 1).to_string(),
                 binding_links(&row.bindings),
-                task_title_link(&row.task.stable, row.task.title.as_deref()),
-                task_commit_link(&row.task.stable, row.task.commit.as_deref()),
+                task_title_link(&row.task.stable, row.task.title()),
+                task_commit_link(&row.task.stable, row.task.commit()),
             ])
         })
         .collect();
@@ -309,8 +309,8 @@ fn render_namespace(ws: &Workspace, name: &str, page_num: usize) -> Result<Strin
         .map(|row| {
             table_row([
                 format!("{}-{} ", h(name), row.human.0),
-                task_title_link(&row.task.stable, row.task.title.as_deref()),
-                task_commit_link(&row.task.stable, row.task.commit.as_deref()),
+                task_title_link(&row.task.stable, row.task.title()),
+                task_commit_link(&row.task.stable, row.task.commit()),
             ])
         })
         .collect();
@@ -595,7 +595,7 @@ fn render_log_page(
             commit_anchor(&commit.oid, format!("<code>{}</code>", h(short))),
             h(&commit.summary),
             h(&commit.author),
-            h(&format_unix(commit.timestamp)),
+            h(&format_unix(commit.timestamp.0)),
         ]));
     }
     if rows.is_empty() {

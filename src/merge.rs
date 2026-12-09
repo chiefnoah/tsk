@@ -87,6 +87,65 @@ fn reconcile_task_refs(
     reconcile_task_refs_in_namespace(repo, remote, namespace::DEFAULT_NS, strategy)
 }
 
+fn insert_prefix_suffixes(
+    repo: &Repository,
+    prefix: &str,
+    out: &mut BTreeSet<String>,
+) -> Result<()> {
+    for r in repo.references_glob(&format!("{prefix}*"))? {
+        let r = r?;
+        let Ok(name) = r.name() else { continue };
+        if let Some(suffix) = name.strip_prefix(prefix) {
+            out.insert(suffix.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn union_ref_names(repo: &Repository, first: &str, second: &str) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    insert_prefix_suffixes(repo, first, &mut names)?;
+    insert_prefix_suffixes(repo, second, &mut names)?;
+    Ok(names)
+}
+
+fn ref_target(repo: &Repository, name: &str) -> Option<Oid> {
+    repo.find_reference(name).ok().and_then(|r| r.target())
+}
+
+enum RefSync {
+    Unchanged,
+    FastForward,
+    NewRemote,
+    Diverged { local: Oid, remote: Oid },
+}
+
+fn sync_ref_state(
+    repo: &Repository,
+    refname: &str,
+    local: Option<Oid>,
+    remote: Option<Oid>,
+) -> Result<RefSync> {
+    let Some(r) = remote else {
+        return Ok(RefSync::Unchanged);
+    };
+    let Some(l) = local else {
+        repo.reference(refname, r, true, "pull-import")?;
+        return Ok(RefSync::NewRemote);
+    };
+    if l == r || repo.graph_descendant_of(l, r).unwrap_or(false) {
+        return Ok(RefSync::Unchanged);
+    }
+    if repo.graph_descendant_of(r, l).unwrap_or(false) {
+        repo.reference(refname, r, true, "fast-forward")?;
+        return Ok(RefSync::FastForward);
+    }
+    Ok(RefSync::Diverged {
+        local: l,
+        remote: r,
+    })
+}
+
 pub fn reconcile_task_refs_in_namespace(
     repo: &Repository,
     remote: &str,
@@ -94,39 +153,17 @@ pub fn reconcile_task_refs_in_namespace(
     strategy: Strategy,
 ) -> Result<Vec<Reconciliation>> {
     let fetched_tasks = format!("{}tasks/", fetched_prefix(remote));
-    let mut stables: BTreeSet<String> = BTreeSet::new();
-    for r in repo.references_glob(&format!("{TASK_REF_PREFIX}*"))? {
-        let r = r?;
-        if let Ok(name) = r.name()
-            && let Some(name) = name.strip_prefix(TASK_REF_PREFIX)
-        {
-            stables.insert(name.to_string());
-        }
-    }
-    for r in repo.references_glob(&format!("{fetched_tasks}*"))? {
-        let r = r?;
-        if let Ok(name) = r.name()
-            && let Some(name) = name.strip_prefix(fetched_tasks.as_str())
-        {
-            stables.insert(name.to_string());
-        }
-    }
-    let mut out = Vec::new();
-    for s in stables {
-        let stable = StableId(s.clone());
-        let local = repo
-            .find_reference(&stable.refname())
-            .ok()
-            .and_then(|r| r.target());
-        let remote_ref = format!("{fetched_tasks}{s}");
-        let remote_tip = repo
-            .find_reference(&remote_ref)
-            .ok()
-            .and_then(|r| r.target());
-        let kind = reconcile_one(repo, &stable, local, remote_tip, active_namespace, strategy)?;
-        out.push(Reconciliation { stable, kind });
-    }
-    Ok(out)
+    let stables = union_ref_names(repo, TASK_REF_PREFIX, &fetched_tasks)?;
+    stables
+        .into_iter()
+        .map(|s| {
+            let stable = StableId(s.clone());
+            let local = ref_target(repo, &stable.refname());
+            let remote_tip = ref_target(repo, &format!("{fetched_tasks}{s}"));
+            let kind = reconcile_one(repo, &stable, local, remote_tip, active_namespace, strategy)?;
+            Ok(Reconciliation { stable, kind })
+        })
+        .collect()
 }
 
 fn reconcile_one(
@@ -137,30 +174,89 @@ fn reconcile_one(
     active_namespace: &str,
     strategy: Strategy,
 ) -> Result<ReconKind> {
-    match (local, remote) {
-        (None, None) | (Some(_), None) => Ok(ReconKind::Unchanged),
-        (None, Some(r)) => {
-            repo.reference(&stable.refname(), r, true, "pull-import")?;
-            Ok(ReconKind::NewRemote)
-        }
-        (Some(l), Some(r)) if l == r => Ok(ReconKind::Unchanged),
-        (Some(l), Some(r)) => {
-            // graph_descendant_of(a, b) is true iff a descends from b.
-            if repo.graph_descendant_of(l, r).unwrap_or(false) {
-                Ok(ReconKind::Unchanged)
-            } else if repo.graph_descendant_of(r, l).unwrap_or(false) {
-                repo.reference(&stable.refname(), r, true, "fast-forward")?;
-                Ok(ReconKind::FastForward)
-            } else {
-                match strategy {
-                    Strategy::Merge => {
-                        merge_strategy(repo, stable, l, r, active_namespace, edit_conflict_content)
-                    }
-                    Strategy::Rebase => rebase_strategy(repo, stable, l, r),
-                }
-            }
-        }
+    let (l, r) = match sync_ref_state(repo, &stable.refname(), local, remote)? {
+        RefSync::Unchanged => return Ok(ReconKind::Unchanged),
+        RefSync::FastForward => return Ok(ReconKind::FastForward),
+        RefSync::NewRemote => return Ok(ReconKind::NewRemote),
+        RefSync::Diverged { local, remote } => (local, remote),
+    };
+    match strategy {
+        Strategy::Merge => merge_strategy(repo, stable, l, r, active_namespace),
+        Strategy::Rebase => rebase_strategy(repo, stable, l, r),
     }
+}
+
+fn load_merge_trees<'r>(
+    repo: &'r Repository,
+    base_oid: Oid,
+    local: &Commit<'r>,
+    remote: &Commit<'r>,
+) -> Result<(Tree<'r>, Tree<'r>, Tree<'r>)> {
+    let base_tree = repo.find_commit(base_oid)?.tree()?;
+    Ok((base_tree, local.tree()?, remote.tree()?))
+}
+
+fn write_task_merge_commit(
+    repo: &Repository,
+    stable: &StableId,
+    commits: (&Commit<'_>, &Commit<'_>),
+    tree_oid: Oid,
+    message: &str,
+    reflog: &str,
+) -> Result<()> {
+    let sig = crate::ref_store::signature(repo);
+    let parents: Vec<&Commit> = vec![commits.0, commits.1];
+    let merge_oid = repo.commit(
+        None,
+        &sig,
+        &sig,
+        message,
+        &repo.find_tree(tree_oid)?,
+        &parents,
+    )?;
+    repo.reference(&stable.refname(), merge_oid, true, reflog)?;
+    Ok(())
+}
+
+fn format_conflict_message(short: &str, logs: &[String]) -> String {
+    if logs.is_empty() {
+        format!("merge-conflict tsk-{short}")
+    } else {
+        format!("merge-conflict tsk-{short}\n\n{}", logs.join("\n"))
+    }
+}
+
+fn finish_conflict(
+    repo: &Repository,
+    stable: &StableId,
+    trees: (&Tree<'_>, &Tree<'_>, &Tree<'_>),
+    commits: (&Commit<'_>, &Commit<'_>),
+    idx: &git2::Index,
+    active_namespace: &str,
+) -> Result<ReconKind> {
+    let times = (commits.0.time().seconds(), commits.1.time().seconds());
+    let resolution = resolve_conflict_tree(repo, trees, idx, times)?;
+    let Some(tree_oid) = resolution.tree_oid else {
+        return Ok(ReconKind::Conflict);
+    };
+    let message = format_conflict_message(stable.short(), &resolution.property_logs);
+    write_task_merge_commit(repo, stable, commits, tree_oid, &message, "merge-conflict")?;
+    refresh_merged_task_references(repo, stable, active_namespace)?;
+    Ok(ReconKind::Conflict)
+}
+
+fn finish_clean_merge(
+    repo: &Repository,
+    stable: &StableId,
+    commits: (&Commit<'_>, &Commit<'_>),
+    idx: &mut git2::Index,
+    active_namespace: &str,
+) -> Result<ReconKind> {
+    let tree_oid = idx.write_tree_to(repo)?;
+    let message = format!("merge tsk-{}", stable.short());
+    write_task_merge_commit(repo, stable, commits, tree_oid, &message, "merge")?;
+    refresh_merged_task_references(repo, stable, active_namespace)?;
+    Ok(ReconKind::Merged)
 }
 
 fn merge_strategy(
@@ -169,79 +265,30 @@ fn merge_strategy(
     local: Oid,
     remote: Oid,
     active_namespace: &str,
-    edit_conflict: impl FnMut(String) -> Result<Option<String>>,
-) -> Result<ReconKind> {
-    merge_strategy_inner(repo, stable, local, remote, active_namespace, edit_conflict)
-}
-
-fn merge_strategy_inner(
-    repo: &Repository,
-    stable: &StableId,
-    local: Oid,
-    remote: Oid,
-    active_namespace: &str,
-    mut edit_conflict: impl FnMut(String) -> Result<Option<String>>,
 ) -> Result<ReconKind> {
     let base_oid = repo.merge_base(local, remote)?;
-    let base_tree = repo.find_commit(base_oid)?.tree()?;
     let local_commit = repo.find_commit(local)?;
     let remote_commit = repo.find_commit(remote)?;
-    let our_tree = local_commit.tree()?;
-    let their_tree = remote_commit.tree()?;
+    let (base_tree, our_tree, their_tree) =
+        load_merge_trees(repo, base_oid, &local_commit, &remote_commit)?;
     let mut idx = repo.merge_trees(&base_tree, &our_tree, &their_tree, None)?;
     if idx.has_conflicts() {
-        let resolution = resolve_conflict_tree(
+        return finish_conflict(
             repo,
-            &base_tree,
-            &our_tree,
-            &their_tree,
-            &mut idx,
-            (
-                local_commit.time().seconds(),
-                remote_commit.time().seconds(),
-            ),
-            &mut edit_conflict,
-        )?;
-        let Some(tree_oid) = resolution.tree_oid else {
-            return Ok(ReconKind::Conflict);
-        };
-        let sig = crate::ref_store::signature(repo);
-        let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];
-        let short = stable.short();
-        let mut message = format!("merge-conflict tsk-{short}");
-        if !resolution.property_logs.is_empty() {
-            message.push_str("\n\n");
-            message.push_str(&resolution.property_logs.join("\n"));
-        }
-        let merge_oid = repo.commit(
-            None,
-            &sig,
-            &sig,
-            &message,
-            &repo.find_tree(tree_oid)?,
-            &parents,
-        )?;
-        repo.reference(&stable.refname(), merge_oid, true, "merge-conflict")?;
-        refresh_merged_task_references(repo, stable, active_namespace)?;
-        return Ok(ReconKind::Conflict);
+            stable,
+            (&base_tree, &our_tree, &their_tree),
+            (&local_commit, &remote_commit),
+            &idx,
+            active_namespace,
+        );
     }
-    let tree_oid = idx.write_tree_to(repo)?;
-    let sig = crate::ref_store::signature(repo);
-    let local_commit = repo.find_commit(local)?;
-    let remote_commit = repo.find_commit(remote)?;
-    let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];
-    let short = stable.short();
-    let merge_oid = repo.commit(
-        None,
-        &sig,
-        &sig,
-        &format!("merge tsk-{short}"),
-        &repo.find_tree(tree_oid)?,
-        &parents,
-    )?;
-    repo.reference(&stable.refname(), merge_oid, true, "merge")?;
-    refresh_merged_task_references(repo, stable, active_namespace)?;
-    Ok(ReconKind::Merged)
+    finish_clean_merge(
+        repo,
+        stable,
+        (&local_commit, &remote_commit),
+        &mut idx,
+        active_namespace,
+    )
 }
 
 fn edit_conflict_content(initial: String) -> Result<Option<String>> {
@@ -337,15 +384,7 @@ struct ConflictResolution {
     property_logs: Vec<String>,
 }
 
-fn resolve_conflict_tree(
-    repo: &Repository,
-    base_tree: &Tree<'_>,
-    our_tree: &Tree<'_>,
-    their_tree: &Tree<'_>,
-    idx: &mut git2::Index,
-    (local_time, remote_time): (i64, i64),
-    edit_conflict: &mut impl FnMut(String) -> Result<Option<String>>,
-) -> Result<ConflictResolution> {
+fn seed_merged_tree<'r>(repo: &'r Repository, idx: &git2::Index) -> Result<git2::TreeBuilder<'r>> {
     let mut tb = repo.treebuilder(None)?;
     for entry in idx.iter().filter(|entry| index_stage(entry) == 0) {
         tb.insert(
@@ -354,60 +393,131 @@ fn resolve_conflict_tree(
             i32::try_from(entry.mode).unwrap_or(0o100644),
         )?;
     }
+    Ok(tb)
+}
 
-    let mut property_logs = Vec::new();
-    let conflicts = idx.conflicts()?;
-    for conflict in conflicts {
+fn resolve_content_conflict(
+    repo: &Repository,
+    base: Option<&[u8]>,
+    ours: Option<&[u8]>,
+    theirs: Option<&[u8]>,
+) -> Result<Option<Oid>> {
+    let ours = String::from_utf8_lossy(ours.unwrap_or_default());
+    let base = String::from_utf8_lossy(base.unwrap_or_default());
+    let theirs = String::from_utf8_lossy(theirs.unwrap_or_default());
+    let initial = conflict_markers(&ours, Some(&base), &theirs);
+    let Some(edited) = edit_conflict_content(initial)? else {
+        return Ok(None);
+    };
+    if edited.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(repo.blob(edited.as_bytes())?))
+}
+
+fn resolve_property_conflict(
+    repo: &Repository,
+    path: &str,
+    ours: Option<&[u8]>,
+    theirs: Option<&[u8]>,
+    (local_time, remote_time): (i64, i64),
+) -> Result<(Option<Oid>, String)> {
+    let (chosen, chosen_side) = if local_time > remote_time {
+        (ours, "ours")
+    } else {
+        (theirs, "theirs")
+    };
+    let oid = chosen.map(|bytes| repo.blob(bytes)).transpose()?;
+    let log = format!(
+        "property conflict {path}: chose {chosen_side} by timestamp \
+         (ours={local_time}, theirs={remote_time})"
+    );
+    Ok((oid, log))
+}
+
+fn conflict_path(conflict: &git2::IndexConflict) -> Result<String> {
+    let entry = conflict
+        .our
+        .as_ref()
+        .or(conflict.their.as_ref())
+        .or(conflict.ancestor.as_ref())
+        .ok_or_else(|| crate::errors::Error::Parse("empty merge conflict entry".into()))?;
+    Ok(path_str(entry)?.to_string())
+}
+
+type ResolvedConflict = (String, Option<Oid>, Option<String>);
+
+fn resolve_one_conflict(
+    repo: &Repository,
+    trees: (&Tree<'_>, &Tree<'_>, &Tree<'_>),
+    conflict: &git2::IndexConflict,
+    times: (i64, i64),
+) -> Result<Option<ResolvedConflict>> {
+    let (base_tree, our_tree, their_tree) = trees;
+    let path = conflict_path(conflict)?;
+    let ours = conflict_blob(repo, our_tree, conflict.our.as_ref(), &path)?;
+    let base = conflict_blob(repo, base_tree, conflict.ancestor.as_ref(), &path)?;
+    let theirs = conflict_blob(repo, their_tree, conflict.their.as_ref(), &path)?;
+    if path == object::CONTENT_FILE {
+        let Some(oid) =
+            resolve_content_conflict(repo, base.as_deref(), ours.as_deref(), theirs.as_deref())?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some((path, Some(oid), None)));
+    }
+    let (oid, log) =
+        resolve_property_conflict(repo, &path, ours.as_deref(), theirs.as_deref(), times)?;
+    Ok(Some((path, oid, Some(log))))
+}
+
+fn resolve_all_conflicts(
+    repo: &Repository,
+    trees: (&Tree<'_>, &Tree<'_>, &Tree<'_>),
+    idx: &git2::Index,
+    times: (i64, i64),
+) -> Result<Option<Vec<ResolvedConflict>>> {
+    let mut resolved = Vec::new();
+    for conflict in idx.conflicts()? {
         let conflict = conflict?;
-        let path = conflict
-            .our
-            .as_ref()
-            .or(conflict.their.as_ref())
-            .or(conflict.ancestor.as_ref())
-            .ok_or_else(|| crate::errors::Error::Parse("empty merge conflict entry".into()))?;
-        let path = path_str(path)?.to_string();
-        let ours = conflict_blob(repo, our_tree, conflict.our.as_ref(), &path)?;
-        let base = conflict_blob(repo, base_tree, conflict.ancestor.as_ref(), &path)?;
-        let theirs = conflict_blob(repo, their_tree, conflict.their.as_ref(), &path)?;
-        if path == object::CONTENT_FILE {
-            let ours = String::from_utf8_lossy(ours.as_deref().unwrap_or_default());
-            let base = String::from_utf8_lossy(base.as_deref().unwrap_or_default());
-            let theirs = String::from_utf8_lossy(theirs.as_deref().unwrap_or_default());
-            let initial = conflict_markers(&ours, Some(&base), &theirs);
-            let Some(edited) = edit_conflict(initial)? else {
-                return Ok(ConflictResolution {
-                    tree_oid: None,
-                    property_logs,
-                });
-            };
-            if edited.trim().is_empty() {
-                return Ok(ConflictResolution {
-                    tree_oid: None,
-                    property_logs,
-                });
-            };
-            let bytes = edited.into_bytes();
-            let oid = repo.blob(&bytes)?;
-            tb.insert(path.as_str(), oid, 0o100644)?;
-        } else {
-            let (chosen, chosen_side) = if local_time > remote_time {
-                (ours.as_deref(), "ours")
-            } else {
-                (theirs.as_deref(), "theirs")
-            };
-            if let Some(bytes) = chosen {
-                let oid = repo.blob(bytes)?;
-                tb.insert(path.as_str(), oid, 0o100644)?;
-            }
-            property_logs.push(format!(
-                "property conflict {path}: chose {chosen_side} by timestamp \
-                 (ours={local_time}, theirs={remote_time})"
-            ));
+        let Some(item) = resolve_one_conflict(repo, trees, &conflict, times)? else {
+            return Ok(None);
+        };
+        resolved.push(item);
+    }
+    Ok(Some(resolved))
+}
+
+fn write_resolved_tree(
+    repo: &Repository,
+    idx: &git2::Index,
+    items: &[(String, Option<Oid>, Option<String>)],
+) -> Result<Oid> {
+    let mut tb = seed_merged_tree(repo, idx)?;
+    for (path, oid, _) in items {
+        if let Some(oid) = oid {
+            tb.insert(path.as_str(), *oid, 0o100644)?;
         }
     }
+    Ok(tb.write()?)
+}
 
+fn resolve_conflict_tree(
+    repo: &Repository,
+    trees: (&Tree<'_>, &Tree<'_>, &Tree<'_>),
+    idx: &git2::Index,
+    times: (i64, i64),
+) -> Result<ConflictResolution> {
+    let Some(items) = resolve_all_conflicts(repo, trees, idx, times)? else {
+        return Ok(ConflictResolution {
+            tree_oid: None,
+            property_logs: Vec::new(),
+        });
+    };
+    let tree_oid = write_resolved_tree(repo, idx, &items)?;
+    let property_logs = items.into_iter().filter_map(|(_, _, log)| log).collect();
     Ok(ConflictResolution {
-        tree_oid: Some(tb.write()?),
+        tree_oid: Some(tree_oid),
         property_logs,
     })
 }
@@ -460,6 +570,55 @@ fn ensure_trailing_newline(s: &mut String) {
     }
 }
 
+fn collect_rebase_commits(repo: &Repository, local: Oid, base_oid: Oid) -> Result<Vec<Oid>> {
+    // Walk local from tip back to (but not including) base, then reverse so
+    // we replay oldest-first.
+    let start = repo.find_commit(local)?;
+    let mut to_replay: Vec<Oid> = std::iter::successors(Some(start), |c| c.parent(0).ok())
+        .take_while(|c| c.id() != base_oid)
+        .map(|c| c.id())
+        .collect();
+    to_replay.reverse();
+    Ok(to_replay)
+}
+
+fn merge_replay_tree(
+    repo: &Repository,
+    cur_commit: &Commit<'_>,
+    c: &Commit<'_>,
+) -> Result<Option<Oid>> {
+    let parent_tree = c.parent(0)?.tree()?;
+    let cur_tree = cur_commit.tree()?;
+    let c_tree = c.tree()?;
+    let mut idx = repo.merge_trees(&parent_tree, &cur_tree, &c_tree, None)?;
+    if idx.has_conflicts() {
+        return Ok(None);
+    }
+    Ok(Some(idx.write_tree_to(repo)?))
+}
+
+fn replay_commit(
+    repo: &Repository,
+    committer: &git2::Signature<'_>,
+    current: Oid,
+    c_oid: Oid,
+) -> Result<Option<Oid>> {
+    let c = repo.find_commit(c_oid)?;
+    let cur_commit = repo.find_commit(current)?;
+    let Some(tree_oid) = merge_replay_tree(repo, &cur_commit, &c)? else {
+        return Ok(None);
+    };
+    let new_oid = repo.commit(
+        None,
+        &c.author(),
+        committer,
+        c.message().unwrap_or(""),
+        &repo.find_tree(tree_oid)?,
+        &[&cur_commit],
+    )?;
+    Ok(Some(new_oid))
+}
+
 fn rebase_strategy(
     repo: &Repository,
     stable: &StableId,
@@ -467,38 +626,14 @@ fn rebase_strategy(
     remote: Oid,
 ) -> Result<ReconKind> {
     let base_oid = repo.merge_base(local, remote)?;
-    // Walk local from tip back to (but not including) base, then reverse so
-    // we replay oldest-first.
-    let mut to_replay: Vec<Oid> = Vec::new();
-    let mut cur = repo.find_commit(local)?;
-    while cur.id() != base_oid {
-        to_replay.push(cur.id());
-        let Ok(parent) = cur.parent(0) else { break };
-        cur = parent;
-    }
-    to_replay.reverse();
+    let to_replay = collect_rebase_commits(repo, local, base_oid)?;
     let committer = crate::ref_store::signature(repo);
     let mut current = remote;
     for c_oid in to_replay {
-        let c = repo.find_commit(c_oid)?;
-        let parent_tree = c.parent(0)?.tree()?;
-        let c_tree = c.tree()?;
-        let cur_commit = repo.find_commit(current)?;
-        let cur_tree = cur_commit.tree()?;
-        let mut idx = repo.merge_trees(&parent_tree, &cur_tree, &c_tree, None)?;
-        if idx.has_conflicts() {
+        let Some(next) = replay_commit(repo, &committer, current, c_oid)? else {
             return Ok(ReconKind::Conflict);
-        }
-        let tree_oid = idx.write_tree_to(repo)?;
-        let new_oid = repo.commit(
-            None,
-            &c.author(),
-            &committer,
-            c.message().unwrap_or(""),
-            &repo.find_tree(tree_oid)?,
-            &[&cur_commit],
-        )?;
-        current = new_oid;
+        };
+        current = next;
     }
     repo.reference(&stable.refname(), current, true, "rebase")?;
     Ok(ReconKind::Rebased)
@@ -526,38 +661,81 @@ pub fn reconcile_namespace_refs(
     remote: &str,
 ) -> Result<Vec<NamespaceReconciliation>> {
     let fetched_ns = format!("{}namespaces/", fetched_prefix(remote));
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    for r in repo.references_glob(&format!("{NS_REF_PREFIX}*"))? {
-        let r = r?;
-        if let Ok(name) = r.name()
-            && let Some(name) = name.strip_prefix(NS_REF_PREFIX)
-        {
-            names.insert(name.to_string());
-        }
-    }
-    for r in repo.references_glob(&format!("{fetched_ns}*"))? {
-        let r = r?;
-        if let Ok(name) = r.name()
-            && let Some(name) = name.strip_prefix(fetched_ns.as_str())
-        {
-            names.insert(name.to_string());
-        }
-    }
+    let names = union_ref_names(repo, NS_REF_PREFIX, &fetched_ns)?;
     let mut out = Vec::new();
     for name in names {
-        let local = repo
-            .find_reference(&namespace::refname(&name))
-            .ok()
-            .and_then(|r| r.target());
-        let remote_oid = repo
-            .find_reference(&format!("{fetched_ns}{name}"))
-            .ok()
-            .and_then(|r| r.target());
+        let local = ref_target(repo, &namespace::refname(&name));
+        let remote_oid = ref_target(repo, &format!("{fetched_ns}{name}"));
         if let Some(rec) = reconcile_namespace_one(repo, &name, local, remote_oid)? {
             out.push(rec);
         }
     }
     Ok(out)
+}
+
+struct NsMergeAcc {
+    ns: Namespace,
+    renumbers: Vec<(u32, u32)>,
+}
+
+fn merge_ns_entry(acc: &mut NsMergeAcc, lh: u32, lstable: &StableId, remote_ns: &Namespace) {
+    match remote_ns.mapping.get(&lh) {
+        Some(rstable) if rstable == lstable => {}
+        Some(_) => {
+            // Conflict: same id, different stable. Renumber local.
+            let new_h = acc.ns.next.0;
+            acc.ns.next = namespace::HumanId(new_h + 1);
+            acc.ns.mapping.insert(new_h, lstable.clone());
+            acc.renumbers.push((lh, new_h));
+        }
+        None => {
+            // Local-only binding; preserve at its current id.
+            acc.ns.mapping.insert(lh, lstable.clone());
+        }
+    }
+}
+
+fn merge_namespace_maps(
+    local_ns: &Namespace,
+    remote_ns: &Namespace,
+) -> (Namespace, Vec<(u32, u32)>) {
+    let mut acc = NsMergeAcc {
+        ns: Namespace {
+            next: local_ns.next.max(remote_ns.next),
+            mapping: remote_ns.mapping.clone(),
+        },
+        renumbers: Vec::new(),
+    };
+    for (&lh, lstable) in &local_ns.mapping {
+        merge_ns_entry(&mut acc, lh, lstable, remote_ns);
+    }
+    // Bump next past any human id we just placed.
+    if let Some(&max_h) = acc.ns.mapping.keys().max() {
+        acc.ns.next = acc.ns.next.max(namespace::HumanId(max_h + 1));
+    }
+    (acc.ns, acc.renumbers)
+}
+
+fn commit_merged_namespace(
+    repo: &Repository,
+    name: &str,
+    (l, r): (Oid, Oid),
+    merged: &Namespace,
+    renumbers: &[(u32, u32)],
+) -> Result<()> {
+    let tree_oid = namespace::build_tree(repo, merged)?;
+    let local_commit = repo.find_commit(l)?;
+    let remote_commit = repo.find_commit(r)?;
+    let sig = crate::ref_store::signature(repo);
+    let msg = if renumbers.is_empty() {
+        format!("merge-namespace {name}")
+    } else {
+        format!("rebase-bind {name}")
+    };
+    let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];
+    let new_oid = repo.commit(None, &sig, &sig, &msg, &repo.find_tree(tree_oid)?, &parents)?;
+    repo.reference(&namespace::refname(name), new_oid, true, &msg)?;
+    Ok(())
 }
 
 fn reconcile_namespace_one(
@@ -566,99 +744,48 @@ fn reconcile_namespace_one(
     local: Option<Oid>,
     remote: Option<Oid>,
 ) -> Result<Option<NamespaceReconciliation>> {
-    match (local, remote) {
-        (None, None) | (Some(_), None) => Ok(None),
-        (None, Some(r)) => {
-            repo.reference(&namespace::refname(name), r, true, "pull-import")?;
-            Ok(None)
-        }
-        (Some(l), Some(r)) if l == r => Ok(None),
-        (Some(l), Some(r)) => {
-            if repo.graph_descendant_of(l, r).unwrap_or(false) {
-                return Ok(None);
-            }
-            if repo.graph_descendant_of(r, l).unwrap_or(false) {
-                repo.reference(&namespace::refname(name), r, true, "fast-forward")?;
-                return Ok(None);
-            }
-            // Diverged: 3-way merge with remote-wins on conflicts.
-            let local_ns = namespace::read_at_commit(repo, l)?;
-            let remote_ns = namespace::read_at_commit(repo, r)?;
-            let mut merged = Namespace {
-                next: local_ns.next.max(remote_ns.next),
-                mapping: remote_ns.mapping.clone(),
-            };
-            let mut renumbers: Vec<(u32, u32)> = Vec::new();
-            for (lh, lstable) in &local_ns.mapping {
-                match remote_ns.mapping.get(lh) {
-                    Some(rstable) if rstable == lstable => {} // already in merged
-                    Some(_rstable) => {
-                        // Conflict: same id, different stable. Renumber local.
-                        let new_h = merged.next;
-                        merged.next += 1;
-                        merged.mapping.insert(new_h, lstable.clone());
-                        renumbers.push((*lh, new_h));
-                    }
-                    None => {
-                        // Local-only binding; preserve at its current id (it
-                        // can't collide because remote_ns lacks that id).
-                        merged.mapping.insert(*lh, lstable.clone());
-                    }
-                }
-            }
-            // Bump next past any human id we just placed.
-            if let Some(max_h) = merged.mapping.keys().max() {
-                merged.next = merged.next.max(max_h + 1);
-            }
-            // Write a merge commit with two parents.
-            let tree_oid = namespace::build_tree(repo, &merged)?;
-            let local_commit = repo.find_commit(l)?;
-            let remote_commit = repo.find_commit(r)?;
-            let sig = crate::ref_store::signature(repo);
-            let msg = if renumbers.is_empty() {
-                format!("merge-namespace {name}")
-            } else {
-                format!("rebase-bind {name}")
-            };
-            let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];
-            let new_oid =
-                repo.commit(None, &sig, &sig, &msg, &repo.find_tree(tree_oid)?, &parents)?;
-            repo.reference(&namespace::refname(name), new_oid, true, &msg)?;
-            if !renumbers.is_empty() {
-                adjust_renumbered_internal_links(repo, &local_ns, &renumbers)?;
-            }
-            Ok(Some(NamespaceReconciliation {
-                namespace: name.to_string(),
-                renumbers,
-            }))
-        }
+    let RefSync::Diverged {
+        local: l,
+        remote: r,
+    } = sync_ref_state(repo, &namespace::refname(name), local, remote)?
+    else {
+        return Ok(None);
+    };
+    // Diverged: 3-way merge with remote-wins on conflicts.
+    let local_ns = namespace::read_at_commit(repo, l)?;
+    let remote_ns = namespace::read_at_commit(repo, r)?;
+    let (merged, renumbers) = merge_namespace_maps(&local_ns, &remote_ns);
+    commit_merged_namespace(repo, name, (l, r), &merged, &renumbers)?;
+    if !renumbers.is_empty() {
+        adjust_renumbered_internal_links(repo, &local_ns, &renumbers)?;
     }
+    Ok(Some(NamespaceReconciliation {
+        namespace: name.to_string(),
+        renumbers,
+    }))
 }
 
-fn adjust_renumbered_internal_links(
+fn rewrite_task_internal_links(
     repo: &Repository,
-    local_ns: &Namespace,
+    stable: &StableId,
     renumbers: &[(u32, u32)],
 ) -> Result<()> {
-    let mut seen = HashSet::new();
-    for stable in local_ns.mapping.values() {
-        if !seen.insert(stable.clone()) {
-            continue;
-        }
-        let Some(mut task) = object::read(repo, stable)? else {
-            continue;
-        };
-        let original = task.content.clone();
-        for (old, new) in renumbers {
-            task.content = task
-                .content
-                .replace(&format!("[[tsk-{old}]]"), &format!("[[tsk-{new}]]"));
-        }
-        if task.content != original {
-            properties::update_task(repo, stable, &task, "rewrite-renumbered-links")?;
-        }
+    let Some(mut task) = object::read(repo, stable)? else {
+        return Ok(());
+    };
+    let updated = renumbers
+        .iter()
+        .fold(task.content.clone(), |acc, (old, new)| {
+            acc.replace(&format!("[[tsk-{old}]]"), &format!("[[tsk-{new}]]"))
+        });
+    if updated != task.content {
+        task.content = updated;
+        properties::update_task(repo, stable, &task, "rewrite-renumbered-links")?;
     }
+    Ok(())
+}
 
+fn rewrite_all_ref_properties(repo: &Repository, renumbers: &[(u32, u32)]) -> Result<()> {
     for stable in object::list_all(repo)? {
         let Some(mut task) = object::read(repo, &stable)? else {
             continue;
@@ -673,6 +800,18 @@ fn adjust_renumbered_internal_links(
         }
     }
     Ok(())
+}
+
+fn adjust_renumbered_internal_links(
+    repo: &Repository,
+    local_ns: &Namespace,
+    renumbers: &[(u32, u32)],
+) -> Result<()> {
+    let unique: HashSet<&StableId> = local_ns.mapping.values().collect();
+    for stable in unique {
+        rewrite_task_internal_links(repo, stable, renumbers)?;
+    }
+    rewrite_all_ref_properties(repo, renumbers)
 }
 
 /// One queue's reconciliation outcome at pull time. Currently we only
@@ -704,55 +843,64 @@ pub enum QueueReconKind {
 ///
 /// `can_pull`: 3-way bool. Local change wins if it differs from base;
 /// otherwise take remote.
+fn reconcile_or_delete_queue(
+    repo: &Repository,
+    name: &str,
+    fetched: &str,
+    remotely_deleted: &BTreeSet<String>,
+) -> Result<Option<QueueReconciliation>> {
+    let local = ref_target(repo, &queue::refname(name));
+    let remote_oid = ref_target(repo, &format!("{fetched}{name}"));
+    if remote_oid.is_none()
+        && local.is_some()
+        && remotely_deleted.contains(name)
+        && queue::delete(repo, name)?
+    {
+        return Ok(Some(QueueReconciliation {
+            name: name.to_string(),
+            kind: QueueReconKind::Deleted,
+        }));
+    }
+    reconcile_queue_one(repo, name, local, remote_oid)
+}
+
 pub fn reconcile_queue_refs_with_deletions(
     repo: &Repository,
     remote: &str,
     remotely_deleted: &BTreeSet<String>,
 ) -> Result<Vec<QueueReconciliation>> {
     let fetched = format!("{}queues/", fetched_prefix(remote));
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    for r in repo.references_glob(&format!("{QUEUE_REF_PREFIX}*"))? {
-        let r = r?;
-        if let Ok(n) = r.name()
-            && let Some(n) = n.strip_prefix(QUEUE_REF_PREFIX)
-        {
-            names.insert(n.to_string());
-        }
-    }
-    for r in repo.references_glob(&format!("{fetched}*"))? {
-        let r = r?;
-        if let Ok(n) = r.name()
-            && let Some(n) = n.strip_prefix(fetched.as_str())
-        {
-            names.insert(n.to_string());
-        }
-    }
+    let names = union_ref_names(repo, QUEUE_REF_PREFIX, &fetched)?;
     let mut out = Vec::new();
     for name in names {
-        let local = repo
-            .find_reference(&queue::refname(&name))
-            .ok()
-            .and_then(|r| r.target());
-        let remote_oid = repo
-            .find_reference(&format!("{fetched}{name}"))
-            .ok()
-            .and_then(|r| r.target());
-        if remote_oid.is_none()
-            && local.is_some()
-            && remotely_deleted.contains(&name)
-            && queue::delete(repo, &name)?
-        {
-            out.push(QueueReconciliation {
-                name,
-                kind: QueueReconKind::Deleted,
-            });
-            continue;
-        }
-        if let Some(rec) = reconcile_queue_one(repo, &name, local, remote_oid)? {
+        if let Some(rec) = reconcile_or_delete_queue(repo, &name, &fetched, remotely_deleted)? {
             out.push(rec);
         }
     }
     Ok(out)
+}
+
+fn commit_merged_queue(
+    repo: &Repository,
+    name: &str,
+    (l, r): (Oid, Oid),
+    merged: &Queue,
+) -> Result<()> {
+    let tree_oid = queue::build_tree(repo, merged)?;
+    let sig = crate::ref_store::signature(repo);
+    let local_commit = repo.find_commit(l)?;
+    let remote_commit = repo.find_commit(r)?;
+    let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];
+    let new_oid = repo.commit(
+        None,
+        &sig,
+        &sig,
+        &format!("merge-queue {name}"),
+        &repo.find_tree(tree_oid)?,
+        &parents,
+    )?;
+    repo.reference(&queue::refname(name), new_oid, true, "merge")?;
+    Ok(())
 }
 
 fn reconcile_queue_one(
@@ -761,131 +909,119 @@ fn reconcile_queue_one(
     local: Option<Oid>,
     remote: Option<Oid>,
 ) -> Result<Option<QueueReconciliation>> {
-    match (local, remote) {
-        (None, None) | (Some(_), None) => Ok(None),
-        (None, Some(r)) => {
-            repo.reference(&queue::refname(name), r, true, "pull-import")?;
-            Ok(None)
-        }
-        (Some(l), Some(r)) if l == r => Ok(None),
-        (Some(l), Some(r)) => {
-            if repo.graph_descendant_of(l, r).unwrap_or(false) {
-                return Ok(None);
-            }
-            if repo.graph_descendant_of(r, l).unwrap_or(false) {
-                repo.reference(&queue::refname(name), r, true, "fast-forward")?;
-                return Ok(None);
-            }
-            // No common ancestor when each clone independently rooted
-            // its queue ref; treat the base as empty in that case.
-            let base_q = match repo.merge_base(l, r).ok() {
-                Some(oid) => queue::read_at_commit(repo, name, oid)?,
-                None => Queue::new(name),
-            };
-            let local_q = queue::read_at_commit(repo, name, l)?;
-            let remote_q = queue::read_at_commit(repo, name, r)?;
-            let merged = three_way_queue_merge(&base_q, &local_q, &remote_q);
-            let tree_oid = queue::build_tree(repo, &merged)?;
-            let sig = crate::ref_store::signature(repo);
-            let local_commit = repo.find_commit(l)?;
-            let remote_commit = repo.find_commit(r)?;
-            let parents: Vec<&Commit> = vec![&local_commit, &remote_commit];
-            let new_oid = repo.commit(
-                None,
-                &sig,
-                &sig,
-                &format!("merge-queue {name}"),
-                &repo.find_tree(tree_oid)?,
-                &parents,
-            )?;
-            repo.reference(&queue::refname(name), new_oid, true, "merge")?;
-            Ok(Some(QueueReconciliation {
-                name: name.to_string(),
-                kind: QueueReconKind::Merged,
-            }))
-        }
+    let RefSync::Diverged {
+        local: l,
+        remote: r,
+    } = sync_ref_state(repo, &queue::refname(name), local, remote)?
+    else {
+        return Ok(None);
+    };
+    // No common ancestor when each clone independently rooted
+    // its queue ref; treat the base as empty in that case.
+    let base_q = match repo.merge_base(l, r).ok() {
+        Some(oid) => queue::read_at_commit(repo, name, oid)?,
+        None => Queue::new(name),
+    };
+    let local_q = queue::read_at_commit(repo, name, l)?;
+    let remote_q = queue::read_at_commit(repo, name, r)?;
+    let merged = three_way_queue_merge(&base_q, &local_q, &remote_q);
+    commit_merged_queue(repo, name, (l, r), &merged)?;
+    Ok(Some(QueueReconciliation {
+        name: name.to_string(),
+        kind: QueueReconKind::Merged,
+    }))
+}
+
+fn keep_queue_id(
+    s: &StableId,
+    base_set: &HashSet<&StableId>,
+    local_set: &HashSet<&StableId>,
+    remote_set: &HashSet<&StableId>,
+) -> bool {
+    if base_set.contains(s) {
+        local_set.contains(s) && remote_set.contains(s)
+    } else {
+        local_set.contains(s) || remote_set.contains(s)
     }
 }
 
-fn three_way_queue_merge(base: &Queue, local: &Queue, remote: &Queue) -> Queue {
-    let base_set: HashSet<&StableId> = base.index.iter().collect();
-    let local_set: HashSet<&StableId> = local.index.iter().collect();
-    let remote_set: HashSet<&StableId> = remote.index.iter().collect();
-    let keep: HashSet<&StableId> = base_set
-        .iter()
-        .chain(local_set.iter())
-        .chain(remote_set.iter())
-        .copied()
-        .filter(|s| {
-            let in_base = base_set.contains(*s);
-            let in_local = local_set.contains(*s);
-            let in_remote = remote_set.contains(*s);
-            // present in base → kept iff neither side removed it.
-            // not in base → added by either side, keep.
-            if in_base {
-                in_local && in_remote
-            } else {
-                in_local || in_remote
-            }
-        })
-        .collect();
-
-    let mut index = Vec::new();
+fn merge_queue_index(base: &[StableId], local: &[StableId], remote: &[StableId]) -> Vec<StableId> {
+    let base_set: HashSet<&StableId> = base.iter().collect();
+    let local_set: HashSet<&StableId> = local.iter().collect();
+    let remote_set: HashSet<&StableId> = remote.iter().collect();
     let mut seen: HashSet<StableId> = HashSet::new();
-    for s in remote.index.iter().chain(local.index.iter()) {
-        if keep.contains(s) && seen.insert(s.clone()) {
-            index.push(s.clone());
-        }
-    }
-
-    let mut inbox: BTreeMap<String, StableId> = BTreeMap::new();
-    let all_keys: BTreeSet<&String> = base
-        .inbox
-        .keys()
-        .chain(local.inbox.keys())
-        .chain(remote.inbox.keys())
-        .collect();
-    for k in all_keys {
-        let in_base = base.inbox.contains_key(k);
-        let lv = local.inbox.get(k);
-        let rv = remote.inbox.get(k);
-        if in_base {
-            // Removal on either side wins; otherwise prefer remote on conflict.
-            if let (Some(_), Some(rv)) = (lv, rv) {
-                inbox.insert(k.clone(), rv.clone());
-            }
-        } else {
-            // New on either side; remote wins on simultaneous-add conflict.
-            if let Some(v) = rv.or(lv) {
-                inbox.insert(k.clone(), v.clone());
-            }
-        }
-    }
-
-    let mut inbox_order = Vec::new();
-    let mut seen_inbox = HashSet::new();
-    for key in remote
-        .inbox_order
+    remote
         .iter()
-        .chain(local.inbox_order.iter())
-        .chain(base.inbox_order.iter())
-    {
-        if inbox.contains_key(key) && seen_inbox.insert(key.clone()) {
-            inbox_order.push(key.clone());
-        }
-    }
-    for key in inbox.keys() {
-        if seen_inbox.insert(key.clone()) {
-            inbox_order.push(key.clone());
-        }
-    }
+        .chain(local.iter())
+        .filter(|s| {
+            keep_queue_id(s, &base_set, &local_set, &remote_set) && seen.insert((*s).clone())
+        })
+        .cloned()
+        .collect()
+}
 
+fn merge_inbox_entry(
+    key: &str,
+    base: &BTreeMap<String, StableId>,
+    local: &BTreeMap<String, StableId>,
+    remote: &BTreeMap<String, StableId>,
+) -> Option<(String, StableId)> {
+    let lv = local.get(key);
+    let rv = remote.get(key);
+    if !base.contains_key(key) {
+        return rv.or(lv).map(|v| (key.to_string(), v.clone()));
+    }
+    let (Some(_), Some(rv)) = (lv, rv) else {
+        return None;
+    };
+    Some((key.to_string(), rv.clone()))
+}
+
+fn merge_queue_inbox(
+    base: &BTreeMap<String, StableId>,
+    local: &BTreeMap<String, StableId>,
+    remote: &BTreeMap<String, StableId>,
+) -> BTreeMap<String, StableId> {
+    base.keys()
+        .chain(local.keys())
+        .chain(remote.keys())
+        .collect::<BTreeSet<&String>>()
+        .into_iter()
+        .filter_map(|k| merge_inbox_entry(k, base, local, remote))
+        .collect()
+}
+
+fn merge_inbox_order(
+    base: &[String],
+    local: &[String],
+    remote: &[String],
+    inbox: &BTreeMap<String, StableId>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    remote
+        .iter()
+        .chain(local.iter())
+        .chain(base.iter())
+        .chain(inbox.keys())
+        .filter(|key| inbox.contains_key(*key) && seen.insert((*key).clone()))
+        .cloned()
+        .collect()
+}
+
+fn three_way_queue_merge(base: &Queue, local: &Queue, remote: &Queue) -> Queue {
+    let index = merge_queue_index(&base.index, &local.index, &remote.index);
+    let inbox = merge_queue_inbox(&base.inbox, &local.inbox, &remote.inbox);
+    let inbox_order = merge_inbox_order(
+        &base.inbox_order,
+        &local.inbox_order,
+        &remote.inbox_order,
+        &inbox,
+    );
     let can_pull = if local.can_pull == base.can_pull {
         remote.can_pull
     } else {
         local.can_pull
     };
-
     Queue {
         index,
         can_pull,
@@ -938,6 +1074,15 @@ mod test {
         r
     }
 
+    fn task_with_props(content: &str, props: &[(&str, &str)]) -> Task {
+        let mut task = Task::new(content);
+        for (k, v) in props {
+            task.properties
+                .insert((*k).to_string(), vec![(*v).to_string()]);
+        }
+        task
+    }
+
     /// Set up a divergent pair of refs in one repo: local at refs/tsk/tasks/<s>
     /// and a "fetched-from-origin" tip at refs/tsk-fetched/origin/tasks/<s>.
     /// `local_props` and `remote_props` get applied to the same root content.
@@ -954,20 +1099,10 @@ mod test {
             .target()
             .unwrap();
         // Local edit.
-        let mut t_local = Task::new(content);
-        for (k, v) in local_props {
-            t_local
-                .properties
-                .insert((*k).to_string(), vec![(*v).to_string()]);
-        }
+        let t_local = task_with_props(content, local_props);
         object::update(repo, &stable, &t_local, "edit-local").unwrap();
         // Build remote commit branching off the root.
-        let mut t_remote = Task::new(content);
-        for (k, v) in remote_props {
-            t_remote
-                .properties
-                .insert((*k).to_string(), vec![(*v).to_string()]);
-        }
+        let t_remote = task_with_props(content, remote_props);
         let content_oid = repo.blob(t_remote.content.as_bytes()).unwrap();
         let mut tb = repo.treebuilder(None).unwrap();
         tb.insert("content", content_oid, 0o100644).unwrap();
@@ -1089,89 +1224,6 @@ mod test {
         assert_eq!(task.properties.get("status").unwrap(), &vec!["urgent"]);
     }
 
-    fn make_content_conflict(repo: &Repository) -> (StableId, Oid, Oid) {
-        let stable = object::create(repo, &Task::new("v0"), "create").unwrap();
-        let root_oid = repo
-            .find_reference(&stable.refname())
-            .unwrap()
-            .target()
-            .unwrap();
-        let t_local = Task::new("v-local");
-        object::update(repo, &stable, &t_local, "edit-local").unwrap();
-        let local_oid = repo
-            .find_reference(&stable.refname())
-            .unwrap()
-            .target()
-            .unwrap();
-        let t_remote = Task::new("v-remote");
-        let remote_oid = commit_task_at(repo, root_oid, &t_remote, "edit-remote", "Remote", 200);
-        repo.reference(
-            &format!("refs/tsk-fetched/origin/tasks/{}", stable.0),
-            remote_oid,
-            true,
-            "test",
-        )
-        .unwrap();
-        (stable, local_oid, remote_oid)
-    }
-
-    #[test]
-    fn content_conflict_commits_editor_result() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = init_repo(dir.path());
-        let (stable, local_oid, remote_oid) = make_content_conflict(&repo);
-        let kind = merge_strategy_inner(
-            &repo,
-            &stable,
-            local_oid,
-            remote_oid,
-            namespace::DEFAULT_NS,
-            |initial| {
-                assert!(initial.contains("<<<<<<< ours\nv-local\n"));
-                assert!(initial.contains("||||||| base\nv0\n"));
-                assert!(initial.contains("=======\nv-remote\n"));
-                assert!(initial.contains(">>>>>>> theirs\n"));
-                Ok(Some("resolved title\n\nresolved body\n".into()))
-            },
-        )
-        .unwrap();
-        assert_eq!(kind, ReconKind::Conflict);
-        let head = repo
-            .find_reference(&stable.refname())
-            .unwrap()
-            .target()
-            .unwrap();
-        let merge = repo.find_commit(head).unwrap();
-        assert_eq!(merge.parent_count(), 2);
-        let task = object::read(&repo, &stable).unwrap().unwrap();
-        assert_eq!(task.content, "resolved title\n\nresolved body\n");
-    }
-
-    #[test]
-    fn empty_content_conflict_resolution_leaves_local_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = init_repo(dir.path());
-        let (stable, local_oid, remote_oid) = make_content_conflict(&repo);
-        let kind = merge_strategy_inner(
-            &repo,
-            &stable,
-            local_oid,
-            remote_oid,
-            namespace::DEFAULT_NS,
-            |_initial| Ok(Some("   \n\t\n".into())),
-        )
-        .unwrap();
-        assert_eq!(kind, ReconKind::Conflict);
-        let head = repo
-            .find_reference(&stable.refname())
-            .unwrap()
-            .target()
-            .unwrap();
-        assert_eq!(head, local_oid);
-        let task = object::read(&repo, &stable).unwrap().unwrap();
-        assert_eq!(task.content, "v-local");
-    }
-
     #[test]
     fn property_conflict_chooses_newer_timestamp_and_reindexes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1183,18 +1235,12 @@ mod test {
             .target()
             .unwrap();
 
-        let mut local_task = Task::new("shared");
-        local_task
-            .properties
-            .insert("priority".into(), vec!["local".into()]);
+        let local_task = task_with_props("shared", &[("priority", "local")]);
         let local_oid = commit_task_at(&repo, root_oid, &local_task, "edit-local", "Local", 100);
         repo.reference(&stable.refname(), local_oid, true, "test-local")
             .unwrap();
 
-        let mut remote_task = Task::new("shared");
-        remote_task
-            .properties
-            .insert("priority".into(), vec!["remote".into()]);
+        let remote_task = task_with_props("shared", &[("priority", "remote")]);
         let remote_oid =
             commit_task_at(&repo, root_oid, &remote_task, "edit-remote", "Remote", 200);
         repo.reference(

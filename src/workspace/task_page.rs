@@ -64,7 +64,7 @@ impl TaskReader<'_> {
                 &active
             }
         };
-        namespace::lookup(&self.repo, name, id.0)
+        namespace::lookup(&self.repo, name, namespace::HumanId(id.0))
     }
 
     pub(crate) fn resolve_commit(&self, value: &str) -> Option<String> {

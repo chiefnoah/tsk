@@ -6,7 +6,9 @@ use crate::errors::{self, Result};
 use crate::hooks::{self, HookId};
 use crate::id::Id;
 use crate::presentation::format_unix;
-use crate::workspace::{self, InboxItem, LogCommit, QueueEnd, TaskIdentifier, Workspace};
+use crate::workspace::{
+    self, InboxItem, LogCommit, QueueEnd, QueueOffset, TaskIdentifier, Workspace,
+};
 use crate::{fzf, merge, task};
 use edit::{Builder, edit as open_editor, edit_with_builder};
 use std::collections::{BTreeMap, HashSet};
@@ -130,7 +132,11 @@ fn print_log_row(commit: &LogCommit) {
     // git-log --oneline-style: short oid, summary, then author + date below.
     let short = &commit.oid[..commit.oid.len().min(8)];
     println!("{short} {}", commit.summary);
-    println!("    {} ({})", commit.author, format_unix(commit.timestamp));
+    println!(
+        "    {} ({})",
+        commit.author,
+        format_unix(commit.timestamp.0)
+    );
 }
 
 // Give task buffers a file type that editors can associate with the language server.
@@ -420,7 +426,7 @@ impl TaskId {
             return Ok(self.into());
         }
         if !self.is_fuzzy() && matches!(empty, EmptyPick::TopOfStack) {
-            return Ok(TaskIdentifier::Relative(0));
+            return Ok(TaskIdentifier::Relative(QueueOffset(0)));
         }
         if !task_picker_allowed() {
             return Err(errors::Error::Parse(
@@ -455,8 +461,10 @@ impl From<TaskId> for TaskIdentifier {
         match v {
             TaskId::Id(id) => TaskIdentifier::Id(id.into()),
             TaskId::TskId(id) => TaskIdentifier::Id(id),
-            TaskId::Relative(offset) => TaskIdentifier::Relative(offset),
-            TaskId::Fuzzy | TaskId::FuzzyBody | TaskId::None => TaskIdentifier::Relative(0),
+            TaskId::Relative(offset) => TaskIdentifier::Relative(QueueOffset(offset)),
+            TaskId::Fuzzy | TaskId::FuzzyBody | TaskId::None => {
+                TaskIdentifier::Relative(QueueOffset(0))
+            }
         }
     }
 }
