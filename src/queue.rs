@@ -69,79 +69,122 @@ pub fn read(repo: &Repository, name: &str) -> Result<Queue> {
     read_at_commit(repo, name, target)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InboxSeq(pub u32);
+
+fn read_blob_text(repo: &Repository, tree: &git2::Tree<'_>, name: &str) -> Result<Option<String>> {
+    let Some(entry) = tree.get_name(name) else {
+        return Ok(None);
+    };
+    let blob = entry.to_object(repo)?.peel_to_blob()?;
+    Ok(Some(String::from_utf8_lossy(blob.content()).into_owned()))
+}
+
+fn non_empty_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn read_inbox_entry(
+    repo: &Repository,
+    entry: &git2::TreeEntry<'_>,
+) -> Result<Option<(String, StableId)>> {
+    let Ok(key) = entry.name() else {
+        return Ok(None);
+    };
+    let blob = entry.to_object(repo)?.peel_to_blob()?;
+    let stable = String::from_utf8_lossy(blob.content()).trim().to_string();
+    Ok((!stable.is_empty()).then_some((key.to_string(), StableId(stable))))
+}
+
+fn read_inbox(repo: &Repository, tree: &git2::Tree<'_>) -> Result<BTreeMap<String, StableId>> {
+    let mut inbox = BTreeMap::new();
+    let Some(entry) = tree.get_name(INBOX_DIR) else {
+        return Ok(inbox);
+    };
+    let inbox_tree = entry.to_object(repo)?.peel_to_tree()?;
+    for item in inbox_tree.iter() {
+        if let Some((key, stable)) = read_inbox_entry(repo, &item)? {
+            inbox.insert(key, stable);
+        }
+    }
+    Ok(inbox)
+}
+
 /// Read a queue from the tree of a specific commit (used by the queue
 /// merge driver to compare local and fetched-remote tips).
 pub fn read_at_commit(repo: &Repository, name: &str, commit_oid: Oid) -> Result<Queue> {
     let tree = repo.find_commit(commit_oid)?.tree()?;
-    let mut q = Queue::new(name);
-    if let Some(e) = tree.get_name(INDEX_FILE) {
-        let blob = e.to_object(repo)?.peel_to_blob()?;
-        q.index = String::from_utf8_lossy(blob.content())
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| StableId(l.trim().to_string()))
-            .collect();
+    let default_pull = name == DEFAULT_QUEUE;
+    let index = read_blob_text(repo, &tree, INDEX_FILE)?
+        .map(|t| non_empty_lines(&t).into_iter().map(StableId).collect())
+        .unwrap_or_default();
+    let can_pull = read_blob_text(repo, &tree, CAN_PULL_FILE)?
+        .map(|t| t.trim() == "true")
+        .unwrap_or(default_pull);
+    let raw_order = read_blob_text(repo, &tree, INBOX_INDEX_FILE)?
+        .map(|t| non_empty_lines(&t))
+        .unwrap_or_default();
+    let inbox = read_inbox(repo, &tree)?;
+    let inbox_order = normalize_inbox_order(&raw_order, &inbox);
+    Ok(Queue {
+        index,
+        can_pull,
+        inbox_order,
+        inbox,
+    })
+}
+
+fn build_inbox_tree(repo: &Repository, inbox: &BTreeMap<String, StableId>) -> Result<Oid> {
+    let mut ib = repo.treebuilder(None)?;
+    for (k, v) in inbox {
+        let oid = repo.blob(v.0.as_bytes())?;
+        ib.insert(k.as_str(), oid, 0o100644)?;
     }
-    if let Some(e) = tree.get_name(CAN_PULL_FILE) {
-        let blob = e.to_object(repo)?.peel_to_blob()?;
-        q.can_pull = String::from_utf8_lossy(blob.content()).trim() == "true";
+    Ok(ib.write()?)
+}
+
+fn insert_inbox_entries(
+    repo: &Repository,
+    tb: &mut git2::TreeBuilder<'_>,
+    q: &Queue,
+) -> Result<()> {
+    if q.inbox.is_empty() {
+        return Ok(());
     }
-    if let Some(e) = tree.get_name(INBOX_INDEX_FILE) {
-        let blob = e.to_object(repo)?.peel_to_blob()?;
-        q.inbox_order = String::from_utf8_lossy(blob.content())
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(ToString::to_string)
-            .collect();
-    }
-    if let Some(e) = tree.get_name(INBOX_DIR) {
-        let inbox_tree = e.to_object(repo)?.peel_to_tree()?;
-        for ie in inbox_tree.iter() {
-            let Ok(name) = ie.name() else { continue };
-            let blob = ie.to_object(repo)?.peel_to_blob()?;
-            let stable = String::from_utf8_lossy(blob.content()).trim().to_string();
-            if !stable.is_empty() {
-                q.inbox.insert(name.to_string(), StableId(stable));
-            }
-        }
-    }
-    normalize_inbox_order(&mut q);
-    Ok(q)
+    let order_text: String = q.inbox_order.iter().map(|k| format!("{k}\n")).collect();
+    let order_oid = repo.blob(order_text.as_bytes())?;
+    tb.insert(INBOX_INDEX_FILE, order_oid, 0o100644)?;
+    let ib_oid = build_inbox_tree(repo, &q.inbox)?;
+    tb.insert(INBOX_DIR, ib_oid, 0o040000)?;
+    Ok(())
 }
 
 pub fn build_tree(repo: &Repository, q: &Queue) -> Result<Oid> {
     let mut tb = repo.treebuilder(None)?;
     let index_text: String = q.index.iter().map(|s| format!("{}\n", s.0)).collect();
-    let index_oid = repo.blob(index_text.as_bytes())?;
-    tb.insert(INDEX_FILE, index_oid, 0o100644)?;
+    tb.insert(INDEX_FILE, repo.blob(index_text.as_bytes())?, 0o100644)?;
     let cp = if q.can_pull { "true\n" } else { "false\n" };
-    let cp_oid = repo.blob(cp.as_bytes())?;
-    tb.insert(CAN_PULL_FILE, cp_oid, 0o100644)?;
-    if !q.inbox.is_empty() {
-        let inbox_index_text: String = q.inbox_order.iter().map(|k| format!("{k}\n")).collect();
-        let inbox_index_oid = repo.blob(inbox_index_text.as_bytes())?;
-        tb.insert(INBOX_INDEX_FILE, inbox_index_oid, 0o100644)?;
-        let mut ib = repo.treebuilder(None)?;
-        for (k, v) in &q.inbox {
-            let oid = repo.blob(v.0.as_bytes())?;
-            ib.insert(k.as_str(), oid, 0o100644)?;
-        }
-        let ib_oid = ib.write()?;
-        tb.insert(INBOX_DIR, ib_oid, 0o040000)?;
-    }
+    tb.insert(CAN_PULL_FILE, repo.blob(cp.as_bytes())?, 0o100644)?;
+    insert_inbox_entries(repo, &mut tb, q)?;
     Ok(tb.write()?)
 }
 
-fn normalize_inbox_order(q: &mut Queue) {
-    let mut seen = std::collections::BTreeSet::new();
-    q.inbox_order
-        .retain(|key| q.inbox.contains_key(key) && seen.insert(key.clone()));
-    for key in q.inbox.keys() {
-        if !seen.contains(key) {
-            q.inbox_order.push(key.clone());
+fn normalize_inbox_order(order: &[String], inbox: &BTreeMap<String, StableId>) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in order
+        .iter()
+        .filter(|k| inbox.contains_key(*k))
+        .chain(inbox.keys())
+    {
+        if !out.contains(key) {
+            out.push(key.clone());
         }
     }
+    out
 }
 
 pub fn write(repo: &Repository, name: &str, q: &Queue, message: &str) -> Result<()> {
@@ -209,8 +252,8 @@ fn mutate_index<T>(
 /// Stable inbox key for a `(source-queue, sequence)` pair so re-assigns
 /// overwrite the same slot rather than piling up. Sequence is the per-source
 /// counter the caller maintains; we don't try to compute it here.
-pub fn inbox_key(src_queue: &str, src_seq: u32) -> String {
-    format!("{src_queue}-{src_seq}")
+pub fn inbox_key(src_queue: &str, src_seq: InboxSeq) -> String {
+    format!("{src_queue}-{}", src_seq.0)
 }
 
 /// Split at the last hyphen. Keep the stored suffix verbatim for return assignments.
@@ -309,7 +352,7 @@ mod test {
         let dir = tempfile::tempdir().unwrap();
         let repo = init_repo(dir.path());
         let s = object::create(&repo, &object::Task::new("a"), "c").unwrap();
-        let key = inbox_key("alice", 5);
+        let key = inbox_key("alice", InboxSeq(5));
         add_to_inbox(&repo, "bob", key.clone(), s.clone(), "assign").unwrap();
         let q = read(&repo, "bob").unwrap();
         assert_eq!(q.inbox.get(&key), Some(&s));

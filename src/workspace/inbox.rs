@@ -24,7 +24,7 @@ impl Workspace {
         queue::validate_name(target_queue)?;
         let (id, stable) = self.resolve_active_queue_member(identifier)?;
         let repo = self.repo()?;
-        let key = queue::inbox_key(&cur, id.0);
+        let key = queue::inbox_key(&cur, queue::InboxSeq(id.0));
         let assign_msg = self.queue_task_message("assign", id, &stable)?;
         queue::add_to_inbox(
             &repo,
@@ -91,16 +91,12 @@ impl Workspace {
     pub fn accept_inbox(&self, key: &str) -> Result<Id> {
         let repo = self.repo()?;
         let active_queue = self.queue()?;
-        let stable = queue::read(&repo, &active_queue)?
-            .inbox
-            .get(key)
-            .cloned()
-            .ok_or_else(|| Error::Parse(format!("Inbox item '{key}' not found")))?;
-        let human =
-            namespace::ensure_bound(&repo, &self.namespace()?, stable.clone(), "accept-bind")?;
-        let accept_msg = self.queue_task_message("accept", Id(human), &stable)?;
+        let stable = inbox_entry(&repo, &active_queue, key)?;
+        let active_ns = self.namespace()?;
+        let human = namespace::ensure_bound(&repo, &active_ns, stable.clone(), "accept-bind")?;
+        let accept_msg = format!("accept {active_ns}-{human} {stable}");
         queue::take_from_inbox(&repo, &active_queue, key, &accept_msg)?;
-        let push_msg = self.queue_task_message("accept-push", Id(human), &stable)?;
+        let push_msg = format!("accept-push {active_ns}-{human} {stable}");
         queue::push_top(&repo, &active_queue, stable, &push_msg)?;
         Ok(Id(human))
     }
@@ -110,11 +106,7 @@ impl Workspace {
     pub fn reject_inbox<'a>(&self, key: &'a str) -> Result<Option<&'a str>> {
         let repo = self.repo()?;
         let active_queue = self.queue()?;
-        let stable = queue::read(&repo, &active_queue)?
-            .inbox
-            .get(key)
-            .cloned()
-            .ok_or_else(|| Error::Parse(format!("Inbox item '{key}' not found")))?;
+        let stable = inbox_entry(&repo, &active_queue, key)?;
         let reject_msg = format!("reject {key} {stable}");
         let stable = queue::take_from_inbox(&repo, &active_queue, key, &reject_msg)?
             .ok_or_else(|| Error::Parse(format!("Inbox item '{key}' not found")))?;
@@ -191,4 +183,12 @@ impl Workspace {
     pub fn refs_for_inbox_pull(&self) -> Result<Vec<String>> {
         Ok(vec![queue::refname(&self.queue()?)])
     }
+}
+
+fn inbox_entry(repo: &Repository, active_queue: &str, key: &str) -> Result<StableId> {
+    queue::read(repo, active_queue)?
+        .inbox
+        .get(key)
+        .cloned()
+        .ok_or_else(|| Error::Parse(format!("Inbox item '{key}' not found")))
 }
