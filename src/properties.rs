@@ -126,6 +126,15 @@ fn set_relation(
     if !edit.changed() {
         return Ok(());
     }
+    commit_relation(repo, &edit, task, message)
+}
+
+fn commit_relation(
+    repo: &Repository,
+    edit: &ref_store::EntryEdit,
+    task: Option<&ref_store::EntryEdit>,
+    message: &str,
+) -> Result<()> {
     let mut tx = repo.transaction()?;
     edit.lock(repo, &mut tx)?;
     if let Some(task) = task {

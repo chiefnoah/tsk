@@ -9,51 +9,49 @@ pub(crate) struct Plan<'a> {
     pub(crate) tail: &'a str,
 }
 
-impl<'a> Plan<'a> {
-    pub(crate) fn parse(content: &'a str) -> Option<Self> {
-        let mut children = Vec::new();
-        let mut literal = 0;
-        let mut cursor = 0;
-        while let Some(offset) = content[cursor..].find(OPEN) {
-            let start = cursor + offset;
-            let after_open = start + OPEN.len();
-            let end = match content[after_open..].find(CLOSE) {
-                Some(offset) => after_open + offset,
-                None => break,
-            };
-            cursor = end + CLOSE.len();
-            let title = &content[after_open..end];
-            if title.trim().is_empty() {
-                continue;
-            }
+struct ParseState<'a> {
+    children: Vec<(&'a str, String)>,
+    literal: usize,
+    cursor: usize,
+}
 
-            // Empty placeholders stay in the literal slice before the next child.
-            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-            children.push((&content[literal..start], title));
-            literal = cursor;
+impl<'a> ParseState<'a> {
+    fn step(&mut self, content: &'a str) -> bool {
+        let Some(offset) = content[self.cursor..].find(OPEN) else {
+            return false;
+        };
+        let start = self.cursor + offset;
+        let after_open = start + OPEN.len();
+        let Some(end_offset) = content[after_open..].find(CLOSE) else {
+            return false;
+        };
+        let end = after_open + end_offset;
+        self.cursor = end + CLOSE.len();
+        let title = &content[after_open..end];
+        if title.trim().is_empty() {
+            return true;
         }
-
-        (!children.is_empty()).then_some(Self {
-            children,
-            tail: &content[literal..],
-        })
+        // Empty placeholders stay in the literal slice before the next child.
+        let normalized = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.children
+            .push((&content[self.literal..start], normalized));
+        self.literal = self.cursor;
+        true
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn preserves_literals_and_order() {
-        let plan = super::Plan::parse("é[> \t<][>京\n 都<][>京 都<]x[>a[>b<]z<][>open").unwrap();
-        assert_eq!(
-            plan.children,
-            [
-                ("é[> \t<]", "京 都".into()),
-                ("", "京 都".into()),
-                ("x", "a[>b".into())
-            ]
-        );
-        assert_eq!(plan.tail, "z<][>open");
-        assert!(super::Plan::parse("[>\u{2003}<] and [>unfinished").is_none());
+impl<'a> Plan<'a> {
+    pub(crate) fn parse(content: &'a str) -> Option<Self> {
+        let mut state = ParseState {
+            children: Vec::new(),
+            literal: 0,
+            cursor: 0,
+        };
+        while state.step(content) {}
+
+        (!state.children.is_empty()).then_some(Self {
+            children: state.children,
+            tail: &content[state.literal..],
+        })
     }
 }

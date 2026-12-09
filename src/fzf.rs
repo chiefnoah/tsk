@@ -2,8 +2,18 @@ use crate::errors::{Error, Result};
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::io::{IsTerminal, Write};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::str::FromStr;
+
+fn write_stdin<I: Display>(
+    mut stdin: ChildStdin,
+    input: impl IntoIterator<Item = I>,
+) -> Result<()> {
+    for item in input {
+        write!(stdin, "{item}\0")?;
+    }
+    Ok(())
+}
 
 /// Sends each item as a line to stdin to the `fzf` command and returns the selected item's string
 /// representation as output
@@ -18,21 +28,15 @@ where
     S: AsRef<OsStr>,
 {
     ensure_interactive()?;
-    let mut command = Command::new("fzf");
-    let mut child = command
+    let mut child = Command::new("fzf")
         .args(extra)
         .arg("--read0")
         .stderr(Stdio::inherit())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    {
-        // unwrap: this can never fail
-        let mut child_in = child.stdin.take().unwrap();
-        for item in input.into_iter() {
-            write!(child_in, "{item}\0")?;
-        }
-    }
+    // unwrap: this can never fail
+    write_stdin(child.stdin.take().unwrap(), input)?;
     let output = child.wait_with_output()?;
     if output.stdout.is_empty() {
         Ok(None)
@@ -54,8 +58,7 @@ where
     S: AsRef<OsStr>,
 {
     ensure_interactive()?;
-    let mut command = Command::new("fzf");
-    let mut child = command
+    let mut child = Command::new("fzf")
         .args(extra)
         .arg("--read0")
         .arg("--print0")
@@ -63,12 +66,7 @@ where
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    {
-        let mut child_in = child.stdin.take().unwrap();
-        for item in input.into_iter() {
-            write!(child_in, "{item}\0")?;
-        }
-    }
+    write_stdin(child.stdin.take().unwrap(), input)?;
     let output = child.wait_with_output()?;
     if output.stdout.is_empty() {
         return Ok(Vec::new());

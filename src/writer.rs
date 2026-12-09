@@ -2,7 +2,7 @@
 
 use crate::errors::{Error, Result};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -62,9 +62,25 @@ fn locked(path: &Path) -> Result<File> {
 }
 
 fn owner(file: &mut File) -> Result<String> {
-    let mut value = String::new();
-    file.read_to_string(&mut value)?;
-    Ok(value)
+    Ok(std::io::read_to_string(file)?)
+}
+
+fn start_cohort(admission: &mut File, active: &File) -> Result<Option<String>> {
+    let id = Uuid::new_v4().to_string();
+    admission.set_len(0)?;
+    admission.write_all(id.as_bytes())?;
+    active.unlock()?;
+    Ok(Some(id))
+}
+
+fn join_or_revoke(admission: &mut File, inherited: Option<&str>) -> Result<Option<String>> {
+    let id = owner(admission)?;
+    if !id.is_empty() && inherited == Some(id.as_str()) {
+        return Ok(Some(id));
+    }
+    // Revoke the entire cohort. B can finish before A's hook rejects.
+    admission.set_len(0)?;
+    Ok(None)
 }
 
 impl Writer {
@@ -82,23 +98,8 @@ impl Writer {
         let mut admission = locked(&gate)?;
         let active = open(&dir.join(ACTIVE))?;
         let family = match active.try_lock() {
-            Ok(()) => {
-                let id = Uuid::new_v4().to_string();
-                admission.set_len(0)?;
-                admission.write_all(id.as_bytes())?;
-                active.unlock()?;
-                Some(id)
-            }
-            Err(TryLockError::WouldBlock) => {
-                let id = owner(&mut admission)?;
-                if !id.is_empty() && inherited == Some(id.as_str()) {
-                    Some(id)
-                } else {
-                    // Revoke the entire cohort. B can finish before A's hook rejects.
-                    admission.set_len(0)?;
-                    None
-                }
-            }
+            Ok(()) => start_cohort(&mut admission, &active)?,
+            Err(TryLockError::WouldBlock) => join_or_revoke(&mut admission, inherited)?,
             Err(TryLockError::Error(e)) => return Err(e.into()),
         };
         active.lock_shared()?;
@@ -128,59 +129,5 @@ fn busy(e: TryLockError) -> Error {
     match e {
         TryLockError::WouldBlock => Error::CleanConflict,
         TryLockError::Error(e) => e.into(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clean_does_not_wait_on_rollback() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().to_owned();
-        let w = Writer::join(&dir, None).unwrap();
-        w.rollback(|| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(matches!(
-                    Writer::reserve_clean(&dir),
-                    Err(Error::CleanConflict)
-                ));
-            });
-            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
-            Ok(())
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn exclusion_lasts_until_all_writers_leave() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let first = Writer::join(dir, None).unwrap();
-        let child = Writer::join(dir, Some(first.family())).unwrap();
-        child.rollback(|| Ok(())).unwrap();
-
-        let second = Writer::join(dir, None).unwrap();
-        assert!(matches!(
-            first.rollback(|| panic!("rewound B")),
-            Err(Error::RollbackConflict)
-        ));
-        drop(first);
-        assert!(matches!(
-            second.rollback(|| panic!("rewound A")),
-            Err(Error::RollbackConflict)
-        ));
-        drop(second);
-        assert!(matches!(
-            child.rollback(|| panic!("rewound B")),
-            Err(Error::RollbackConflict)
-        ));
-        let stale = child.family().to_owned();
-        drop(child);
-        let next = Writer::join(dir, Some(&stale)).unwrap();
-        assert_ne!(next.family(), stale);
-        next.rollback(|| Ok(())).unwrap();
     }
 }

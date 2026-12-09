@@ -32,29 +32,25 @@ pub fn decode(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn decode_size_prefixed(bytes: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let Some(nl) = rest.iter().position(|b| *b == b'\n') else {
-            break;
-        };
-        let header = std::str::from_utf8(&rest[..nl]).unwrap_or("");
-        let Some(size_str) = header.strip_prefix("size: ") else {
-            break;
-        };
-        let Ok(size) = size_str.parse::<usize>() else {
-            break;
-        };
-        rest = &rest[nl + 1..];
-        if rest.len() < size + 1 {
-            break;
-        }
-        let value = String::from_utf8_lossy(&rest[..size]).into_owned();
-        out.push(value);
-        rest = &rest[size + 1..];
+fn next_value(bytes: &[u8]) -> Option<(String, &[u8])> {
+    let nl = bytes.iter().position(|b| *b == b'\n')?;
+    let header = std::str::from_utf8(&bytes[..nl]).ok()?;
+    let size = header.strip_prefix("size: ")?.parse::<usize>().ok()?;
+    let payload = &bytes[nl + 1..];
+    if payload.len() < size + 1 {
+        return None;
     }
-    out
+    let value = String::from_utf8_lossy(&payload[..size]).into_owned();
+    Some((value, &payload[size + 1..]))
+}
+
+fn decode_size_prefixed(mut rest: &[u8]) -> Vec<String> {
+    std::iter::from_fn(|| {
+        let (value, next) = next_value(rest)?;
+        rest = next;
+        Some(value)
+    })
+    .collect()
 }
 
 #[cfg(test)]
