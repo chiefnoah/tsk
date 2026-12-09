@@ -2,7 +2,7 @@
 
 use super::search::{Query, Rank};
 use crate::id::Id;
-use crate::markup::{Scanner, Span};
+use crate::markup::{OutputMark, Scanner, SourcePos, Span};
 use crate::{name, task_link::Target};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionTextEdit, Position, Range, SemanticToken,
@@ -35,12 +35,24 @@ pub(super) struct Link<'a> {
     pub(super) range: Range,
 }
 
-fn internal_links(line: &str, line_no: u32) -> impl Iterator<Item = Link<'_>> {
-    let mut scanner = Scanner::new();
-    let mut column = 0;
-    line.char_indices().filter_map(move |(byte, c)| {
-        let span = scanner.step(line, byte, c, column);
-        column += c.len_utf16();
+struct LineScanner {
+    scanner: Scanner,
+    column: usize,
+}
+
+impl LineScanner {
+    fn new() -> Self {
+        Self {
+            scanner: Scanner::new(),
+            column: 0,
+        }
+    }
+
+    fn step<'a>(&mut self, line: &'a str, line_no: u32, byte: usize, c: char) -> Option<Link<'a>> {
+        let span = self
+            .scanner
+            .step(line, SourcePos(byte), c, OutputMark(self.column));
+        self.column += c.len_utf16();
         let Span::Bracket(mark, _, target) = span? else {
             return None;
         };
@@ -51,13 +63,19 @@ fn internal_links(line: &str, line_no: u32) -> impl Iterator<Item = Link<'_>> {
         };
         // The scanner marks the second opening bracket. Include both in the range.
         let start = Position::new(line_no, (mark - 1) as u32);
-        let end = Position::new(line_no, column as u32);
+        let end = Position::new(line_no, self.column as u32);
         Some(Link {
             namespace,
             id,
             range: Range::new(start, end),
         })
-    })
+    }
+}
+
+fn internal_links(line: &str, line_no: u32) -> impl Iterator<Item = Link<'_>> {
+    let mut state = LineScanner::new();
+    line.char_indices()
+        .filter_map(move |(byte, c)| state.step(line, line_no, byte, c))
 }
 
 pub(super) fn link_at(text: &str, cursor: Position) -> Option<Link<'_>> {
@@ -72,25 +90,30 @@ pub(super) fn all(text: &str) -> impl Iterator<Item = Link<'_>> {
         .flat_map(|(n, line)| internal_links(line, n as u32))
 }
 
-pub(super) fn tokens(text: &str) -> SemanticTokens {
-    let mut data = Vec::new();
-    let mut previous = Position::default();
-    for link in all(text) {
-        let start = link.range.start;
-        let delta_line = start.line - previous.line;
-        data.push(SemanticToken {
-            delta_line,
-            delta_start: if delta_line == 0 {
-                start.character - previous.character
-            } else {
-                start.character
-            },
-            length: link.range.end.character - start.character,
-            token_type: 0, // First entry in the server's semantic-token legend.
-            token_modifiers_bitset: 0,
-        });
-        previous = start;
+fn semantic_token(previous: &mut Position, link: Link<'_>) -> SemanticToken {
+    let start = link.range.start;
+    let delta_line = start.line - previous.line;
+    let delta_start = if delta_line == 0 {
+        start.character - previous.character
+    } else {
+        start.character
+    };
+    *previous = start;
+    SemanticToken {
+        delta_line,
+        delta_start,
+        length: link.range.end.character - start.character,
+        token_type: 0, // First entry in the server's semantic-token legend.
+        token_modifiers_bitset: 0,
     }
+}
+
+pub(super) fn tokens(text: &str) -> SemanticTokens {
+    let data = all(text)
+        .scan(Position::default(), |previous, link| {
+            Some(semantic_token(previous, link))
+        })
+        .collect();
     SemanticTokens {
         result_id: None,
         data,
@@ -115,22 +138,20 @@ fn byte_at(line: &str, column: u32) -> Option<usize> {
     (remaining == 0).then_some(line.len())
 }
 
-pub(super) fn context(text: &str, cursor: Position) -> Option<Context<'_>> {
-    let line = lines(text).nth(cursor.line as usize)?;
-    let byte = byte_at(line, cursor.character)?;
-    let (before, after) = line.split_at(byte);
-    let (prefix, partial) = before.rsplit_once(OPEN)?;
+fn split_target(partial: &str) -> Option<(Option<&str>, &str)> {
     if partial.contains(['[', ']']) {
         return None;
     }
-    let (namespace, query) = match partial.split_once('/') {
-        Some((ns, query)) if name::is_valid(ns) && !query.contains('/') => (Some(ns), query),
-        Some(_) => return None,
-        None => (None, partial),
-    };
+    match partial.split_once('/') {
+        Some((ns, query)) if name::is_valid(ns) && !query.contains('/') => Some((Some(ns), query)),
+        Some(_) => None,
+        None => Some((None, partial)),
+    }
+}
 
-    // Replace the whole target in a closed link. In an unfinished one, leave adjacent prose alone.
-    let end = match after.find(['[', ']']) {
+// Replace the whole target in a closed link. In an unfinished one, leave adjacent prose alone.
+fn target_end(after: &str) -> usize {
+    match after.find(['[', ']']) {
         Some(n) if after[n..].starts_with(CLOSE) => n + CLOSE.len(),
         _ => {
             let suffix = after
@@ -138,7 +159,16 @@ pub(super) fn context(text: &str, cursor: Position) -> Option<Context<'_>> {
                 .unwrap_or(after.len());
             suffix + usize::from(after[suffix..].starts_with(']'))
         }
-    };
+    }
+}
+
+pub(super) fn context(text: &str, cursor: Position) -> Option<Context<'_>> {
+    let line = lines(text).nth(cursor.line as usize)?;
+    let byte = byte_at(line, cursor.character)?;
+    let (before, after) = line.split_at(byte);
+    let (prefix, partial) = before.rsplit_once(OPEN)?;
+    let (namespace, query) = split_target(partial)?;
+    let end = target_end(after);
     let start = (prefix.encode_utf16().count() + OPEN.len()) as u32;
     let range = Range::new(
         Position::new(cursor.line, start),
@@ -156,12 +186,7 @@ pub(super) fn context(text: &str, cursor: Position) -> Option<Context<'_>> {
 }
 
 impl Context<'_> {
-    pub(super) fn item(
-        &self,
-        id: Id,
-        title: &str,
-        body: &str,
-    ) -> Option<(Rank, Id, CompletionItem)> {
+    fn item(&self, id: Id, title: &str, body: &str) -> Option<(Rank, Id, CompletionItem)> {
         let (rank, excerpt) = self.query.find(&id.to_string(), title, body)?;
         let prefix = self
             .namespace
@@ -191,5 +216,30 @@ impl Context<'_> {
                 ..CompletionItem::default()
             },
         ))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Matches(Vec<(Rank, Id, CompletionItem)>);
+
+impl Matches {
+    pub(super) fn push(&mut self, context: &Context<'_>, id: Id, title: &str, body: &str) {
+        if let Some(item) = context.item(id, title, body) {
+            self.0.push(item);
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Vec<CompletionItem> {
+        // Keep numeric ID order within each rank, including the empty query.
+        self.0.sort_by_key(|(rank, id, _)| (*rank, *id));
+        let width = self.0.len().to_string().len();
+        self.0
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, _, item))| CompletionItem {
+                sort_text: Some(format!("{i:0width$}")),
+                ..item
+            })
+            .collect()
     }
 }

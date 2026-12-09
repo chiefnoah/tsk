@@ -38,20 +38,24 @@ impl Query {
     fn field(&self, text: &str) -> Option<(usize, usize)> {
         let mut best = vec![None; self.terms.len()];
         for (index, word) in text.split_whitespace().enumerate() {
-            let word = word.to_lowercase();
-            for (term, hit) in self.terms.iter().zip(&mut best) {
-                if let Some(score) = word_score(&word, term)
-                    && hit.is_none_or(|(old, _)| score < old)
-                {
-                    *hit = Some((score, index));
-                }
-            }
+            match_word(&self.terms, &mut best, index, word);
         }
         let start = best.first().copied().flatten()?.1;
         let score = best
             .into_iter()
             .try_fold(0, |sum, hit| Some(sum + hit?.0))?;
         Some((score, start))
+    }
+}
+
+fn match_word(terms: &[String], best: &mut [Option<(usize, usize)>], index: usize, word: &str) {
+    let word = word.to_lowercase();
+    for (term, hit) in terms.iter().zip(best) {
+        if let Some(score) = word_score(&word, term)
+            && hit.is_none_or(|(old, _)| score < old)
+        {
+            *hit = Some((score, index));
+        }
     }
 }
 

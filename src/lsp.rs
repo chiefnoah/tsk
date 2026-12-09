@@ -18,12 +18,13 @@ use lsp_types::request::{
     SemanticTokensFullRequest,
 };
 use lsp_types::{
-    CodeActionKind, CompletionList, CompletionParams, CompletionResponse, GotoDefinitionParams,
-    GotoDefinitionResponse, Hover, HoverContents, HoverParams, InitializeParams, Location,
-    MarkupContent, MarkupKind, PublishDiagnosticsParams, Range, SemanticTokenType,
-    SemanticTokensResult, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncKind, Url,
+    CodeActionKind, CompletionItem, CompletionList, CompletionParams, CompletionResponse,
+    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
+    InitializeParams, Location, MarkupContent, MarkupKind, PublishDiagnosticsParams, Range,
+    SemanticTokenType, SemanticTokensResult, TextDocumentItem, TextDocumentPositionParams,
+    TextDocumentSyncKind, Url,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -36,50 +37,68 @@ struct Session {
     text: TextCache,
 }
 
+struct CompletionBatch<'a> {
+    cache: &'a mut TextCache,
+    matches: links::Matches,
+}
+
+impl CompletionBatch<'_> {
+    fn collect(
+        mut self,
+        ws: &Workspace,
+        namespace: &str,
+        context: &links::Context<'_>,
+    ) -> Result<Vec<CompletionItem>> {
+        ws.visit_namespace_text(namespace, self.cache, |id, title, body| {
+            self.matches.push(context, id, title, body);
+        })?;
+        Ok(self.matches.finish())
+    }
+}
+
 impl Session {
+    fn open_doc(&mut self, params: Value) -> Option<(Url, i32)> {
+        let doc = serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(params)
+            .ok()?
+            .text_document;
+        let updated = (doc.uri.clone(), doc.version);
+        self.documents.insert(doc.uri.clone(), doc);
+        Some(updated)
+    }
+
+    fn change_doc(&mut self, params: Value) -> Option<(Url, i32)> {
+        let p = serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(params).ok()?;
+        let doc = p.text_document;
+        let change = p.content_changes.into_iter().last()?;
+        if change.range.is_some() {
+            return None;
+        }
+        let buffer = self.documents.get_mut(&doc.uri)?;
+        buffer.text = change.text;
+        buffer.version = doc.version;
+        Some((doc.uri, doc.version))
+    }
+
+    fn close_doc(&mut self, params: Value) -> Option<PublishDiagnosticsParams> {
+        let doc = serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(params)
+            .ok()?
+            .text_document;
+        self.documents.remove(&doc.uri)?;
+        Some(PublishDiagnosticsParams::new(doc.uri, Vec::new(), None))
+    }
+
     fn notify(&mut self, notification: Notification) -> Option<PublishDiagnosticsParams> {
         let (uri, version) = match notification.method.as_str() {
-            DidOpenTextDocument::METHOD => {
-                let doc = serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(
-                    notification.params,
-                )
-                .ok()?
-                .text_document;
-                let updated = (doc.uri.clone(), Some(doc.version));
-                self.documents.insert(doc.uri.clone(), doc);
-                updated
-            }
-            DidChangeTextDocument::METHOD => {
-                let p = serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(
-                    notification.params,
-                )
-                .ok()?;
-                let doc = p.text_document;
-                let change = p.content_changes.into_iter().last()?;
-                if change.range.is_some() {
-                    return None;
-                }
-                let buffer = self.documents.get_mut(&doc.uri)?;
-                buffer.text = change.text;
-                buffer.version = doc.version;
-                (doc.uri, Some(doc.version))
-            }
-            DidCloseTextDocument::METHOD => {
-                let doc = serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(
-                    notification.params,
-                )
-                .ok()?
-                .text_document;
-                self.documents.remove(&doc.uri)?;
-                return Some(PublishDiagnosticsParams::new(doc.uri, Vec::new(), None));
-            }
+            DidOpenTextDocument::METHOD => self.open_doc(notification.params)?,
+            DidChangeTextDocument::METHOD => self.change_doc(notification.params)?,
+            DidCloseTextDocument::METHOD => return self.close_doc(notification.params),
             _ => return None,
         };
         let warnings = self.diagnostics(&uri).unwrap_or_else(|error| {
             eprintln!("Cannot check task links: {error}");
             Vec::new()
         });
-        Some(PublishDiagnosticsParams::new(uri, warnings, version))
+        Some(PublishDiagnosticsParams::new(uri, warnings, Some(version)))
     }
 
     fn workspace(&self, uri: &Url) -> Result<Option<Workspace>> {
@@ -178,23 +197,11 @@ impl Session {
             Some(name) => name.to_owned(),
             None => ws.namespace()?,
         };
-        let mut matches = Vec::new();
-        ws.visit_namespace_text(&namespace, &mut self.text, |id, title, body| {
-            if let Some(item) = context.item(id, title, body) {
-                matches.push(item);
-            }
-        })?;
-        // Keep numeric ID order within each rank, including the empty query.
-        matches.sort_by_key(|(rank, id, _)| (*rank, *id));
-        let width = matches.len().to_string().len();
-        let items = matches
-            .into_iter()
-            .enumerate()
-            .map(|(i, (_, _, mut item))| {
-                item.sort_text = Some(format!("{i:0width$}"));
-                item
-            })
-            .collect();
+        let items = CompletionBatch {
+            cache: &mut self.text,
+            matches: links::Matches::default(),
+        }
+        .collect(&ws, &namespace, &context)?;
         Ok(Some(CompletionResponse::List(CompletionList {
             is_incomplete: true,
             items,
@@ -224,32 +231,40 @@ fn respond<R: LspRequest>(
     req: Request,
     run: impl FnOnce(R::Params) -> Result<R::Result>,
 ) -> Response {
-    match serde_json::from_value(req.params) {
-        Ok(params) => match run(params) {
-            Ok(value) => Response::new_ok(req.id, value),
-            Err(error) => {
-                Response::new_err(req.id, ErrorCode::RequestFailed as i32, error.to_string())
-            }
-        },
-        Err(error) => Response::new_err(req.id, ErrorCode::InvalidParams as i32, error.to_string()),
+    let params = match serde_json::from_value(req.params) {
+        Ok(params) => params,
+        Err(error) => {
+            return Response::new_err(req.id, ErrorCode::InvalidParams as i32, error.to_string());
+        }
+    };
+    match run(params) {
+        Ok(value) => Response::new_ok(req.id, value),
+        Err(error) => Response::new_err(req.id, ErrorCode::RequestFailed as i32, error.to_string()),
     }
 }
 
-pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<()> {
-    let (connection, threads) = Connection::stdio();
+fn capabilities() -> Value {
+    json!({
+        "positionEncoding": "utf-16",
+        "textDocumentSync": {"openClose": true, "change": TextDocumentSyncKind::FULL},
+        "completionProvider": {"triggerCharacters": ["[", "/"]},
+        "codeActionProvider": {"codeActionKinds": [CodeActionKind::QUICKFIX]},
+        "hoverProvider": true,
+        "definitionProvider": true,
+        "semanticTokensProvider": {
+            "legend": {"tokenTypes": [SemanticTokenType::VARIABLE], "tokenModifiers": []},
+            "full": true
+        }
+    })
+}
+
+fn init_session(
+    connection: &Connection,
+    override_dir: Option<PathBuf>,
+    fallback: PathBuf,
+) -> Result<Session> {
     let params = connection
-        .initialize(json!({
-            "positionEncoding": "utf-16",
-            "textDocumentSync": {"openClose": true, "change": TextDocumentSyncKind::FULL},
-            "completionProvider": {"triggerCharacters": ["[", "/"]},
-            "codeActionProvider": {"codeActionKinds": [CodeActionKind::QUICKFIX]},
-            "hoverProvider": true,
-            "definitionProvider": true,
-            "semanticTokensProvider": {
-                "legend": {"tokenTypes": [SemanticTokenType::VARIABLE], "tokenModifiers": []},
-                "full": true
-            }
-        }))
+        .initialize(capabilities())
         .map_err(|e| Error::Parse(e.to_string()))?;
     let params: InitializeParams =
         serde_json::from_value(params).map_err(|e| Error::Parse(e.to_string()))?;
@@ -261,7 +276,7 @@ pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<
         .find_map(|f| f.uri.to_file_path().ok())
         .or_else(|| params.root_uri?.to_file_path().ok())
         .unwrap_or(fallback);
-    let mut session = Session {
+    Ok(Session {
         documents: HashMap::new(),
         versioned_edits: params
             .capabilities
@@ -273,34 +288,72 @@ pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<
         root,
         views: views::Views::default(),
         text: TextCache::default(),
+    })
+}
+
+enum LoopStep {
+    Continue,
+    Shutdown,
+}
+
+fn handle_request(
+    connection: &Connection,
+    session: &mut Session,
+    req: Request,
+) -> Result<LoopStep> {
+    if connection
+        .handle_shutdown(&req)
+        .map_err(|e| Error::Parse(e.to_string()))?
+    {
+        return Ok(LoopStep::Shutdown);
+    }
+    connection
+        .sender
+        .send(session.request(req).into())
+        .map_err(|e| Error::Parse(e.to_string()))?;
+    Ok(LoopStep::Continue)
+}
+
+fn handle_notification(
+    connection: &Connection,
+    session: &mut Session,
+    note: Notification,
+) -> Result<()> {
+    if note.method == Exit::METHOD {
+        return Err(Error::Parse("LSP exit before shutdown".into()));
+    }
+    let Some(report) = session.notify(note) else {
+        return Ok(());
     };
+    let message = Notification::new(PublishDiagnostics::METHOD.to_owned(), report);
+    connection
+        .sender
+        .send(message.into())
+        .map_err(|e| Error::Parse(e.to_string()))?;
+    Ok(())
+}
+
+fn handle_message(
+    connection: &Connection,
+    session: &mut Session,
+    message: Message,
+) -> Result<LoopStep> {
+    match message {
+        Message::Request(req) => handle_request(connection, session, req),
+        Message::Notification(note) => {
+            handle_notification(connection, session, note)?;
+            Ok(LoopStep::Continue)
+        }
+        Message::Response(_) => Ok(LoopStep::Continue),
+    }
+}
+
+pub(crate) fn serve(override_dir: Option<PathBuf>, fallback: PathBuf) -> Result<()> {
+    let (connection, threads) = Connection::stdio();
+    let mut session = init_session(&connection, override_dir, fallback)?;
     for message in &connection.receiver {
-        match message {
-            Message::Request(req) => {
-                if connection
-                    .handle_shutdown(&req)
-                    .map_err(|e| Error::Parse(e.to_string()))?
-                {
-                    break;
-                }
-                connection
-                    .sender
-                    .send(session.request(req).into())
-                    .map_err(|e| Error::Parse(e.to_string()))?;
-            }
-            Message::Notification(n) if n.method == Exit::METHOD => {
-                return Err(Error::Parse("LSP exit before shutdown".into()));
-            }
-            Message::Notification(n) => {
-                if let Some(report) = session.notify(n) {
-                    let message = Notification::new(PublishDiagnostics::METHOD.to_owned(), report);
-                    connection
-                        .sender
-                        .send(message.into())
-                        .map_err(|e| Error::Parse(e.to_string()))?;
-                }
-            }
-            Message::Response(_) => {}
+        if let LoopStep::Shutdown = handle_message(&connection, &mut session, message)? {
+            break;
         }
     }
     drop(connection);
