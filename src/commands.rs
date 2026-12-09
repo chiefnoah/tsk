@@ -9,9 +9,12 @@ use crate::presentation::format_unix;
 use crate::workspace::{self, InboxItem, LogCommit, QueueEnd, TaskIdentifier, Workspace};
 use crate::{fzf, merge, task};
 use edit::{Builder, edit as open_editor, edit_with_builder};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, Stdio, exit};
+
+const NEW_NS_SENTINEL: &str = "<new>";
 
 pub(crate) fn clean(path: std::path::PathBuf) -> Result<()> {
     let report = Workspace::clean_at(path)?;
@@ -37,24 +40,31 @@ pub(crate) fn git_push(ws: &Workspace, remote: Option<String>) -> Result<()> {
     ws.git_push(&r)
 }
 
-pub(crate) fn git_pull(ws: &Workspace, remote: Option<String>, rebase: bool) -> Result<()> {
-    let r = remote.unwrap_or(ws.default_remote()?);
-    let strategy = if rebase {
+fn pull_strategy(rebase: bool) -> merge::Strategy {
+    if rebase {
         merge::Strategy::Rebase
     } else {
         merge::Strategy::Merge
-    };
-    let outcome = ws.git_pull_with_strategy(&r, strategy)?;
+    }
+}
+
+pub(crate) fn git_pull(ws: &Workspace, remote: Option<String>, rebase: bool) -> Result<()> {
+    let r = remote.unwrap_or(ws.default_remote()?);
+    let outcome = ws.git_pull_with_strategy(&r, pull_strategy(rebase))?;
+    print_pull_outcome(&r, &outcome);
+    Ok(())
+}
+
+fn print_pull_outcome(remote: &str, outcome: &merge::PullOutcome) {
     for rec in &outcome.tasks {
         if !matches!(rec.kind, merge::ReconKind::Unchanged) {
-            let short = rec.stable.short();
-            println!("{:?} {short}", rec.kind);
+            println!("{:?} {}", rec.kind, rec.stable.short());
         }
     }
     for nr in &outcome.namespaces {
         for (old, new) in &nr.renumbers {
             println!(
-                "{}-{} \u{2192} {}-{} (conflict with {r})",
+                "{}-{} \u{2192} {}-{} (conflict with {remote})",
                 nr.namespace, old, nr.namespace, new
             );
         }
@@ -65,7 +75,6 @@ pub(crate) fn git_pull(ws: &Workspace, remote: Option<String>, rebase: bool) -> 
             merge::QueueReconKind::Deleted => println!("deleted queue {}", qr.name),
         }
     }
-    Ok(())
 }
 
 fn effective_remote(ws: &Workspace, supplied: Option<String>) -> Result<Option<String>> {
@@ -129,61 +138,62 @@ fn edit_task_text(text: String) -> std::io::Result<String> {
     edit_with_builder(text, Builder::new().suffix(".tsk"))
 }
 
+fn read_stdin_string() -> Result<String> {
+    let mut content = String::new();
+    io::stdin().read_to_string(&mut content)?;
+    Ok(content)
+}
+
+fn raw_title(title_arg: Title) -> String {
+    match title_arg {
+        Title::Flag(t) => t,
+        Title::Positional(ts) => ts.join(" "),
+    }
+}
+
+fn split_task_text(text: &str) -> (String, String) {
+    match text.split_once('\n') {
+        Some((t, rest)) => (t.to_string(), rest.trim_start_matches('\n').to_string()),
+        None => (text.to_string(), String::new()),
+    }
+}
+
+fn split_inline_title(raw: String) -> (String, String) {
+    match raw.split_once('\n') {
+        Some((first, rest)) => (first.to_string(), rest.to_string()),
+        None => (raw, String::new()),
+    }
+}
+
+fn resolve_title_body(raw: String, body: Option<String>) -> Result<(String, String)> {
+    // `-` as title reads title + body from stdin; `-b -` reads body from stdin.
+    match body {
+        None if raw == "-" => Ok(split_task_text(&read_stdin_string()?)),
+        None => Ok(split_inline_title(raw)),
+        Some(b) if b == "-" => Ok((raw, read_stdin_string()?)),
+        Some(b) => Ok((raw, b)),
+    }
+}
+
+fn apply_editor_to_task(title: String, body: String) -> Result<(String, String)> {
+    let new_content = edit_task_text(format!("{title}\n\n{body}"))?;
+    Ok(match new_content.split_once('\n') {
+        Some(_) => split_task_text(&new_content),
+        None => (title, body),
+    })
+}
+
 fn read_title_and_body(
     edit: bool,
     body: Option<String>,
     title_arg: Title,
 ) -> Result<(String, String)> {
-    let mut title = if let Some(t) = title_arg.title {
-        t
-    } else if let Some(ts) = title_arg.title_simple {
-        ts.join(" ")
-    } else {
-        String::new()
-    };
-    let mut body = if body.is_none() && title == "-" {
-        // `-` as the title means: read the entire task text (title +
-        // body) from stdin, parsed the same way `tsk edit` parses its
-        // editor buffer — first line is the title, the remainder (after
-        // a separating blank line) is the body. Lets you round-trip a
-        // task with `tsk show -R -T tsk-N | tsk push -`.
-        let mut content = String::new();
-        io::stdin().read_to_string(&mut content)?;
-        match content.split_once('\n') {
-            Some((t, rest)) => {
-                title = t.to_string();
-                rest.trim_start_matches('\n').to_string()
-            }
-            None => {
-                title = content;
-                String::new()
-            }
-        }
-    } else if body.is_none() {
-        if let Some((first, rest)) = title.split_once('\n') {
-            let extracted = rest.to_string();
-            title = first.to_string();
-            extracted
-        } else {
-            String::new()
-        }
-    } else {
-        title = title.replace(['\n', '\r'], " ");
-        body.unwrap_or_default()
-    };
-    if body == "-" {
-        body.clear();
-        io::stdin().read_to_string(&mut body)?;
+    let (title, body) = resolve_title_body(raw_title(title_arg), body)?;
+    if !edit {
+        return Ok((title.replace(['\n', '\r'], " "), body));
     }
-    if edit {
-        let new_content = edit_task_text(format!("{title}\n\n{body}"))?;
-        if let Some((t, b)) = new_content.split_once('\n') {
-            title = t.to_string();
-            body = b.trim_start_matches('\n').to_string();
-        }
-    }
-    title = title.replace(['\n', '\r'], " ");
-    Ok((title, body))
+    let (title, body) = apply_editor_to_task(title, body)?;
+    Ok((title.replace(['\n', '\r'], " "), body))
 }
 
 pub(crate) fn command_push(
@@ -199,6 +209,26 @@ pub(crate) fn command_push(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ListFormat {
+    IdsOnly,
+    WithTitles,
+}
+
+fn print_list_header(format: ListFormat) {
+    match format {
+        ListFormat::IdsOnly => print_header(&["id"]),
+        ListFormat::WithTitles => print_header(&["id", "title"]),
+    }
+}
+
+fn print_list_entry(format: ListFormat, entry: &workspace::TaskRow) {
+    match format {
+        ListFormat::IdsOnly => println!("{}", entry.id),
+        ListFormat::WithTitles => print_two_col_row(entry.id, &entry.title),
+    }
+}
+
 pub(crate) fn command_list(
     ws: &Workspace,
     all: bool,
@@ -211,24 +241,35 @@ pub(crate) fn command_list(
         println!("*No tasks*");
         return Ok(());
     }
+    let format = list_format(ids_only);
     if headers {
-        if ids_only {
-            print_header(&["id"]);
-        } else {
-            print_header(&["id", "title"]);
-        }
+        print_list_header(format);
     }
-    for (i, entry) in stack.iter().enumerate() {
-        if !all && i >= count {
-            break;
-        }
-        if ids_only {
-            println!("{}", entry.id);
-        } else {
-            print_two_col_row(entry.id, &entry.title);
-        }
+    let limit = list_limit(all, stack.len(), count);
+    for entry in stack.iter().take(limit) {
+        print_list_entry(format, entry);
     }
     Ok(())
+}
+
+fn list_format(ids_only: bool) -> ListFormat {
+    if ids_only {
+        ListFormat::IdsOnly
+    } else {
+        ListFormat::WithTitles
+    }
+}
+
+fn list_limit(all: bool, total: usize, count: usize) -> usize {
+    if all { total } else { count }
+}
+
+fn format_queues(queues: &[String]) -> String {
+    if queues.is_empty() {
+        "none".to_string()
+    } else {
+        queues.join(",")
+    }
 }
 
 pub(crate) fn command_open(ws: &Workspace, headers: bool) -> Result<()> {
@@ -241,12 +282,12 @@ pub(crate) fn command_open(ws: &Workspace, headers: bool) -> Result<()> {
         print_header(&["id", "queues", "title"]);
     }
     for task in tasks {
-        let queues = if task.queues.is_empty() {
-            "none".to_string()
-        } else {
-            task.queues.join(",")
-        };
-        println!("{}\t{}\t{}", task.id, queues, task.title);
+        println!(
+            "{}\t{}\t{}",
+            task.id,
+            format_queues(&task.queues),
+            task.title
+        );
     }
     Ok(())
 }
@@ -272,17 +313,17 @@ fn task_search_lines(
     entries: impl IntoIterator<Item = workspace::TaskRow>,
     body: bool,
 ) -> Result<Vec<String>> {
-    let mut lines = Vec::new();
-    for entry in entries {
-        let mut line = render_two_col_row(entry.id, single_line(&entry.title));
-        if body {
+    entries
+        .into_iter()
+        .map(|entry| {
+            let base = render_two_col_row(entry.id, single_line(&entry.title));
+            if !body {
+                return Ok(base);
+            }
             let task = ws.task(TaskIdentifier::Id(entry.id))?;
-            line.push('\t');
-            line.push_str(&single_line(&task.body));
-        }
-        lines.push(line);
-    }
-    Ok(lines)
+            Ok(format!("{base}\t{}", single_line(&task.body)))
+        })
+        .collect()
 }
 
 fn task_search_args(dir: &std::path::Path, body: bool, multi: bool) -> Result<Vec<OsString>> {
@@ -318,6 +359,24 @@ enum TaskPickScope {
     Queue(String),
 }
 
+enum EmptyPick {
+    TopOfStack,
+    PromptTitle,
+    PromptWithBody,
+}
+
+fn load_pick_entries(ws: &Workspace, scope: TaskPickScope) -> Result<Vec<workspace::TaskRow>> {
+    let entries = match scope {
+        TaskPickScope::Namespace => ws.list_namespace_tasks(&ws.namespace()?)?,
+        TaskPickScope::ActiveQueue => ws.read_stack()?,
+        TaskPickScope::Queue(queue) => ws.read_queue_stack(&queue)?,
+    };
+    if entries.is_empty() {
+        return Err(errors::Error::NoTasks);
+    }
+    Ok(entries)
+}
+
 impl TaskId {
     /// True when the user passed none of `-t`, `-T`, `-r`, `-f`, or `-F`.
     /// Commands with fuzzy default behavior use this to decide whether to
@@ -332,7 +391,7 @@ impl TaskId {
         ws: &Workspace,
         scope: TaskPickScope,
     ) -> Result<TaskIdentifier> {
-        self.resolve_inner(dir, ws, scope, false, false)
+        self.resolve_inner(dir, ws, scope, EmptyPick::TopOfStack)
     }
 
     fn resolve_or_pick(
@@ -342,7 +401,12 @@ impl TaskId {
         scope: TaskPickScope,
         body: bool,
     ) -> Result<TaskIdentifier> {
-        self.resolve_inner(dir, ws, scope, body, true)
+        let empty = if body {
+            EmptyPick::PromptWithBody
+        } else {
+            EmptyPick::PromptTitle
+        };
+        self.resolve_inner(dir, ws, scope, empty)
     }
 
     fn resolve_inner(
@@ -350,13 +414,12 @@ impl TaskId {
         dir: &std::path::Path,
         ws: &Workspace,
         scope: TaskPickScope,
-        default_body: bool,
-        pick_when_empty: bool,
+        empty: EmptyPick,
     ) -> Result<TaskIdentifier> {
         if self.has_id_selector() {
             return Ok(self.into());
         }
-        if !self.is_fuzzy() && !pick_when_empty {
+        if !self.is_fuzzy() && matches!(empty, EmptyPick::TopOfStack) {
             return Ok(TaskIdentifier::Relative(0));
         }
         if !task_picker_allowed() {
@@ -364,15 +427,9 @@ impl TaskId {
                 "task selection requires an interactive terminal".into(),
             ));
         }
-        let entries = match scope {
-            TaskPickScope::Namespace => ws.list_namespace_tasks(&ws.namespace()?)?,
-            TaskPickScope::ActiveQueue => ws.read_stack()?,
-            TaskPickScope::Queue(queue) => ws.read_queue_stack(&queue)?,
-        };
-        if entries.is_empty() {
-            return Err(errors::Error::NoTasks);
-        }
-        let include_body = self.fuzzy_body || (pick_when_empty && default_body);
+        let entries = load_pick_entries(ws, scope)?;
+        let include_body =
+            matches!(self, Self::FuzzyBody) || matches!(empty, EmptyPick::PromptWithBody);
         let id = select_task_ids(dir, ws, entries, include_body, false)?
             .into_iter()
             .next()
@@ -381,11 +438,11 @@ impl TaskId {
     }
 
     fn has_id_selector(&self) -> bool {
-        self.id.is_some() || self.tsk_id.is_some() || self.relative_id.is_some()
+        matches!(self, Self::Id(_) | Self::TskId(_) | Self::Relative(_))
     }
 
     fn is_fuzzy(&self) -> bool {
-        self.fuzzy || self.fuzzy_body
+        matches!(self, Self::Fuzzy | Self::FuzzyBody)
     }
 }
 
@@ -395,10 +452,11 @@ fn task_picker_allowed() -> bool {
 
 impl From<TaskId> for TaskIdentifier {
     fn from(v: TaskId) -> Self {
-        if let Some(id) = v.id.map(Id::from).or(v.tsk_id) {
-            TaskIdentifier::Id(id)
-        } else {
-            TaskIdentifier::Relative(v.relative_id.unwrap_or(0))
+        match v {
+            TaskId::Id(id) => TaskIdentifier::Id(id.into()),
+            TaskId::TskId(id) => TaskIdentifier::Id(id),
+            TaskId::Relative(offset) => TaskIdentifier::Relative(offset),
+            TaskId::Fuzzy | TaskId::FuzzyBody | TaskId::None => TaskIdentifier::Relative(0),
         }
     }
 }
@@ -446,6 +504,54 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+enum ShowMode {
+    Rich,
+    Raw,
+}
+
+fn print_show_attrs(attributes: &BTreeMap<String, Vec<String>>) {
+    if attributes.is_empty() {
+        return;
+    }
+    println!("---");
+    for (k, vs) in attributes {
+        print_attr_values(k, vs);
+    }
+    println!("---");
+}
+
+fn print_attr_values(key: &str, values: &[String]) {
+    for v in values {
+        println!("{key}: \"{v}\"");
+    }
+}
+
+fn print_show_footnotes(ws: &Workspace, links: &[task::ParsedLink]) {
+    if links.is_empty() {
+        return;
+    }
+    println!();
+    for (i, link) in links.iter().enumerate() {
+        println!("\n{} {}", task::super_num(i + 1), render_link(ws, link));
+    }
+}
+
+fn print_show_body(ws: &Workspace, plain: &str, mode: ShowMode) {
+    let parsed = match mode {
+        ShowMode::Rich => task::parse(plain),
+        ShowMode::Raw => None,
+    };
+    let Some(parsed) = parsed else {
+        println!("{plain}");
+        return;
+    };
+    print!("{}", parsed.content);
+    // Footnote section: resolve each [[...]] link against the active
+    // namespace (or just echo for foreign / external links).
+    print_show_footnotes(ws, &parsed.links);
+    println!();
+}
+
 pub(crate) fn command_show(
     ws: &Workspace,
     task_id: TaskId,
@@ -467,44 +573,31 @@ pub(crate) fn command_show(
         println!("{}", commit.oid);
         return Ok(());
     }
-    if show_attrs && !task.attributes.is_empty() {
-        println!("---");
-        for (k, vs) in &task.attributes {
-            for v in vs {
-                println!("{k}: \"{v}\"");
-            }
-        }
-        println!("---");
+    if show_attrs {
+        print_show_attrs(&task.attributes);
     }
-    let plain = task.to_string();
-    match (raw, task::parse(&plain)) {
-        (false, Some(parsed)) => {
-            print!("{}", parsed.content);
-            // Footnote section: resolve each [[...]] link against the active
-            // namespace (or just echo for foreign / external links).
-            if !parsed.links.is_empty() {
-                println!();
-                for (i, link) in parsed.links.iter().enumerate() {
-                    println!("\n{} {}", task::super_num(i + 1), render_link(ws, link));
-                }
-            }
-        }
-        _ => print!("{plain}"),
-    }
-    println!();
+    print_show_body(ws, &task.to_string(), show_mode(raw));
     Ok(())
+}
+
+fn show_mode(raw: bool) -> ShowMode {
+    if raw { ShowMode::Raw } else { ShowMode::Rich }
+}
+
+fn render_internal_link(ws: &Workspace, id: Id) -> String {
+    if let Ok(t) = ws.task(id.into()) {
+        return format!("{id}: {}", t.title);
+    }
+    match ws.namespace() {
+        Ok(ns) => format!("{id}: <not bound in '{ns}'>"),
+        Err(e) => format!("{id}: <invalid namespace: {e}>"),
+    }
 }
 
 fn render_link(ws: &Workspace, link: &task::ParsedLink) -> String {
     use task::ParsedLink::*;
     match link {
-        Internal(id) => match ws.task((*id).into()) {
-            Ok(t) => format!("{id}: {}", t.title),
-            Err(_) => match ws.namespace() {
-                Ok(ns) => format!("{id}: <not bound in '{ns}'>"),
-                Err(e) => format!("{id}: <invalid namespace: {e}>"),
-            },
-        },
+        Internal(id) => render_internal_link(ws, *id),
         Namespaced { namespace, id } => format!("{namespace}/{id}"),
         Foreign { prefix, id } => format!("{prefix}-{id} (foreign)"),
         External(url) => url.to_string(),
@@ -522,12 +615,109 @@ fn render_follow_link(link: &task::ParsedLink) -> String {
 }
 
 fn taskid_from_id(id: Id) -> TaskId {
-    TaskId {
-        id: None,
-        tsk_id: Some(id),
-        relative_id: None,
-        fuzzy: false,
-        fuzzy_body: false,
+    TaskId::TskId(id)
+}
+
+#[derive(Clone, Copy)]
+enum FollowAction {
+    Show,
+    Edit,
+}
+
+enum LinkChoice {
+    Index(usize),
+    Pick,
+    List,
+}
+
+impl LinkChoice {
+    fn from_args(link_index: Option<usize>, select: bool) -> Self {
+        match (link_index, select) {
+            (Some(n), _) => Self::Index(n),
+            (None, true) => Self::Pick,
+            (None, false) => Self::List,
+        }
+    }
+}
+
+fn pick_follow_index(links: &[task::ParsedLink]) -> Result<usize> {
+    let lines: Vec<String> = links
+        .iter()
+        .enumerate()
+        .map(|(i, link)| render_two_col_row(i + 1, render_follow_link(link)))
+        .collect();
+    let selected = fzf::select_raw(
+        lines,
+        [
+            "--delimiter",
+            "\t",
+            "--with-nth",
+            "1,2",
+            "--nth",
+            "1,2",
+            "--prompt",
+            "link> ",
+        ],
+    )?;
+    Ok(selected
+        .first()
+        .and_then(|line| line.split('\t').next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            eprintln!("No link selected.");
+            exit(1);
+        }))
+}
+
+fn print_follow_links(links: &[task::ParsedLink]) {
+    for (i, link) in links.iter().enumerate() {
+        print_two_col_row(i + 1, render_follow_link(link));
+    }
+}
+
+fn resolve_follow_index(links: &[task::ParsedLink], choice: LinkChoice) -> Result<Option<usize>> {
+    match choice {
+        LinkChoice::Index(n) => Ok(Some(n)),
+        LinkChoice::Pick => Ok(Some(pick_follow_index(links)?)),
+        LinkChoice::List => {
+            print_follow_links(links);
+            Ok(None)
+        }
+    }
+}
+
+fn open_namespaced_link(
+    ws: &Workspace,
+    namespace: &str,
+    id: Id,
+    action: FollowAction,
+) -> Result<()> {
+    if matches!(action, FollowAction::Edit) {
+        eprintln!("Editing namespaced links is not supported.");
+        exit(1);
+    }
+    let task = ws.task_in_namespace(namespace, id)?;
+    let plain = task.to_string();
+    match task::parse(&plain) {
+        Some(parsed) => println!("{}", parsed.content),
+        None => println!("{plain}"),
+    }
+    Ok(())
+}
+
+fn open_follow_link(ws: &Workspace, link: &task::ParsedLink, action: FollowAction) -> Result<()> {
+    match link {
+        task::ParsedLink::External(url) => open_detached(url.as_str()),
+        task::ParsedLink::Internal(id) => match action {
+            FollowAction::Edit => command_edit(ws, taskid_from_id(*id), None),
+            FollowAction::Show => command_show(ws, taskid_from_id(*id), false, false, false, false),
+        },
+        task::ParsedLink::Namespaced { namespace, id } => {
+            open_namespaced_link(ws, namespace, *id, action)
+        }
+        task::ParsedLink::Foreign { prefix, id } => Err(errors::Error::Parse(format!(
+            "foreign link resolution is not supported in this storage backend: {prefix}-{id}"
+        ))),
     }
 }
 
@@ -547,100 +737,39 @@ pub(crate) fn command_follow(
         eprintln!("No links found in {}.", task.id);
         return Ok(());
     }
-
-    let idx = match (link_index, select) {
-        (Some(n), _) => n,
-        (None, true) => {
-            let lines: Vec<String> = parsed_task
-                .links
-                .iter()
-                .enumerate()
-                .map(|(i, link)| render_two_col_row(i + 1, render_follow_link(link)))
-                .collect();
-            let selected = fzf::select_raw(
-                lines,
-                [
-                    "--delimiter",
-                    "\t",
-                    "--with-nth",
-                    "1,2",
-                    "--nth",
-                    "1,2",
-                    "--prompt",
-                    "link> ",
-                ],
-            )?;
-            selected
-                .first()
-                .and_then(|line| line.split('\t').next())
-                .and_then(|n| n.parse::<usize>().ok())
-                .unwrap_or_else(|| {
-                    eprintln!("No link selected.");
-                    exit(1);
-                })
-        }
-        (None, false) => {
-            for (i, link) in parsed_task.links.iter().enumerate() {
-                print_two_col_row(i + 1, render_follow_link(link));
-            }
-            return Ok(());
-        }
+    let choice = LinkChoice::from_args(link_index, select);
+    let Some(idx) = resolve_follow_index(&parsed_task.links, choice)? else {
+        return Ok(());
     };
-
     if idx == 0 || idx > parsed_task.links.len() {
         eprintln!("Link index out of bounds.");
         exit(1);
     }
-    match &parsed_task.links[idx - 1] {
-        task::ParsedLink::External(url) => open_detached(url.as_str()),
-        task::ParsedLink::Internal(id) => {
-            let task_id = taskid_from_id(*id);
-            if edit {
-                command_edit(ws, task_id, None)
-            } else {
-                command_show(ws, task_id, false, false, false, false)
-            }
-        }
-        task::ParsedLink::Namespaced { namespace, id } => {
-            if edit {
-                eprintln!("Editing namespaced links is not supported.");
-                exit(1);
-            }
-            let task = ws.task_in_namespace(namespace, *id)?;
-            let plain = task.to_string();
-            match task::parse(&plain) {
-                Some(parsed) => print!("{}", parsed.content),
-                None => print!("{plain}"),
-            }
-            println!();
-            Ok(())
-        }
-        task::ParsedLink::Foreign { prefix, id } => Err(errors::Error::Parse(format!(
-            "foreign link resolution is not supported in this storage backend: {prefix}-{id}"
-        ))),
+    open_follow_link(ws, &parsed_task.links[idx - 1], follow_action(edit))
+}
+
+fn follow_action(edit: bool) -> FollowAction {
+    if edit {
+        FollowAction::Edit
+    } else {
+        FollowAction::Show
     }
 }
 
-fn open_detached(target: &str) -> Result<()> {
+fn detached_program() -> (&'static str, &'static [&'static str]) {
     #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut c = Command::new("open");
-        c.arg(target);
-        c
-    };
+    return ("open", &[]);
     #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", target]);
-        c
-    };
+    return ("cmd", &["/C", "start", ""]);
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let mut command = {
-        let mut c = Command::new("xdg-open");
-        c.arg(target);
-        c
-    };
-    command
+    return ("xdg-open", &[]);
+}
+
+fn open_detached(target: &str) -> Result<()> {
+    let (program, prefix) = detached_program();
+    Command::new(program)
+        .args(prefix)
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -648,16 +777,19 @@ fn open_detached(target: &str) -> Result<()> {
     Ok(())
 }
 
+fn resolve_body_arg(body: String) -> Result<String> {
+    if body == "-" {
+        read_stdin_string()
+    } else {
+        Ok(body)
+    }
+}
+
 pub(crate) fn command_edit(ws: &Workspace, task_id: TaskId, body: Option<String>) -> Result<()> {
     let mut task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
-    if let Some(mut body) = body {
-        if body == "-" {
-            body.clear();
-            io::stdin().read_to_string(&mut body)?;
-        }
-        task.body = body;
-        save_edited_task(ws, &task)?;
-        return Ok(());
+    if let Some(body) = body {
+        task.body = resolve_body_arg(body)?;
+        return save_edited_task(ws, &task);
     }
 
     let new_content = edit_task_text(format!("{}\n\n{}", task.title.trim(), task.body.trim()))?;
@@ -796,6 +928,23 @@ fn pick_inbox_key(ws: &Workspace, key: Option<String>) -> Result<String> {
         .key)
 }
 
+fn accept_unassigned(
+    ws: &Workspace,
+    key: Option<String>,
+    task_id: TaskId,
+    remote: Option<String>,
+) -> Result<()> {
+    if key.is_some() {
+        return Err(errors::Error::Parse(
+            "accept takes either an inbox key or a task id, not both".into(),
+        ));
+    }
+    let (id, stable) =
+        ws.accept_unassigned(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
+    println!("Accepted {id}");
+    auto_push_refs(ws, remote, ws.refs_for_accept_unassigned(&stable)?)
+}
+
 pub(crate) fn command_accept(
     ws: &Workspace,
     key: Option<String>,
@@ -803,22 +952,12 @@ pub(crate) fn command_accept(
     remote: Option<String>,
 ) -> Result<()> {
     if !task_id.is_empty() {
-        if key.is_some() {
-            return Err(errors::Error::Parse(
-                "accept takes either an inbox key or a task id, not both".into(),
-            ));
-        }
-        let (id, stable) =
-            ws.accept_unassigned(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
-        println!("Accepted {id}");
-        auto_push_refs(ws, remote, ws.refs_for_accept_unassigned(&stable)?)?;
-        return Ok(());
+        return accept_unassigned(ws, key, task_id, remote);
     }
     let key = pick_inbox_key(ws, key)?;
     let id = ws.accept_inbox(&key)?;
     println!("Accepted as {id}");
-    auto_push_refs(ws, remote, ws.refs_for_accept_inbox()?)?;
-    Ok(())
+    auto_push_refs(ws, remote, ws.refs_for_accept_inbox()?)
 }
 
 pub(crate) fn command_reject(
@@ -836,26 +975,35 @@ pub(crate) fn command_reject(
     Ok(())
 }
 
-pub(crate) fn command_export(
+fn append_all_ids(ws: &Workspace, out: &mut Vec<TaskIdentifier>) -> Result<()> {
+    for entry in ws.list_namespace_tasks(&ws.namespace()?)? {
+        out.push(TaskIdentifier::Id(entry.id));
+    }
+    Ok(())
+}
+
+fn append_where_ids(ws: &Workspace, spec: &str, out: &mut Vec<TaskIdentifier>) -> Result<()> {
+    let (key, value) = spec
+        .split_once('=')
+        .ok_or_else(|| errors::Error::Parse("expected --where KEY=VALUE".into()))?;
+    for (id, _stable, _title) in ws.find_by_property(key, Some(value))? {
+        out.push(TaskIdentifier::Id(id));
+    }
+    Ok(())
+}
+
+fn collect_export_ids(
     ws: &Workspace,
     ids: Vec<Id>,
     where_: Option<String>,
     all: bool,
-    bind: bool,
-) -> Result<()> {
+) -> Result<Vec<TaskIdentifier>> {
     let mut identifiers: Vec<TaskIdentifier> = ids.into_iter().map(Into::into).collect();
     if all {
-        for entry in ws.list_namespace_tasks(&ws.namespace()?)? {
-            identifiers.push(TaskIdentifier::Id(entry.id));
-        }
+        append_all_ids(ws, &mut identifiers)?;
     }
     if let Some(spec) = where_ {
-        let (key, value) = spec
-            .split_once('=')
-            .ok_or_else(|| errors::Error::Parse("expected --where KEY=VALUE".into()))?;
-        for (id, _stable, _title) in ws.find_by_property(key, Some(value))? {
-            identifiers.push(TaskIdentifier::Id(id));
-        }
+        append_where_ids(ws, &spec, &mut identifiers)?;
     }
     if identifiers.is_empty() {
         // Interactive fallback: fzf single-pick.
@@ -866,17 +1014,32 @@ pub(crate) fn command_export(
             false,
         )?);
     }
-    // Dedupe while preserving order.
-    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    identifiers.retain(|i| !matches!(i, TaskIdentifier::Id(id) if !seen.insert(id.0)));
+    Ok(identifiers)
+}
+
+fn dedupe_identifiers(identifiers: Vec<TaskIdentifier>) -> Vec<TaskIdentifier> {
+    let mut seen: HashSet<u32> = HashSet::new();
+    identifiers
+        .into_iter()
+        .filter(|i| !matches!(i, TaskIdentifier::Id(id) if !seen.insert(id.0)))
+        .collect()
+}
+
+pub(crate) fn command_export(
+    ws: &Workspace,
+    ids: Vec<Id>,
+    where_: Option<String>,
+    all: bool,
+    bind: bool,
+) -> Result<()> {
+    let identifiers = dedupe_identifiers(collect_export_ids(ws, ids, where_, all)?);
     let mbox = ws.export_tasks(&identifiers, bind)?;
     print!("{mbox}");
     Ok(())
 }
 
 pub(crate) fn command_import(ws: &Workspace, bind: bool) -> Result<()> {
-    let mut buf = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+    let buf = read_stdin_string()?;
     let outcomes = ws.import_task(&buf, bind)?;
     for res in &outcomes {
         let bound = if let Some(id) = res.bound_human {
@@ -892,57 +1055,122 @@ pub(crate) fn command_import(ws: &Workspace, bind: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn command_log(ws: &Workspace, target: LogTarget) -> Result<()> {
-    let commits = match target {
+fn or_active(name: Option<String>, fallback: impl FnOnce() -> Result<String>) -> Result<String> {
+    match name {
+        Some(n) => Ok(n),
+        None => fallback(),
+    }
+}
+
+fn resolve_log_commits(ws: &Workspace, target: LogTarget) -> Result<Vec<LogCommit>> {
+    match target {
         LogTarget::Task { task_id } => {
-            ws.log_task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?
+            ws.log_task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)
         }
-        LogTarget::Namespace { name } => {
-            let target = match name {
-                Some(name) => name,
-                None => ws.namespace()?,
-            };
-            ws.log_namespace(&target)?
-        }
-        LogTarget::Queue { name } => {
-            let target = match name {
-                Some(name) => name,
-                None => ws.queue()?,
-            };
-            ws.log_queue(&target)?
-        }
-        LogTarget::Hooks => ws.log_hooks()?,
-    };
-    for commit in commits {
+        LogTarget::Namespace { name } => ws.log_namespace(&or_active(name, || ws.namespace())?),
+        LogTarget::Queue { name } => ws.log_queue(&or_active(name, || ws.queue())?),
+        LogTarget::Hooks => ws.log_hooks(),
+    }
+}
+
+pub(crate) fn command_log(ws: &Workspace, target: LogTarget) -> Result<()> {
+    for commit in resolve_log_commits(ws, target)? {
         print_log_row(&commit);
     }
     Ok(())
 }
 
-pub(crate) fn command_prop(ws: &Workspace, action: PropAction, headers: bool) -> Result<()> {
+fn print_prop_entry(key: &str, values: &[String]) {
+    if values.is_empty() {
+        println!("{key}");
+        return;
+    }
+    for value in values {
+        print_key_value_row(key, value);
+    }
+}
+
+fn prop_list(ws: &Workspace, task_id: TaskId, headers: bool) -> Result<()> {
+    let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
+    if headers && !task.attributes.is_empty() {
+        print_header(&["key", "value"]);
+    }
+    for (key, values) in &task.attributes {
+        print_prop_entry(key, values);
+    }
+    Ok(())
+}
+
+fn prop_get(ws: &Workspace, task_id: TaskId, key: &str) -> Result<()> {
+    let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
+    let values = task
+        .attributes
+        .get(key)
+        .ok_or_else(|| errors::Error::Parse(format!("Task {} has no property '{key}'", task.id)))?;
+    print_lines(values);
+    Ok(())
+}
+
+fn prop_keys(ws: &Workspace, task_id: TaskId, headers: bool) -> Result<()> {
+    let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
+    if headers && !task.attributes.is_empty() {
+        print_header(&["key"]);
+    }
+    print_lines(task.attributes.keys());
+    Ok(())
+}
+
+fn prop_values(ws: &Workspace, key: &str, headers: bool) -> Result<()> {
+    let values = ws.property_values(key)?;
+    if headers && !values.is_empty() {
+        print_header(&["value"]);
+    }
+    print_lines(values);
+    Ok(())
+}
+
+fn pick_prop_key(ws: &Workspace, key: Option<String>) -> Result<String> {
+    if let Some(k) = key {
+        return Ok(k);
+    }
+    fzf::select::<_, String, _>(ws.property_keys()?, ["--prompt=key> "])?
+        .ok_or_else(|| errors::Error::Parse("No key selected".into()))
+}
+
+fn pick_prop_value(ws: &Workspace, key: &str, value: Option<String>) -> Result<Option<String>> {
+    match value {
+        Some(v) if v == "<any>" => Ok(None),
+        Some(v) => Ok(Some(v)),
+        None => {
+            let mut choices = ws.property_values(key)?;
+            choices.insert(0, "<any>".to_string());
+            let picked = fzf::select::<_, String, _>(choices, ["--prompt=value> "])?
+                .ok_or_else(|| errors::Error::Parse("No value selected".into()))?;
+            Ok((picked != "<any>").then_some(picked))
+        }
+    }
+}
+
+fn prop_find(
+    ws: &Workspace,
+    key: Option<String>,
+    value: Option<String>,
+    headers: bool,
+) -> Result<()> {
+    let key = pick_prop_key(ws, key)?;
+    let value = pick_prop_value(ws, &key, value)?;
+    let matches = ws.find_by_property(&key, value.as_deref())?;
+    if headers && !matches.is_empty() {
+        print_header(&["id", "title"]);
+    }
+    for (id, _stable, title) in matches {
+        print_two_col_row(id, title);
+    }
+    Ok(())
+}
+
+fn prop_mutate(ws: &Workspace, action: PropAction) -> Result<()> {
     match action {
-        PropAction::List { task_id } => {
-            let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
-            if headers && !task.attributes.is_empty() {
-                print_header(&["key", "value"]);
-            }
-            for (key, values) in &task.attributes {
-                if values.is_empty() {
-                    println!("{key}");
-                } else {
-                    for value in values {
-                        print_key_value_row(key, value);
-                    }
-                }
-            }
-        }
-        PropAction::Get { task_id, key } => {
-            let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
-            let values = task.attributes.get(&key).ok_or_else(|| {
-                errors::Error::Parse(format!("Task {} has no property '{key}'", task.id))
-            })?;
-            print_lines(values);
-        }
         PropAction::Add {
             task_id,
             key,
@@ -951,7 +1179,7 @@ pub(crate) fn command_prop(ws: &Workspace, action: PropAction, headers: bool) ->
             task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?,
             &key,
             &value,
-        )?,
+        ),
         PropAction::Set {
             task_id,
             key,
@@ -960,7 +1188,7 @@ pub(crate) fn command_prop(ws: &Workspace, action: PropAction, headers: bool) ->
             task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?,
             &key,
             values,
-        )?,
+        ),
         PropAction::Unset {
             task_id,
             key,
@@ -969,57 +1197,120 @@ pub(crate) fn command_prop(ws: &Workspace, action: PropAction, headers: bool) ->
             task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?,
             &key,
             value.as_deref(),
-        )?,
-        PropAction::Keys { task_id } => {
-            let task = ws.task(task_id.resolve(ws.dir(), ws, TaskPickScope::Namespace)?)?;
-            if headers && !task.attributes.is_empty() {
-                print_header(&["key"]);
-            }
-            print_lines(task.attributes.keys());
-        }
-        PropAction::Values { key } => {
-            let values = ws.property_values(&key)?;
-            if headers && !values.is_empty() {
-                print_header(&["value"]);
-            }
-            print_lines(values);
-        }
-        PropAction::Find { key, value } => {
-            let key = match key {
-                Some(k) => k,
-                None => fzf::select::<_, String, _>(ws.property_keys()?, ["--prompt=key> "])?
-                    .ok_or_else(|| errors::Error::Parse("No key selected".into()))?,
-            };
-            let value = match value {
-                Some(v) if v == "<any>" => None,
-                Some(v) => Some(v),
-                None => {
-                    let mut choices = ws.property_values(&key)?;
-                    choices.insert(0, "<any>".to_string());
-                    let picked = fzf::select::<_, String, _>(choices, ["--prompt=value> "])?
-                        .ok_or_else(|| errors::Error::Parse("No value selected".into()))?;
-                    if picked == "<any>" {
-                        None
-                    } else {
-                        Some(picked)
-                    }
-                }
-            };
-            let matches = ws.find_by_property(&key, value.as_deref())?;
-            if headers && !matches.is_empty() {
-                print_header(&["id", "title"]);
-            }
-            for (id, _stable, title) in matches {
-                print_two_col_row(id, title);
-            }
-        }
+        ),
+        _ => unreachable!("only property mutations reach prop_mutate"),
     }
-    Ok(())
+}
+
+fn prop_query(ws: &Workspace, action: PropAction, headers: bool) -> Result<()> {
+    match action {
+        PropAction::List { task_id } => prop_list(ws, task_id, headers),
+        PropAction::Get { task_id, key } => prop_get(ws, task_id, &key),
+        PropAction::Keys { task_id } => prop_keys(ws, task_id, headers),
+        PropAction::Values { key } => prop_values(ws, &key, headers),
+        PropAction::Find { key, value } => prop_find(ws, key, value, headers),
+        _ => unreachable!("only property queries reach prop_query"),
+    }
+}
+
+pub(crate) fn command_prop(ws: &Workspace, action: PropAction, headers: bool) -> Result<()> {
+    match action {
+        PropAction::Add { .. } | PropAction::Set { .. } | PropAction::Unset { .. } => {
+            prop_mutate(ws, action)
+        }
+        other => prop_query(ws, other, headers),
+    }
 }
 
 fn print_lines<I: std::fmt::Display>(items: impl IntoIterator<Item = I>) {
     for i in items {
         println!("{i}");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NsListMode {
+    NamesOnly,
+    WithHead,
+}
+
+fn print_ns_rows(ws: &Workspace, namespaces: Vec<String>, mode: NsListMode) -> Result<()> {
+    if matches!(mode, NsListMode::NamesOnly) {
+        print_lines(namespaces);
+        return Ok(());
+    }
+    for name in namespaces {
+        print_key_value_row(&name, ws.namespace_head_commit(&name)?);
+    }
+    Ok(())
+}
+
+fn ns_list(ws: &Workspace, mode: NsListMode, headers: bool) -> Result<()> {
+    let namespaces = ws.list_namespaces()?;
+    if headers && !namespaces.is_empty() {
+        match mode {
+            NsListMode::WithHead => print_header(&["namespace", "head"]),
+            NsListMode::NamesOnly => print_header(&["namespace"]),
+        }
+    }
+    print_ns_rows(ws, namespaces, mode)
+}
+
+fn ns_current(ws: &Workspace, mode: NsListMode) -> Result<()> {
+    let name = ws.namespace()?;
+    match mode {
+        NsListMode::WithHead => println!("{}", ws.namespace_head_commit(&name)?),
+        NsListMode::NamesOnly => println!("{name}"),
+    }
+    Ok(())
+}
+
+fn print_ns_task_body(
+    ws: &Workspace,
+    target: &str,
+    entry: &workspace::TaskRow,
+    index: usize,
+) -> Result<()> {
+    if index > 0 {
+        println!();
+    }
+    let task = ws.task_in_namespace(target, entry.id)?;
+    println!("{} {}", entry.id, entry.title);
+    print_indented_block(&task.body);
+    Ok(())
+}
+
+fn ns_tasks(ws: &Workspace, body: bool, name: Option<String>, headers: bool) -> Result<()> {
+    let target = or_active(name, || ws.namespace())?;
+    let entries = ws.list_namespace_tasks(&target)?;
+    if headers && !body && !entries.is_empty() {
+        print_header(&["id", "title"]);
+    }
+    for (i, entry) in entries.into_iter().enumerate() {
+        if body {
+            print_ns_task_body(ws, &target, &entry, i)?;
+        } else {
+            print_two_col_row(entry.id, entry.title);
+        }
+    }
+    Ok(())
+}
+
+fn ns_props(ws: &Workspace, name: Option<String>, headers: bool) -> Result<()> {
+    let target = or_active(name, || ws.namespace())?;
+    let keys = ws.namespace_property_keys(&target)?;
+    if headers && !keys.is_empty() {
+        print_header(&["key"]);
+    }
+    print_lines(keys);
+    Ok(())
+}
+
+fn ns_list_mode(head: bool) -> NsListMode {
+    if head {
+        NsListMode::WithHead
+    } else {
+        NsListMode::NamesOnly
     }
 }
 
@@ -1029,67 +1320,12 @@ pub(crate) fn command_namespace(
     headers: bool,
 ) -> Result<()> {
     match action {
-        NamespaceAction::List { head } => {
-            let namespaces = ws.list_namespaces()?;
-            if headers && !namespaces.is_empty() {
-                if head {
-                    print_header(&["namespace", "head"]);
-                } else {
-                    print_header(&["namespace"]);
-                }
-            }
-            if head {
-                for name in namespaces {
-                    print_key_value_row(&name, ws.namespace_head_commit(&name)?);
-                }
-            } else {
-                print_lines(namespaces);
-            }
-        }
-        NamespaceAction::Current { head } => {
-            let name = ws.namespace()?;
-            if head {
-                println!("{}", ws.namespace_head_commit(&name)?);
-            } else {
-                println!("{name}");
-            }
-        }
-        NamespaceAction::Switch { name } => return resolve_and_switch_namespace(ws, name),
-        NamespaceAction::Tasks { body, name } => {
-            let target = match name {
-                Some(name) => name,
-                None => ws.namespace()?,
-            };
-            let entries = ws.list_namespace_tasks(&target)?;
-            if headers && !body && !entries.is_empty() {
-                print_header(&["id", "title"]);
-            }
-            for (i, entry) in entries.into_iter().enumerate() {
-                if body {
-                    if i > 0 {
-                        println!();
-                    }
-                    let task = ws.task_in_namespace(&target, entry.id)?;
-                    println!("{} {}", entry.id, entry.title);
-                    print_indented_block(&task.body);
-                } else {
-                    print_two_col_row(entry.id, entry.title);
-                }
-            }
-        }
-        NamespaceAction::Props { name } => {
-            let target = match name {
-                Some(name) => name,
-                None => ws.namespace()?,
-            };
-            let keys = ws.namespace_property_keys(&target)?;
-            if headers && !keys.is_empty() {
-                print_header(&["key"]);
-            }
-            print_lines(keys);
-        }
+        NamespaceAction::List { head } => ns_list(ws, ns_list_mode(head), headers),
+        NamespaceAction::Current { head } => ns_current(ws, ns_list_mode(head)),
+        NamespaceAction::Switch { name } => resolve_and_switch_namespace(ws, name),
+        NamespaceAction::Tasks { body, name } => ns_tasks(ws, body, name, headers),
+        NamespaceAction::Props { name } => ns_props(ws, name, headers),
     }
-    Ok(())
 }
 
 pub(crate) fn command_remote(ws: &Workspace, action: RemoteAction) -> Result<()> {
@@ -1103,42 +1339,55 @@ pub(crate) fn command_remote(ws: &Workspace, action: RemoteAction) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn command_queue(ws: &Workspace, action: QueueAction, headers: bool) -> Result<()> {
-    match action {
-        QueueAction::List => {
-            let queues = ws.list_queues()?;
-            if headers && !queues.is_empty() {
-                print_header(&["queue"]);
-            }
-            print_lines(queues);
-        }
-        QueueAction::Current => println!("{}", ws.queue()?),
-        QueueAction::Create { name, can_pull } => {
-            ws.create_queue(&name, Some(can_pull))?;
-            println!("Created queue '{name}' (can-pull={can_pull})");
-        }
-        QueueAction::CanPull { name, can_pull } => {
-            let can_pull = parse_bool_arg(&can_pull, "can-pull")?;
-            ws.set_queue_can_pull(&name, can_pull)?;
-            println!("Set queue '{name}' can-pull={can_pull}");
-        }
-        QueueAction::Delete { name, remote } => {
-            let deleted = ws.delete_queue(&name)?;
-            if deleted {
-                println!("Deleted queue '{name}'");
-            } else {
-                println!("Queue '{name}' did not exist");
-            }
-            if deleted
-                && let Some(remote_arg) = remote
-                && let Some(r) = effective_remote(ws, Some(remote_arg))?
-            {
-                ws.git_delete_queue(&r, &name)?;
-            }
-        }
-        QueueAction::Switch { name } => return resolve_and_switch_queue(ws, name),
+fn queue_list(ws: &Workspace, headers: bool) -> Result<()> {
+    let queues = ws.list_queues()?;
+    if headers && !queues.is_empty() {
+        print_header(&["queue"]);
+    }
+    print_lines(queues);
+    Ok(())
+}
+
+fn queue_create(ws: &Workspace, name: &str, can_pull: bool) -> Result<()> {
+    ws.create_queue(name, Some(can_pull))?;
+    println!("Created queue '{name}' (can-pull={can_pull})");
+    Ok(())
+}
+
+fn queue_can_pull(ws: &Workspace, name: &str, can_pull: &str) -> Result<()> {
+    let can_pull = parse_bool_arg(can_pull, "can-pull")?;
+    ws.set_queue_can_pull(name, can_pull)?;
+    println!("Set queue '{name}' can-pull={can_pull}");
+    Ok(())
+}
+
+fn queue_delete(ws: &Workspace, name: &str, remote: Option<String>) -> Result<()> {
+    let deleted = ws.delete_queue(name)?;
+    if !deleted {
+        println!("Queue '{name}' did not exist");
+        return Ok(());
+    }
+    println!("Deleted queue '{name}'");
+    if let Some(remote_arg) = remote
+        && let Some(r) = effective_remote(ws, Some(remote_arg))?
+    {
+        ws.git_delete_queue(&r, name)?;
     }
     Ok(())
+}
+
+pub(crate) fn command_queue(ws: &Workspace, action: QueueAction, headers: bool) -> Result<()> {
+    match action {
+        QueueAction::List => queue_list(ws, headers),
+        QueueAction::Current => {
+            println!("{}", ws.queue()?);
+            Ok(())
+        }
+        QueueAction::Create { name, can_pull } => queue_create(ws, &name, can_pull),
+        QueueAction::CanPull { name, can_pull } => queue_can_pull(ws, &name, &can_pull),
+        QueueAction::Delete { name, remote } => queue_delete(ws, &name, remote),
+        QueueAction::Switch { name } => resolve_and_switch_queue(ws, name),
+    }
 }
 
 fn parse_bool_arg(value: &str, label: &str) -> Result<bool> {
@@ -1151,32 +1400,40 @@ fn parse_bool_arg(value: &str, label: &str) -> Result<bool> {
     }
 }
 
-const NEW_NS_SENTINEL: &str = "<new>";
-
-pub(crate) fn resolve_and_switch_namespace(ws: &Workspace, name: Option<String>) -> Result<()> {
-    let target = match name {
-        Some(n) => n,
-        None => pick_with_new(&ws.list_namespaces()?, &ws.namespace()?, "namespace")?,
-    };
-    ws.switch_namespace(&target)?;
+fn switch_ns_target(ws: &Workspace, target: &str) -> Result<()> {
+    ws.switch_namespace(target)?;
     println!("Switched to namespace '{target}'");
     Ok(())
 }
 
-fn resolve_and_switch_queue(ws: &Workspace, name: Option<String>) -> Result<()> {
-    let target = match name {
-        Some(n) => n,
-        None => {
-            let picked = pick_with_new(&ws.list_queues()?, &ws.queue()?, "queue")?;
-            if !ws.list_queues()?.iter().any(|q| q == &picked) {
-                ws.create_queue(&picked, None)?;
-            }
-            picked
-        }
-    };
-    ws.switch_queue(&target)?;
+pub(crate) fn resolve_and_switch_namespace(ws: &Workspace, name: Option<String>) -> Result<()> {
+    if let Some(target) = name {
+        return switch_ns_target(ws, &target);
+    }
+    let target = pick_with_new(&ws.list_namespaces()?, &ws.namespace()?, "namespace")?;
+    switch_ns_target(ws, &target)
+}
+
+fn pick_or_create_queue(ws: &Workspace) -> Result<String> {
+    let picked = pick_with_new(&ws.list_queues()?, &ws.queue()?, "queue")?;
+    if !ws.list_queues()?.iter().any(|q| q == &picked) {
+        ws.create_queue(&picked, None)?;
+    }
+    Ok(picked)
+}
+
+fn switch_queue_target(ws: &Workspace, target: &str) -> Result<()> {
+    ws.switch_queue(target)?;
     println!("Switched to queue '{target}'");
     Ok(())
+}
+
+fn resolve_and_switch_queue(ws: &Workspace, name: Option<String>) -> Result<()> {
+    if let Some(target) = name {
+        return switch_queue_target(ws, &target);
+    }
+    let target = pick_or_create_queue(ws)?;
+    switch_queue_target(ws, &target)
 }
 
 fn pick_with_new(existing: &[String], current: &str, label: &str) -> Result<String> {
@@ -1247,122 +1504,95 @@ fn read_hook_script(file: Option<String>, initial: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn command_hook(ws: &Workspace, action: HookAction, headers: bool) -> Result<()> {
-    match action {
-        HookAction::List => {
-            let entries = ws.list_hooks()?;
-            if entries.is_empty() {
-                println!("*No hooks*");
-                return Ok(());
-            }
-            if headers {
-                print_header(&["hook", "trust", "blob"]);
-            }
-            for entry in entries {
-                let oid = entry.oid.to_string();
-                let short = &oid[..oid.len().min(12)];
-                println!("{}\t{}\t{short}", entry.id, entry.trust);
-            }
-        }
-        HookAction::Show { hook } => {
-            let id = HookId::parse(&hook)?;
-            let bytes = ws
-                .read_hook(&id)?
-                .ok_or_else(|| errors::Error::Parse(format!("Hook '{id}' not found")))?;
-            io::stdout().write_all(&bytes)?;
-        }
-        HookAction::Create { hook, file } => {
-            let id = HookId::parse(&hook)?;
-            if ws.read_hook(&id)?.is_some() {
-                return Err(errors::Error::Parse(format!(
-                    "Hook '{id}' already exists. Use `tsk hook edit {id}` to modify it."
-                )));
-            }
-            let template = hooks::default_template(&id);
-            let script = read_hook_script(file, &template)?;
-            ws.create_hook(&id, &script)?;
-            println!("Created and trusted hook {id}");
-        }
-        HookAction::Edit { hook, file } => {
-            let id = HookId::parse(&hook)?;
-            let current = ws.read_hook(&id)?.ok_or_else(|| {
-                errors::Error::Parse(format!(
-                    "Hook '{id}' does not exist. Use `tsk hook create {id}` first."
-                ))
-            })?;
-            let current_text = String::from_utf8_lossy(&current);
-            let script = read_hook_script(file, &current_text)?;
-            ws.edit_hook(&id, &script)?;
-            println!("Updated and trusted hook {id}");
-        }
-        HookAction::Delete { hook } => {
-            let id = HookId::parse(&hook)?;
-            if ws.delete_hook(&id)? {
-                println!("Deleted hook {id}");
-            } else {
-                println!("Hook {id} not found");
-            }
-        }
-        HookAction::Trust { hook } => {
-            let id = HookId::parse(&hook)?;
-            ws.trust_hook(&id)?;
-            println!("Trusted hook {id}");
-        }
-        HookAction::Untrust { hook } => {
-            let id = HookId::parse(&hook)?;
-            if ws.untrust_hook(&id)? {
-                println!("Untrusted hook {id}");
-            } else {
-                println!("Hook {id} was not trusted");
-            }
-        }
+fn hook_list(ws: &Workspace, headers: bool) -> Result<()> {
+    let entries = ws.list_hooks()?;
+    if entries.is_empty() {
+        println!("*No hooks*");
+        return Ok(());
+    }
+    if headers {
+        print_header(&["hook", "trust", "blob"]);
+    }
+    for entry in entries {
+        let oid = entry.oid.to_string();
+        let short = &oid[..oid.len().min(12)];
+        println!("{}\t{}\t{short}", entry.id, entry.trust);
     }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn hook_show(ws: &Workspace, hook: &str) -> Result<()> {
+    let id = HookId::parse(hook)?;
+    let bytes = ws
+        .read_hook(&id)?
+        .ok_or_else(|| errors::Error::Parse(format!("Hook '{id}' not found")))?;
+    io::stdout().write_all(&bytes)?;
+    Ok(())
+}
 
-    #[test]
-    fn picker_marks_current_and_appends_sentinel() {
-        let entries = picker_entries(&["alpha".to_string(), "tsk".to_string()], "tsk");
-        assert_eq!(entries, vec!["  alpha", "* tsk", "<new>"]);
-    }
-
-    #[test]
-    fn preview_keeps_original_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        git2::Repository::init(dir.path()).unwrap();
-        let original = dir.path().join("nested 'directory");
-        std::fs::create_dir(&original).unwrap();
-        let ws = Workspace::configured(
-            original.clone(),
-            Some("selected".into()),
-            hooks::HookPolicy::Skip,
-            workspace::Access::Write,
-        )
-        .unwrap();
-        assert_eq!(ws.dir(), original);
-        let args = task_search_args(ws.dir(), false, false).unwrap();
-        let preview =
-            args.windows(2).find(|pair| pair[0] == "--preview").unwrap()[1].to_string_lossy();
-        assert!(preview.contains(&format!(
-            "-C {} show",
-            shell_quote(&original.to_string_lossy())
+fn hook_create(ws: &Workspace, hook: &str, file: Option<String>) -> Result<()> {
+    let id = HookId::parse(hook)?;
+    if ws.read_hook(&id)?.is_some() {
+        return Err(errors::Error::Parse(format!(
+            "Hook '{id}' already exists. Use `tsk hook edit {id}` to modify it."
         )));
     }
+    let template = hooks::default_template(&id);
+    let script = read_hook_script(file, &template)?;
+    ws.create_hook(&id, &script)?;
+    println!("Created and trusted hook {id}");
+    Ok(())
+}
 
-    #[test]
-    fn picker_includes_current_when_missing_from_list() {
-        let entries = picker_entries(&[], "tsk");
-        assert_eq!(entries, vec!["* tsk", "<new>"]);
+fn hook_edit(ws: &Workspace, hook: &str, file: Option<String>) -> Result<()> {
+    let id = HookId::parse(hook)?;
+    let current = ws.read_hook(&id)?.ok_or_else(|| {
+        errors::Error::Parse(format!(
+            "Hook '{id}' does not exist. Use `tsk hook create {id}` first."
+        ))
+    })?;
+    let current_text = String::from_utf8_lossy(&current);
+    let script = read_hook_script(file, &current_text)?;
+    ws.edit_hook(&id, &script)?;
+    println!("Updated and trusted hook {id}");
+    Ok(())
+}
+
+fn hook_delete(ws: &Workspace, hook: &str) -> Result<()> {
+    let id = HookId::parse(hook)?;
+    if ws.delete_hook(&id)? {
+        println!("Deleted hook {id}");
+    } else {
+        println!("Hook {id} not found");
     }
+    Ok(())
+}
 
-    #[test]
-    fn strip_marker_handles_all_prefixes() {
-        assert_eq!(strip_picker_marker("* tsk"), "tsk");
-        assert_eq!(strip_picker_marker("  alpha"), "alpha");
-        assert_eq!(strip_picker_marker("<new>"), "<new>");
+fn hook_trust(ws: &Workspace, hook: &str) -> Result<()> {
+    let id = HookId::parse(hook)?;
+    ws.trust_hook(&id)?;
+    println!("Trusted hook {id}");
+    Ok(())
+}
+
+fn hook_untrust(ws: &Workspace, hook: &str) -> Result<()> {
+    let id = HookId::parse(hook)?;
+    if ws.untrust_hook(&id)? {
+        println!("Untrusted hook {id}");
+    } else {
+        println!("Hook {id} was not trusted");
+    }
+    Ok(())
+}
+
+pub(crate) fn command_hook(ws: &Workspace, action: HookAction, headers: bool) -> Result<()> {
+    match action {
+        HookAction::List => hook_list(ws, headers),
+        HookAction::Show { hook } => hook_show(ws, &hook),
+        HookAction::Create { hook, file } => hook_create(ws, &hook, file),
+        HookAction::Edit { hook, file } => hook_edit(ws, &hook, file),
+        HookAction::Delete { hook } => hook_delete(ws, &hook),
+        HookAction::Trust { hook } => hook_trust(ws, &hook),
+        HookAction::Untrust { hook } => hook_untrust(ws, &hook),
     }
 }

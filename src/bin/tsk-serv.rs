@@ -1,3 +1,3 @@
-fn main() {
-    std::process::exit(tsk_cli::run_serv());
+fn main() -> std::process::ExitCode {
+    tsk_cli::run_serv()
 }

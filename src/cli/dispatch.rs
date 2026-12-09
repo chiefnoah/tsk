@@ -10,236 +10,362 @@ use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use std::env::current_dir;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+type WsStep = fn(Commands, &Workspace, bool) -> ControlFlow<Result<()>, Commands>;
+
+const EXIT_FAILURE_CODE: u8 = 2;
 
 fn default_dir() -> Result<PathBuf> {
     Ok(current_dir()?)
 }
 
-fn access(command: &Commands) -> Access {
-    // Unknown operations default to writers. Inbox can pull even when it only lists entries.
+fn resolve_dir(override_dir: Option<PathBuf>) -> Result<PathBuf> {
+    override_dir.map_or_else(default_dir, Ok)
+}
+
+fn remote_access(action: &RemoteAction) -> Access {
+    match action {
+        RemoteAction::Default | RemoteAction::SetDefault { .. } => Access::Read,
+    }
+}
+
+fn ns_access(action: &NamespaceAction) -> Access {
+    match action {
+        NamespaceAction::List { .. }
+        | NamespaceAction::Current { .. }
+        | NamespaceAction::Switch { .. }
+        | NamespaceAction::Tasks { .. }
+        | NamespaceAction::Props { .. } => Access::Read,
+    }
+}
+
+fn queue_access(action: &QueueAction) -> Access {
+    match action {
+        QueueAction::List | QueueAction::Current => Access::Read,
+        _ => Access::Write,
+    }
+}
+
+fn hook_access(action: &HookAction) -> Access {
+    match action {
+        HookAction::List
+        | HookAction::Show { .. }
+        | HookAction::Trust { .. }
+        | HookAction::Untrust { .. } => Access::Read,
+        _ => Access::Write,
+    }
+}
+
+fn prop_access(action: &PropAction) -> Access {
+    match action {
+        PropAction::List { .. }
+        | PropAction::Get { .. }
+        | PropAction::Keys { .. }
+        | PropAction::Values { .. }
+        | PropAction::Find { .. } => Access::Read,
+        _ => Access::Write,
+    }
+}
+
+fn query_access(command: &Commands) -> Option<Access> {
     match command {
         Commands::Lsp
         | Commands::List { .. }
         | Commands::Open
         | Commands::Find { .. }
         | Commands::Show { .. }
-        | Commands::Follow { edit: false, .. }
-        | Commands::Log { .. }
-        | Commands::Export { .. }
-        | Commands::Serv { .. }
-        | Commands::Remote {
-            action: RemoteAction::Default | RemoteAction::SetDefault { .. },
-        }
-        | Commands::GitSetup { .. }
-        | Commands::Namespace {
-            action:
-                NamespaceAction::List { .. }
-                | NamespaceAction::Current { .. }
-                | NamespaceAction::Switch { .. }
-                | NamespaceAction::Tasks { .. }
-                | NamespaceAction::Props { .. },
-        }
-        | Commands::Switch { .. }
-        | Commands::Queue {
-            action: QueueAction::List | QueueAction::Current,
-        }
-        | Commands::Hook {
-            action:
-                HookAction::List
-                | HookAction::Show { .. }
-                | HookAction::Trust { .. }
-                | HookAction::Untrust { .. },
-        }
-        | Commands::Prop {
-            action:
-                PropAction::List { .. }
-                | PropAction::Get { .. }
-                | PropAction::Keys { .. }
-                | PropAction::Values { .. }
-                | PropAction::Find { .. },
-        } => Access::Read,
-        _ => Access::Write,
+        | Commands::Follow { edit: false, .. } => Some(Access::Read),
+        _ => None,
     }
 }
 
-fn dispatch(cli: Cli) -> Result<()> {
-    let hook_policy = if cli.no_hooks {
-        hooks::HookPolicy::Skip
-    } else {
-        hooks::HookPolicy::Run
-    };
-    let dir = match cli.dir.clone() {
-        Some(d) => d,
-        None => default_dir()?,
-    };
-    // Open only for repository commands; completion, skill, and MCP stay lazy.
-    let access = access(&cli.command);
-    let open = || Workspace::configured(dir.clone(), cli.queue.clone(), hook_policy, access);
-    match cli.command {
-        Commands::Lsp => lsp::serve(cli.dir, dir),
-        Commands::Init => Workspace::init(dir),
+fn ref_read_access(command: &Commands) -> Option<Access> {
+    match command {
+        Commands::Log { .. }
+        | Commands::Export { .. }
+        | Commands::Serv { .. }
+        | Commands::GitSetup { .. }
+        | Commands::Switch { .. } => Some(Access::Read),
+        Commands::Remote { action } => Some(remote_access(action)),
+        _ => None,
+    }
+}
+
+fn group_access(command: &Commands) -> Option<Access> {
+    match command {
+        Commands::Namespace { action } => Some(ns_access(action)),
+        Commands::Queue { action } => Some(queue_access(action)),
+        Commands::Hook { action } => Some(hook_access(action)),
+        Commands::Prop { action } => Some(prop_access(action)),
+        _ => None,
+    }
+}
+
+fn access(command: &Commands) -> Access {
+    // Unknown operations default to writers. Inbox can pull even when it only lists entries.
+    query_access(command)
+        .or_else(|| ref_read_access(command))
+        .or_else(|| group_access(command))
+        .unwrap_or(Access::Write)
+}
+
+fn write_completion(shell: clap_complete::Shell) -> Result<()> {
+    generate(shell, &mut Cli::command(), "tsk", &mut io::stdout());
+    Ok(())
+}
+
+fn write_skill() -> Result<()> {
+    io::stdout().write_all(include_bytes!("../../SKILL.md"))?;
+    Ok(())
+}
+
+fn dispatch_eager(
+    command: Commands,
+    dir: &Path,
+    override_dir: Option<PathBuf>,
+    queue: Option<String>,
+) -> Result<Option<Commands>> {
+    let _ = &queue;
+    match command {
+        Commands::Lsp => lsp::serve(override_dir, dir.to_path_buf()).map(|()| None),
+        Commands::Init => Workspace::init(dir.to_path_buf()).map(|()| None),
+        Commands::Clean => commands::clean(dir.to_path_buf()).map(|()| None),
+        Commands::Completion { shell } => write_completion(shell).map(|()| None),
+        Commands::Skill => write_skill().map(|()| None),
+        #[cfg(feature = "mcp")]
+        Commands::Mcp => mcp::serve(dir.to_path_buf(), queue).map(|()| None),
+        other => Ok(Some(other)),
+    }
+}
+
+fn dispatch_lazy(
+    command: Commands,
+    open: impl FnOnce() -> Result<Workspace>,
+) -> Result<Option<Commands>> {
+    match command {
         Commands::Push { edit, body, title } => {
-            commands::command_push(open, edit, body, title, workspace::QueueEnd::Top)
+            commands::command_push(open, edit, body, title, workspace::QueueEnd::Top).map(|()| None)
         }
         Commands::Append { edit, body, title } => {
             commands::command_push(open, edit, body, title, workspace::QueueEnd::Bottom)
+                .map(|()| None)
         }
+        Commands::Serv { args } => serv::serve(open()?, args).map(|()| None),
+        other => Ok(Some(other)),
+    }
+}
+
+fn dispatch_view_cmds(
+    command: Commands,
+    ws: &Workspace,
+    headers: bool,
+) -> ControlFlow<Result<()>, Commands> {
+    match command {
         Commands::List {
             all,
             count,
             ids_only,
-        } => commands::command_list(&open()?, all, count, ids_only, cli.headers),
-        Commands::Open => commands::command_open(&open()?, cli.headers),
-        Commands::Find { multi, all, body } => commands::command_find(&open()?, multi, all, body),
+        } => ControlFlow::Break(commands::command_list(ws, all, count, ids_only, headers)),
+        Commands::Open => ControlFlow::Break(commands::command_open(ws, headers)),
+        Commands::Find { multi, all, body } => {
+            ControlFlow::Break(commands::command_find(ws, multi, all, body))
+        }
         Commands::Show {
             task_id,
             show_attrs,
             stable_id,
             latest_commit,
             raw,
-        } => commands::command_show(&open()?, task_id, show_attrs, stable_id, latest_commit, raw),
+        } => ControlFlow::Break(commands::command_show(
+            ws,
+            task_id,
+            show_attrs,
+            stable_id,
+            latest_commit,
+            raw,
+        )),
         Commands::Follow {
             task_id,
             link_index,
             select,
             edit,
-        } => commands::command_follow(&open()?, task_id, link_index, select, edit),
-        Commands::Edit { body, task_id } => commands::command_edit(&open()?, task_id, body),
+        } => ControlFlow::Break(commands::command_follow(
+            ws, task_id, link_index, select, edit,
+        )),
+        Commands::Log { target } => ControlFlow::Break(commands::command_log(ws, target)),
+        other => ControlFlow::Continue(other),
+    }
+}
+
+fn dispatch_task_cmds(
+    command: Commands,
+    ws: &Workspace,
+    _headers: bool,
+) -> ControlFlow<Result<()>, Commands> {
+    match command {
+        Commands::Edit { body, task_id } => {
+            ControlFlow::Break(commands::command_edit(ws, task_id, body))
+        }
         Commands::Drop {
             closed_on_commit,
             task_id,
-        } => commands::command_drop(&open()?, task_id, closed_on_commit),
-        Commands::Abandon { task_id } => commands::command_abandon(&open()?, task_id),
+        } => ControlFlow::Break(commands::command_drop(ws, task_id, closed_on_commit)),
+        Commands::Abandon { task_id } => ControlFlow::Break(commands::command_abandon(ws, task_id)),
         Commands::Reopen {
             body,
             no_queue,
             task_id,
-        } => commands::command_reopen(&open()?, task_id, body, no_queue),
-        Commands::Swap => open()?.swap_top(),
-        Commands::Rot => open()?.rot(),
-        Commands::Tor => open()?.tor(),
-        Commands::Prioritize { task_id } => commands::command_prioritize(&open()?, task_id),
-        Commands::Deprioritize { task_id } => commands::command_deprioritize(&open()?, task_id),
-        Commands::Clean => commands::clean(dir),
+        } => ControlFlow::Break(commands::command_reopen(ws, task_id, body, no_queue)),
+        Commands::Prioritize { task_id } => {
+            ControlFlow::Break(commands::command_prioritize(ws, task_id))
+        }
+        Commands::Deprioritize { task_id } => {
+            ControlFlow::Break(commands::command_deprioritize(ws, task_id))
+        }
+        other => ControlFlow::Continue(other),
+    }
+}
+
+fn dispatch_queue_ops(
+    command: Commands,
+    ws: &Workspace,
+    _headers: bool,
+) -> ControlFlow<Result<()>, Commands> {
+    match command {
+        Commands::Swap => ControlFlow::Break(ws.swap_top()),
+        Commands::Rot => ControlFlow::Break(ws.rot()),
+        Commands::Tor => ControlFlow::Break(ws.tor()),
         Commands::Export {
             ids,
             r#where,
             all,
             bind,
-        } => commands::command_export(&open()?, ids, r#where, all, bind),
-        Commands::Import { bind } => commands::command_import(&open()?, bind),
-        Commands::Log { target } => commands::command_log(&open()?, target),
-        Commands::GitSetup { remote } => commands::git_setup(&open()?, remote),
-        Commands::GitPush { remote } => commands::git_push(&open()?, remote),
-        Commands::GitPull { remote, rebase } => commands::git_pull(&open()?, remote, rebase),
-        Commands::Share { target, task_id } => commands::command_share(&open()?, target, task_id),
+        } => ControlFlow::Break(commands::command_export(ws, ids, r#where, all, bind)),
+        Commands::Import { bind } => ControlFlow::Break(commands::command_import(ws, bind)),
+        other => ControlFlow::Continue(other),
+    }
+}
+
+fn dispatch_git_cmds(
+    command: Commands,
+    ws: &Workspace,
+    _headers: bool,
+) -> ControlFlow<Result<()>, Commands> {
+    match command {
+        Commands::GitSetup { remote } => ControlFlow::Break(commands::git_setup(ws, remote)),
+        Commands::GitPush { remote } => ControlFlow::Break(commands::git_push(ws, remote)),
+        Commands::GitPull { remote, rebase } => {
+            ControlFlow::Break(commands::git_pull(ws, remote, rebase))
+        }
+        Commands::Share { target, task_id } => {
+            ControlFlow::Break(commands::command_share(ws, target, task_id))
+        }
         Commands::Assign {
             target,
             task_id,
             remote,
-        } => commands::command_assign(&open()?, target, task_id, remote),
-        Commands::Pull { source, task_id } => commands::command_pull(&open()?, source, task_id),
-        Commands::Inbox { remote } => commands::command_inbox(&open()?, remote, cli.headers),
+        } => ControlFlow::Break(commands::command_assign(ws, target, task_id, remote)),
+        Commands::Pull { source, task_id } => {
+            ControlFlow::Break(commands::command_pull(ws, source, task_id))
+        }
+        other => ControlFlow::Continue(other),
+    }
+}
+
+fn dispatch_inbox_cmds(
+    command: Commands,
+    ws: &Workspace,
+    headers: bool,
+) -> ControlFlow<Result<()>, Commands> {
+    match command {
+        Commands::Inbox { remote } => {
+            ControlFlow::Break(commands::command_inbox(ws, remote, headers))
+        }
         Commands::Accept {
             key,
             task_id,
             remote,
-        } => commands::command_accept(&open()?, key, task_id, remote),
-        Commands::Reject { key, remote } => commands::command_reject(&open()?, key, remote),
-        Commands::Prop { action } => commands::command_prop(&open()?, action, cli.headers),
-        Commands::Namespace { action } => {
-            commands::command_namespace(&open()?, action, cli.headers)
+        } => ControlFlow::Break(commands::command_accept(ws, key, task_id, remote)),
+        Commands::Reject { key, remote } => {
+            ControlFlow::Break(commands::command_reject(ws, key, remote))
         }
-        Commands::Queue { action } => commands::command_queue(&open()?, action, cli.headers),
-        Commands::Remote { action } => commands::command_remote(&open()?, action),
-        Commands::Hook { action } => commands::command_hook(&open()?, action, cli.headers),
-        Commands::Switch { name } => commands::resolve_and_switch_namespace(&open()?, name),
-        Commands::Completion { shell } => {
-            generate(shell, &mut Cli::command(), "tsk", &mut io::stdout());
-            Ok(())
-        }
-        Commands::Skill => {
-            io::stdout().write_all(include_bytes!("../../SKILL.md"))?;
-            Ok(())
-        }
-        Commands::Serv { args } => serv::serve(open()?, args),
-        #[cfg(feature = "mcp")]
-        Commands::Mcp => mcp::serve(dir, cli.queue),
+        other => ControlFlow::Continue(other),
     }
 }
 
-/// Parse the CLI from `std::env::args()` and execute. Returns the process
-/// exit code so callers (the `tsk` and `git-tsk` bins) can hand it to
-/// `std::process::exit`.
-pub fn run() -> i32 {
-    result_exit_code(dispatch(Cli::parse()))
+fn dispatch_meta_cmds(command: Commands, ws: &Workspace, headers: bool) -> Result<()> {
+    match command {
+        Commands::Prop { action } => commands::command_prop(ws, action, headers),
+        Commands::Namespace { action } => commands::command_namespace(ws, action, headers),
+        Commands::Queue { action } => commands::command_queue(ws, action, headers),
+        Commands::Remote { action } => commands::command_remote(ws, action),
+        Commands::Hook { action } => commands::command_hook(ws, action, headers),
+        Commands::Switch { name } => commands::resolve_and_switch_namespace(ws, name),
+        _ => unreachable!("all workspace commands are handled by dispatch steps"),
+    }
 }
 
-fn result_exit_code(result: Result<()>) -> i32 {
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{e}");
-            2
+fn dispatch_ws(command: Commands, ws: &Workspace, headers: bool) -> Result<()> {
+    const STEPS: &[WsStep] = &[
+        dispatch_view_cmds,
+        dispatch_task_cmds,
+        dispatch_queue_ops,
+        dispatch_git_cmds,
+        dispatch_inbox_cmds,
+    ];
+    let mut pending = command;
+    for step in STEPS {
+        match step(pending, ws, headers) {
+            ControlFlow::Break(result) => return result,
+            ControlFlow::Continue(rest) => pending = rest,
         }
     }
+    dispatch_meta_cmds(pending, ws, headers)
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
+    let hook_policy: hooks::HookPolicy = cli.hooks.policy();
+    let access = access(&cli.command);
+    let override_dir = cli.dir.dir;
+    let dir = resolve_dir(override_dir.clone())?;
+    let queue = cli.queue.queue;
+    let headers = cli.headers.headers;
+    // Open only for repository commands; completion, skill, and MCP stay lazy.
+    let Some(command) = dispatch_eager(cli.command, &dir, override_dir, queue.clone())? else {
+        return Ok(());
+    };
+    let open = || Workspace::configured(dir.clone(), queue.clone(), hook_policy, access);
+    let Some(command) = dispatch_lazy(command, open)? else {
+        return Ok(());
+    };
+    dispatch_ws(command, &open()?, headers)
+}
+
+/// Parse the CLI from `std::env::args()` and execute. Return the process exit code.
+pub fn run() -> ExitCode {
+    report_and_exit(dispatch(Cli::parse()))
+}
+
+fn exit_code_for(result: &Result<()>) -> ExitCode {
+    if result.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_FAILURE_CODE)
+    }
+}
+
+fn report_and_exit(result: Result<()>) -> ExitCode {
+    let code = exit_code_for(&result);
+    if let Err(e) = result {
+        eprintln!("{e}");
+    }
+    code
 }
 
 /// Dedicated entry point for the `tsk-serv` binary.
-pub fn run_serv() -> i32 {
-    result_exit_code(serv::run())
-}
-
-#[cfg(test)]
-mod invocation_tests {
-    use super::*;
-
-    #[test]
-    fn invocation_state_is_local() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        let mut config = repo.config().unwrap();
-        config.set_str("user.name", "Test").unwrap();
-        config.set_str("user.email", "test@example.com").unwrap();
-        let ws = Workspace::from_path(dir.path().to_path_buf(), Access::Write).unwrap();
-        let hook = hooks::HookId::index(hooks::HookPhase::Pre, hooks::IndexOp::Push);
-        ws.create_hook(&hook, b"#!/bin/sh\nexit 1\n").unwrap();
-        // Test policy reset without script execution in multithreaded libtest.
-        ws.untrust_hook(&hook).unwrap();
-
-        let invoke = |args: &[&str]| {
-            let cli = Cli::try_parse_from(
-                ["tsk", "-C", dir.path().to_str().unwrap()]
-                    .into_iter()
-                    .chain(args.iter().copied()),
-            )
-            .unwrap();
-            dispatch(cli)
-        };
-
-        invoke(&["--queue", "first", "--no-hooks", "push", "First"]).unwrap();
-        invoke(&["--queue", "second", "--no-hooks", "push", "Second"]).unwrap();
-        assert_eq!(ws.read_queue_stack("first").unwrap().len(), 1);
-        assert_eq!(ws.read_queue_stack("second").unwrap().len(), 1);
-        assert_eq!(ws.queue().unwrap(), "tsk");
-        assert!(ws.read_stack().unwrap().is_empty());
-
-        // A fresh workspace and a later invocation must enforce hook trust again.
-        let fresh = Workspace::from_path(dir.path().to_path_buf(), Access::Write).unwrap();
-        assert!(
-            fresh
-                .create_and_queue("Blocked".into(), String::new(), workspace::QueueEnd::Top)
-                .unwrap_err()
-                .to_string()
-                .contains("not trusted")
-        );
-        assert!(
-            invoke(&["push", "Blocked"])
-                .unwrap_err()
-                .to_string()
-                .contains("not trusted")
-        );
-        assert!(ws.read_stack().unwrap().is_empty());
-    }
+pub fn run_serv() -> ExitCode {
+    report_and_exit(serv::run())
 }

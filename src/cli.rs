@@ -6,7 +6,7 @@ mod mcp;
 
 use crate::id::Id;
 use crate::{hooks, serv};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, FromArgMatches as _, Parser, Subcommand};
 use clap_complete::Shell;
 use std::path::PathBuf;
 use std::str::FromStr as _;
@@ -15,21 +15,32 @@ pub(crate) fn parse_id(s: &str) -> std::result::Result<Id, &'static str> {
     Id::from_str(s).map_err(|_| "Unable to parse tsk- ID")
 }
 
-#[derive(Parser)]
-#[command(version, about)]
-struct Cli {
+#[derive(Args)]
+struct DirArg {
     /// Override the tsk root directory.
     #[arg(short = 'C', env = "TSK_ROOT", value_name = "DIR")]
     dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct QueueArg {
     /// Override the active queue for this invocation only. Affects every
     /// command that reads/writes the active queue (push, drop, swap,
     /// rot/tor, prioritize/deprioritize, list, inbox, assign, accept,
     /// reject, export, ...).
     #[arg(short = 'q', long = "queue", value_name = "QUEUE", global = true)]
     queue: Option<String>,
+}
+
+#[derive(Args)]
+struct HeadersArg {
     /// Print header rows for commands that emit tabular output.
     #[arg(long, global = true)]
     headers: bool,
+}
+
+#[derive(Args)]
+struct HooksArg {
     /// Bypass tsk hook execution for this invocation.
     #[arg(
         long = "no-hooks",
@@ -38,6 +49,29 @@ struct Cli {
         default_value_t = false
     )]
     no_hooks: bool,
+}
+
+impl HooksArg {
+    pub(super) fn policy(&self) -> hooks::HookPolicy {
+        if self.no_hooks {
+            hooks::HookPolicy::Skip
+        } else {
+            hooks::HookPolicy::Run
+        }
+    }
+}
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(flatten)]
+    dir: DirArg,
+    #[command(flatten)]
+    queue: QueueArg,
+    #[command(flatten)]
+    headers: HeadersArg,
+    #[command(flatten)]
+    hooks: HooksArg,
     #[command(subcommand)]
     command: Commands,
 }
@@ -518,34 +552,199 @@ pub(crate) enum HookAction {
 }
 
 #[derive(Args)]
-#[group(required = true, multiple = false)]
-pub(crate) struct Title {
+struct TitleFlagArg {
     #[arg(
         short,
         value_name = "TITLE",
         help = "Task title. A multiline value is split at the first newline into title + body. Use `-` to read the full title + body from stdin"
     )]
-    pub(crate) title: Option<String>,
+    title: Option<String>,
+}
+
+#[derive(Args)]
+struct TitlePosArg {
     #[arg(
         value_name = "TITLE",
         help = "Task title. A multiline value is split at the first newline into title + body. Use `-` to read the full title + body from stdin"
     )]
-    pub(crate) title_simple: Option<Vec<String>>,
+    title_simple: Option<Vec<String>>,
 }
 
-#[derive(Args, Default)]
-#[group(required = false, multiple = false)]
-pub(crate) struct TaskId {
+pub(crate) enum Title {
+    Flag(String),
+    Positional(Vec<String>),
+}
+
+impl clap::Args for Title {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        let cmd = TitleFlagArg::augment_args(cmd);
+        let cmd = TitlePosArg::augment_args(cmd);
+        cmd.group(
+            clap::ArgGroup::new("Title")
+                .args(["title", "title_simple"])
+                .required(true)
+                .multiple(false),
+        )
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        let cmd = TitleFlagArg::augment_args_for_update(cmd);
+        let cmd = TitlePosArg::augment_args_for_update(cmd);
+        cmd.group(
+            clap::ArgGroup::new("Title")
+                .args(["title", "title_simple"])
+                .required(false)
+                .multiple(false),
+        )
+    }
+
+    fn group_id() -> Option<clap::Id> {
+        Some(clap::Id::from("Title"))
+    }
+}
+
+fn try_title(matches: &clap::ArgMatches) -> std::result::Result<Option<Title>, clap::Error> {
+    if let Some(title) = TitleFlagArg::from_arg_matches(matches)?.title {
+        return Ok(Some(Title::Flag(title)));
+    }
+    if let Some(words) = TitlePosArg::from_arg_matches(matches)?.title_simple {
+        return Ok(Some(Title::Positional(words)));
+    }
+    Ok(None)
+}
+
+impl clap::FromArgMatches for Title {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
+        try_title(matches)?.ok_or_else(|| {
+            clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "the following required arguments were not provided:\n  < -t <TITLE> | [TITLE]... >",
+            )
+        })
+    }
+
+    fn update_from_arg_matches(
+        &mut self,
+        matches: &clap::ArgMatches,
+    ) -> std::result::Result<(), clap::Error> {
+        if let Some(next) = try_title(matches)? {
+            *self = next;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args)]
+struct IdArg {
     #[arg(short = 't', value_name = "ID")]
-    pub(crate) id: Option<u32>,
+    id: Option<u32>,
+}
+
+#[derive(Args)]
+struct TskIdArg {
     #[arg(short = 'T', value_name = "TSK-ID", value_parser = parse_id)]
-    pub(crate) tsk_id: Option<Id>,
+    tsk_id: Option<Id>,
+}
+
+#[derive(Args)]
+struct RelativeIdArg {
     #[arg(short = 'r', value_name = "RELATIVE")]
-    pub(crate) relative_id: Option<u32>,
+    relative_id: Option<u32>,
+}
+
+#[derive(Args)]
+struct FuzzyArg {
     /// Fuzzy-find a task by title.
     #[arg(short = 'f', default_value_t = false)]
-    pub(crate) fuzzy: bool,
+    fuzzy: bool,
+}
+
+#[derive(Args)]
+struct FuzzyBodyArg {
     /// Fuzzy-find a task by title and body.
     #[arg(short = 'F', default_value_t = false)]
-    pub(crate) fuzzy_body: bool,
+    fuzzy_body: bool,
+}
+
+#[derive(Default)]
+pub(crate) enum TaskId {
+    Id(u32),
+    TskId(Id),
+    Relative(u32),
+    Fuzzy,
+    FuzzyBody,
+    #[default]
+    None,
+}
+
+const TASK_ID_ARGS: &[&str] = &["id", "tsk_id", "relative_id", "fuzzy", "fuzzy_body"];
+
+impl clap::Args for TaskId {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        let cmd = IdArg::augment_args(cmd);
+        let cmd = TskIdArg::augment_args(cmd);
+        let cmd = RelativeIdArg::augment_args(cmd);
+        let cmd = FuzzyArg::augment_args(cmd);
+        let cmd = FuzzyBodyArg::augment_args(cmd);
+        cmd.group(
+            clap::ArgGroup::new("TaskId")
+                .args(TASK_ID_ARGS)
+                .required(false)
+                .multiple(false),
+        )
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        let cmd = IdArg::augment_args_for_update(cmd);
+        let cmd = TskIdArg::augment_args_for_update(cmd);
+        let cmd = RelativeIdArg::augment_args_for_update(cmd);
+        let cmd = FuzzyArg::augment_args_for_update(cmd);
+        let cmd = FuzzyBodyArg::augment_args_for_update(cmd);
+        cmd.group(
+            clap::ArgGroup::new("TaskId")
+                .args(TASK_ID_ARGS)
+                .required(false)
+                .multiple(false),
+        )
+    }
+
+    fn group_id() -> Option<clap::Id> {
+        Some(clap::Id::from("TaskId"))
+    }
+}
+
+fn fuzzy_from_matches(matches: &clap::ArgMatches) -> std::result::Result<TaskId, clap::Error> {
+    if FuzzyArg::from_arg_matches(matches)?.fuzzy {
+        return Ok(TaskId::Fuzzy);
+    }
+    if FuzzyBodyArg::from_arg_matches(matches)?.fuzzy_body {
+        return Ok(TaskId::FuzzyBody);
+    }
+    Ok(TaskId::None)
+}
+
+impl clap::FromArgMatches for TaskId {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
+        if let Some(id) = IdArg::from_arg_matches(matches)?.id {
+            return Ok(Self::Id(id));
+        }
+        if let Some(id) = TskIdArg::from_arg_matches(matches)?.tsk_id {
+            return Ok(Self::TskId(id));
+        }
+        if let Some(rel) = RelativeIdArg::from_arg_matches(matches)?.relative_id {
+            return Ok(Self::Relative(rel));
+        }
+        fuzzy_from_matches(matches)
+    }
+
+    fn update_from_arg_matches(
+        &mut self,
+        matches: &clap::ArgMatches,
+    ) -> std::result::Result<(), clap::Error> {
+        let parsed = Self::from_arg_matches(matches)?;
+        if !matches!(parsed, Self::None) {
+            *self = parsed;
+        }
+        Ok(())
+    }
 }
