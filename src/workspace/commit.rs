@@ -2,7 +2,20 @@
 
 use super::Workspace;
 use crate::errors::Result;
-use git2::{Commit, Oid, Patch, Repository};
+use git2::{Commit, DiffLine, Oid, Patch, Repository};
+use std::fmt::Display;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommitTimestamp(pub i64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LineCount(pub usize);
+
+impl Display for LineCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 pub(crate) enum CommitLookup {
     Missing(String),
@@ -13,7 +26,7 @@ pub(crate) struct CommitDetail {
     pub oid: String,
     pub author: String,
     pub email: String,
-    pub timestamp: i64,
+    pub timestamp: CommitTimestamp,
     pub summary: String,
     pub message: String,
     pub parents: Vec<String>,
@@ -25,8 +38,8 @@ pub(crate) struct FileChange {
 }
 
 pub(crate) struct TextPatch {
-    pub additions: usize,
-    pub deletions: usize,
+    pub additions: LineCount,
+    pub deletions: LineCount,
     pub hunks: Vec<Hunk>,
 }
 
@@ -37,16 +50,30 @@ pub(crate) struct Hunk {
 
 pub(crate) struct ChangeLine {
     pub kind: LineKind,
-    pub old_number: Option<u32>,
-    pub new_number: Option<u32>,
     pub content: String,
 }
 
+impl ChangeLine {
+    pub(crate) fn old_number(&self) -> Option<u32> {
+        match self.kind {
+            LineKind::Deleted(old) | LineKind::Context(old, _) => old,
+            LineKind::Added(_) | LineKind::Note => None,
+        }
+    }
+
+    pub(crate) fn new_number(&self) -> Option<u32> {
+        match self.kind {
+            LineKind::Added(new) | LineKind::Context(_, new) => new,
+            LineKind::Deleted(_) | LineKind::Note => None,
+        }
+    }
+}
+
 pub(crate) enum LineKind {
-    Added,
-    Deleted,
+    Added(Option<u32>),
+    Deleted(Option<u32>),
     Note,
-    Context,
+    Context(Option<u32>, Option<u32>),
 }
 
 impl Workspace {
@@ -68,7 +95,7 @@ impl Workspace {
             oid: oid.to_string(),
             author: author.name().unwrap_or("unknown").to_owned(),
             email: author.email().unwrap_or("").to_owned(),
-            timestamp: commit.time().seconds(),
+            timestamp: CommitTimestamp(commit.time().seconds()),
             summary: commit
                 .summary()
                 .ok()
@@ -110,33 +137,36 @@ fn visit_files(
 
 fn read_patch(patch: &Patch<'_>) -> Result<TextPatch> {
     let (_, additions, deletions) = patch.line_stats()?;
-    let mut hunks = Vec::with_capacity(patch.num_hunks());
-    for index in 0..patch.num_hunks() {
-        let (hunk, count) = patch.hunk(index)?;
-        let header = String::from_utf8_lossy(hunk.header()).trim_end().to_owned();
-        let mut lines = Vec::with_capacity(count);
-        for n in 0..count {
-            let line = patch.line_in_hunk(index, n)?;
-            let kind = match line.origin() {
-                '+' => LineKind::Added,
-                '-' => LineKind::Deleted,
-                '\\' => LineKind::Note,
-                _ => LineKind::Context,
-            };
-            let text = String::from_utf8_lossy(line.content());
-            let text = text.strip_suffix('\n').unwrap_or(&text);
-            lines.push(ChangeLine {
-                kind,
-                old_number: line.old_lineno(),
-                new_number: line.new_lineno(),
-                content: text.strip_suffix('\r').unwrap_or(text).to_owned(),
-            });
-        }
-        hunks.push(Hunk { header, lines });
-    }
+    let hunks = (0..patch.num_hunks())
+        .map(|index| read_hunk(patch, index))
+        .collect::<Result<Vec<_>>>()?;
     Ok(TextPatch {
-        additions,
-        deletions,
+        additions: LineCount(additions),
+        deletions: LineCount(deletions),
         hunks,
     })
+}
+
+fn read_hunk(patch: &Patch<'_>, index: usize) -> Result<Hunk> {
+    let (hunk, count) = patch.hunk(index)?;
+    let header = String::from_utf8_lossy(hunk.header()).trim_end().to_owned();
+    let lines = (0..count)
+        .map(|n| Ok(read_change_line(patch.line_in_hunk(index, n)?)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Hunk { header, lines })
+}
+
+fn read_change_line(line: DiffLine<'_>) -> ChangeLine {
+    let kind = match line.origin() {
+        '+' => LineKind::Added(line.new_lineno()),
+        '-' => LineKind::Deleted(line.old_lineno()),
+        '\\' => LineKind::Note,
+        _ => LineKind::Context(line.old_lineno(), line.new_lineno()),
+    };
+    let text = String::from_utf8_lossy(line.content());
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    ChangeLine {
+        kind,
+        content: text.strip_suffix('\r').unwrap_or(text).to_owned(),
+    }
 }

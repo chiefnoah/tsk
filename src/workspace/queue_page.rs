@@ -4,7 +4,7 @@ use super::{LogCommit, TaskPreview, Workspace};
 use crate::errors::Result;
 use crate::id::Id;
 use crate::object::{self, StableId};
-use crate::page::Page;
+use crate::page::{EntryCount, Page, PageNumber};
 use crate::queue;
 use std::collections::BTreeSet;
 
@@ -31,27 +31,31 @@ impl Workspace {
         queue::validate_name(name)?;
         let repo = self.repo()?;
         let queue = queue::read(&repo, name)?;
-        let window = Page::new(queue.index.len(), requested);
+        let window = Page::new(EntryCount(queue.index.len()), PageNumber(requested));
         let visible = &queue.index[window.range.clone()];
         let wanted: BTreeSet<_> = visible.iter().collect();
         let bindings = self.page_bindings(&repo, |stable| wanted.contains(stable))?;
 
-        let mut rows = Vec::with_capacity(visible.len());
-        for stable in visible {
-            rows.push(QueueRow {
-                task: TaskPreview::read(&repo, stable.clone())?,
-                bindings: bindings.get(stable).cloned().unwrap_or_default(),
-            });
-        }
+        let rows = visible
+            .iter()
+            .map(|stable| {
+                Ok(QueueRow {
+                    task: TaskPreview::read(&repo, stable.clone())?,
+                    bindings: bindings.get(stable).cloned().unwrap_or_default(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-        let mut inbox = Vec::with_capacity(queue.inbox.len());
-        for (key, stable) in queue.ordered_inbox() {
-            inbox.push(InboxRow {
-                key: key.to_owned(),
-                stable: stable.clone(),
-                title: object::read_title(&repo, stable)?,
-            });
-        }
+        let inbox = queue
+            .ordered_inbox()
+            .map(|(key, stable)| {
+                Ok(InboxRow {
+                    key: key.to_owned(),
+                    stable: stable.clone(),
+                    title: object::read_title(&repo, stable)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(QueuePage {
             window,
             can_pull: queue.can_pull,

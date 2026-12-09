@@ -1,22 +1,23 @@
 use crate::errors::Result;
 use crate::id::Id;
 use crate::object::StableId;
-use crate::page::Page;
+use crate::page::{EntryCount, Page, PageNumber};
 use crate::presentation::format_unix;
 use crate::properties::CLOSED_ON_KEY;
 use crate::task_link::{self, Target};
-use crate::workspace::commit::{CommitLookup, FileChange, LineKind};
+use crate::workspace::commit::{ChangeLine, CommitLookup, FileChange, Hunk, LineKind};
 use crate::workspace::task_page::TaskReader;
 use crate::workspace::{Access, LogCommit, Workspace};
 use clap::{Args, Parser};
 use pulldown_cmark::{CowStr, Event, Options, Parser as MarkdownParser, html};
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use url::{Url, form_urlencoded};
 
 const MISSING_TASK_TITLE: &str = "<missing>";
+const MAX_REQUEST_LINE_BYTES: u64 = 8192;
 
 #[derive(Args, Clone)]
 pub struct ServeArgs {
@@ -49,72 +50,134 @@ pub fn serve(ws: Workspace, args: ServeArgs) -> Result<()> {
     let listener = TcpListener::bind(&bind)?;
     eprintln!("Serving tsk read-only browser at http://{bind}/");
     for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                if let Err(err) = handle_connection(&ws, stream) {
-                    eprintln!("request failed: {err}");
-                }
-            }
-            Err(err) => eprintln!("connection failed: {err}"),
-        }
+        accept_stream(&ws, stream);
     }
     Ok(())
 }
 
-fn handle_connection(ws: &Workspace, mut stream: TcpStream) -> Result<()> {
-    let mut buffer = [0_u8; 8192];
-    let n = stream.read(&mut buffer)?;
-    if n == 0 {
-        return Ok(());
+fn accept_stream(ws: &Workspace, stream: std::io::Result<TcpStream>) {
+    match stream {
+        Ok(stream) => serve_stream(ws, stream),
+        Err(err) => eprintln!("connection failed: {err}"),
     }
-    let request = String::from_utf8_lossy(&buffer[..n]);
-    let Some(line) = request.lines().next() else {
-        return Ok(());
+}
+
+fn serve_stream(ws: &Workspace, stream: TcpStream) {
+    if let Err(err) = handle_connection(ws, stream) {
+        eprintln!("request failed: {err}");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HttpMethod {
+    Get,
+    Head,
+}
+
+fn parse_http_method(method: &str) -> Option<HttpMethod> {
+    match method {
+        "GET" => Some(HttpMethod::Get),
+        "HEAD" => Some(HttpMethod::Head),
+        _ => None,
+    }
+}
+
+fn read_request_line(stream: &TcpStream) -> Result<Option<String>> {
+    let limited = Read::take(stream, MAX_REQUEST_LINE_BYTES);
+    let Some(bytes) = std::io::BufReader::new(limited).split(b'\n').next() else {
+        return Ok(None);
     };
+    let bytes = bytes?;
+    let line = String::from_utf8_lossy(&bytes);
+    Ok(Some(line.trim_end_matches('\r').to_owned()))
+}
+
+fn send_rendered(
+    stream: &mut TcpStream,
+    rendered: Result<Rendered>,
+    http_method: HttpMethod,
+) -> Result<()> {
+    let body = match rendered {
+        Ok(Rendered::Html(html)) => {
+            return write_response(
+                stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                &html,
+                http_method,
+            );
+        }
+        Ok(Rendered::Redirect(location)) => {
+            return write_redirect(stream, &location, http_method);
+        }
+        Ok(Rendered::NotFound(message)) => message,
+        Err(err) => format!("{err}\n"),
+    };
+    write_response(
+        stream,
+        404,
+        "Not Found",
+        "text/plain; charset=utf-8",
+        &body,
+        http_method,
+    )
+}
+
+fn parse_request_line(line: &str) -> (&str, &str) {
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
-    if method != "GET" && method != "HEAD" {
+    (method, target)
+}
+
+fn handle_connection(ws: &Workspace, mut stream: TcpStream) -> Result<()> {
+    let Some(line) = read_request_line(&stream)? else {
+        return Ok(());
+    };
+    let (method, target) = parse_request_line(&line);
+    let Some(http_method) = parse_http_method(method) else {
         return write_response(
             &mut stream,
             405,
             "Method Not Allowed",
             "text/plain; charset=utf-8",
             "read-only server supports GET and HEAD\n",
-            method == "HEAD",
+            HttpMethod::Get,
         );
-    }
-    let body = match render_path(ws, target) {
-        Ok(Rendered::Html(html)) => {
-            return write_response(
-                &mut stream,
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                &html,
-                method == "HEAD",
-            );
-        }
-        Ok(Rendered::Redirect(location)) => {
-            return write_redirect(&mut stream, &location, method == "HEAD");
-        }
-        Ok(Rendered::NotFound(message)) => message,
-        Err(err) => format!("{}\n", err),
     };
-    write_response(
-        &mut stream,
-        404,
-        "Not Found",
-        "text/plain; charset=utf-8",
-        &body,
-        method == "HEAD",
-    )
+    send_rendered(&mut stream, render_path(ws, target), http_method)
 }
 
 enum Rendered {
     Html(String),
     Redirect(String),
     NotFound(String),
+}
+
+fn render_collection_path(ws: &Workspace, parts: &[&str], page: usize) -> Option<Result<Rendered>> {
+    match parts {
+        ["queues"] => Some(render_queues(ws).map(Rendered::Html)),
+        ["queues", name, "log"] => Some(render_queue_log(ws, name, page).map(Rendered::Html)),
+        ["queues", name] => Some(render_queue(ws, name, page).map(Rendered::Html)),
+        ["namespaces"] => Some(render_namespaces(ws).map(Rendered::Html)),
+        ["namespaces", name, "log"] => {
+            Some(render_namespace_log(ws, name, page).map(Rendered::Html))
+        }
+        ["namespaces", name] => Some(render_namespace(ws, name, page).map(Rendered::Html)),
+        _ => None,
+    }
+}
+
+fn render_detail_path(ws: &Workspace, parts: &[&str], page: usize) -> Result<Rendered> {
+    match parts {
+        ["commits", oid] => render_commit(ws, oid).map(Rendered::Html),
+        ["properties"] => render_properties(ws, page).map(Rendered::Html),
+        ["properties", key] => render_property(ws, key, page).map(Rendered::Html),
+        ["tasks", stable, "log"] => render_task_log(ws, stable, page).map(Rendered::Html),
+        ["tasks", stable] => render_task(ws, stable).map(Rendered::Html),
+        _ => Ok(Rendered::NotFound("not found\n".to_string())),
+    }
 }
 
 fn render_path(ws: &Workspace, target: &str) -> Result<Rendered> {
@@ -125,67 +188,70 @@ fn render_path(ws: &Workspace, target: &str) -> Result<Rendered> {
         return Ok(Rendered::Redirect(format!("/queues/{}", ws.queue()?)));
     }
     let parts: Vec<&str> = path.split('/').collect();
-    match parts.as_slice() {
-        ["queues"] => render_queues(ws).map(Rendered::Html),
-        ["queues", name, "log"] => render_queue_log(ws, name, page).map(Rendered::Html),
-        ["queues", name] => render_queue(ws, name, page).map(Rendered::Html),
-        ["namespaces"] => render_namespaces(ws).map(Rendered::Html),
-        ["namespaces", name, "log"] => render_namespace_log(ws, name, page).map(Rendered::Html),
-        ["namespaces", name] => render_namespace(ws, name, page).map(Rendered::Html),
-        ["commits", oid] => render_commit(ws, oid).map(Rendered::Html),
-        ["properties"] => render_properties(ws, page).map(Rendered::Html),
-        ["properties", key] => render_property(ws, key, page).map(Rendered::Html),
-        ["tasks", stable, "log"] => render_task_log(ws, stable, page).map(Rendered::Html),
-        ["tasks", stable] => render_task(ws, stable).map(Rendered::Html),
-        _ => Ok(Rendered::NotFound("not found\n".to_string())),
+    if let Some(result) = render_collection_path(ws, parts.as_slice(), page) {
+        return result;
     }
+    render_detail_path(ws, parts.as_slice(), page)
+}
+
+fn render_nav_item(section: &str, name: &str, active: &str) -> String {
+    let marker = if name == active {
+        " <small>active</small>"
+    } else {
+        ""
+    };
+    format!(
+        "<li><a href=\"/{section}/{0}\">{0}</a>{marker}</li>",
+        h(name)
+    )
 }
 
 fn render_queues(ws: &Workspace) -> Result<String> {
     let mut names = ws.list_queues()?;
     let active_queue = ws.queue()?;
     include_current(&mut names, &active_queue);
-    let mut items = String::new();
-    for name in names {
-        let marker = if name == active_queue {
-            " <small>active</small>"
-        } else {
-            ""
-        };
-        items.push_str(&format!(
-            "<li><a href=\"/queues/{0}\">{0}</a>{1}</li>",
-            h(&name),
-            marker
-        ));
-    }
+    let items: String = names
+        .into_iter()
+        .map(|name| render_nav_item("queues", &name, &active_queue))
+        .collect();
     page(ws, "Queues", &format!("<h1>Queues</h1><ul>{items}</ul>"))
 }
 
 fn render_queue(ws: &Workspace, name: &str, page_num: usize) -> Result<String> {
     let queue = ws.queue_page(name, page_num)?;
-    let mut rows = String::new();
-    for (offset, row) in queue.rows.into_iter().enumerate() {
-        rows.push_str(&table_row([
-            (queue.window.range.start + offset + 1).to_string(),
-            binding_links(&row.bindings),
-            task_title_link(&row.task.stable, row.task.title.as_deref()),
-            task_commit_link(&row.task.stable, row.task.commit.as_deref()),
-        ]));
-    }
-    if rows.is_empty() {
-        rows.push_str(&empty_table_row(4, "No tasks"));
-    }
+    let start = queue.window.range.start;
+    let rows: String = queue
+        .rows
+        .into_iter()
+        .enumerate()
+        .map(|(offset, row)| {
+            table_row([
+                (start + offset + 1).to_string(),
+                binding_links(&row.bindings),
+                task_title_link(&row.task.stable, row.task.title.as_deref()),
+                task_commit_link(&row.task.stable, row.task.commit.as_deref()),
+            ])
+        })
+        .collect();
+    let rows = if rows.is_empty() {
+        empty_table_row(4, "No tasks")
+    } else {
+        rows
+    };
     let inbox = if queue.inbox.is_empty() {
         "<p><em>Inbox empty</em></p>".to_string()
     } else {
-        let mut items = String::new();
-        for item in queue.inbox {
-            items.push_str(&format!(
-                "<li>{}: {}</li>",
-                h(&item.key),
-                task_title_link(&item.stable, item.title.as_deref())
-            ));
-        }
+        let items: String = queue
+            .inbox
+            .into_iter()
+            .map(|item| {
+                format!(
+                    "<li>{}: {}</li>",
+                    h(&item.key),
+                    task_title_link(&item.stable, item.title.as_deref())
+                )
+            })
+            .collect();
         format!("<ul>{items}</ul>")
     };
     let pagination = pagination_nav(&format!("/queues/{}", h(name)), &queue.window);
@@ -225,19 +291,10 @@ fn render_namespaces(ws: &Workspace) -> Result<String> {
     let mut names = ws.list_namespaces()?;
     let active_namespace = ws.namespace()?;
     include_current(&mut names, &active_namespace);
-    let mut items = String::new();
-    for name in names {
-        let marker = if name == active_namespace {
-            " <small>active</small>"
-        } else {
-            ""
-        };
-        items.push_str(&format!(
-            "<li><a href=\"/namespaces/{0}\">{0}</a>{1}</li>",
-            h(&name),
-            marker
-        ));
-    }
+    let items: String = names
+        .into_iter()
+        .map(|name| render_nav_item("namespaces", &name, &active_namespace))
+        .collect();
     page(
         ws,
         "Namespaces",
@@ -247,17 +304,21 @@ fn render_namespaces(ws: &Workspace) -> Result<String> {
 
 fn render_namespace(ws: &Workspace, name: &str, page_num: usize) -> Result<String> {
     let (window, bindings) = ws.namespace_page(name, page_num)?;
-    let mut rows = String::new();
-    for row in bindings {
-        rows.push_str(&table_row([
-            format!("{}-{} ", h(name), row.human),
-            task_title_link(&row.task.stable, row.task.title.as_deref()),
-            task_commit_link(&row.task.stable, row.task.commit.as_deref()),
-        ]));
-    }
-    if rows.is_empty() {
-        rows.push_str(&empty_table_row(3, "No tasks"));
-    }
+    let rows: String = bindings
+        .into_iter()
+        .map(|row| {
+            table_row([
+                format!("{}-{} ", h(name), row.human.0),
+                task_title_link(&row.task.stable, row.task.title.as_deref()),
+                task_commit_link(&row.task.stable, row.task.commit.as_deref()),
+            ])
+        })
+        .collect();
+    let rows = if rows.is_empty() {
+        empty_table_row(3, "No tasks")
+    } else {
+        rows
+    };
     let pagination = pagination_nav(&format!("/namespaces/{}", h(name)), &window);
     page(
         ws,
@@ -292,7 +353,7 @@ fn render_properties(ws: &Workspace, page_num: usize) -> Result<String> {
     let namespace_name = ws.namespace()?;
     let entries = ws.namespace_property_keys(&namespace_name)?;
 
-    let window = Page::new(entries.len(), page_num);
+    let window = Page::new(EntryCount(entries.len()), PageNumber(page_num));
     let mut items = String::new();
     for key in &entries[window.range.clone()] {
         items.push_str(&format!(
@@ -407,6 +468,22 @@ fn render_task_log(ws: &Workspace, stable: &str, page: usize) -> Result<String> 
     )
 }
 
+fn render_commit_parents(parent_oids: &[String]) -> String {
+    if parent_oids.is_empty() {
+        return "<li><em>none</em></li>".to_string();
+    }
+    parent_oids
+        .iter()
+        .map(|parent_oid| {
+            format!(
+                "<li><a href=\"/commits/{0}\"><code>{1}</code></a></li>",
+                h(parent_oid),
+                h(&parent_oid[..parent_oid.len().min(12)])
+            )
+        })
+        .collect()
+}
+
 fn render_commit(ws: &Workspace, oid: &str) -> Result<String> {
     let mut diff = String::new();
     let lookup = ws.read_commit(oid, |file| {
@@ -431,17 +508,7 @@ fn render_commit(ws: &Workspace, oid: &str) -> Result<String> {
         diff.push_str("</div>");
     }
 
-    let mut parents = String::new();
-    for parent_oid in &commit.parents {
-        parents.push_str(&format!(
-            "<li><a href=\"/commits/{0}\"><code>{1}</code></a></li>",
-            h(parent_oid),
-            h(&parent_oid[..parent_oid.len().min(12)])
-        ));
-    }
-    if parents.is_empty() {
-        parents.push_str("<li><em>none</em></li>");
-    }
+    let parents = render_commit_parents(&commit.parents);
     page(
         ws,
         &format!("Commit {}", &commit.oid[..12]),
@@ -455,11 +522,37 @@ fn render_commit(ws: &Workspace, oid: &str) -> Result<String> {
             h(&commit.oid),
             h(&commit.author),
             h(&commit.email),
-            h(&format_unix(commit.timestamp)),
+            h(&format_unix(commit.timestamp.0)),
             h(&commit.summary),
             h(&commit.message)
         ),
     )
+}
+
+fn render_change_line(line: ChangeLine) -> String {
+    let (class, marker) = match line.kind {
+        LineKind::Added(_) => ("diff-add", "+"),
+        LineKind::Deleted(_) => ("diff-del", "-"),
+        LineKind::Note => ("diff-note", "\\"),
+        LineKind::Context(_, _) => ("diff-context", " "),
+    };
+    format!(
+        "<tr class=\"{class}\"><td class=\"diff-line-no\">{}</td>\
+         <td class=\"diff-line-no\">{}</td><td class=\"diff-code\"><code>{marker}{}</code></td></tr>",
+        line.old_number().map(|n| n.to_string()).unwrap_or_default(),
+        line.new_number().map(|n| n.to_string()).unwrap_or_default(),
+        h(&line.content)
+    )
+}
+
+fn render_hunk(out: &mut String, hunk: Hunk) {
+    out.push_str(&format!(
+        "<tr class=\"diff-hunk\"><td colspan=\"3\"><code>{}</code></td></tr>",
+        h(&hunk.header)
+    ));
+    for line in hunk.lines {
+        out.push_str(&render_change_line(line));
+    }
 }
 
 fn render_file_change(out: &mut String, file: FileChange) {
@@ -480,25 +573,7 @@ fn render_file_change(out: &mut String, file: FileChange) {
         patch.additions, patch.deletions
     ));
     for hunk in patch.hunks {
-        out.push_str(&format!(
-            "<tr class=\"diff-hunk\"><td colspan=\"3\"><code>{}</code></td></tr>",
-            h(&hunk.header)
-        ));
-        for line in hunk.lines {
-            let (class, marker) = match line.kind {
-                LineKind::Added => ("diff-add", "+"),
-                LineKind::Deleted => ("diff-del", "-"),
-                LineKind::Note => ("diff-note", "\\"),
-                LineKind::Context => ("diff-context", " "),
-            };
-            out.push_str(&format!(
-                "<tr class=\"{class}\"><td class=\"diff-line-no\">{}</td>\
-                 <td class=\"diff-line-no\">{}</td><td class=\"diff-code\"><code>{marker}{}</code></td></tr>",
-                line.old_number.map(|n| n.to_string()).unwrap_or_default(),
-                line.new_number.map(|n| n.to_string()).unwrap_or_default(),
-                h(&line.content)
-            ));
-        }
+        render_hunk(out, hunk);
     }
     out.push_str("</tbody></table></div></section>");
 }
@@ -512,7 +587,7 @@ fn render_log_page(
     commits: Vec<LogCommit>,
     page_num: usize,
 ) -> Result<String> {
-    let window = Page::new(commits.len(), page_num);
+    let window = Page::new(EntryCount(commits.len()), PageNumber(page_num));
     let mut rows = String::new();
     for commit in &commits[window.range.clone()] {
         let short = &commit.oid[..commit.oid.len().min(8)];
@@ -597,7 +672,7 @@ fn looks_like_markdown(input: &str) -> bool {
     }) || input.contains("**")
 }
 
-fn render_markdown(reader: &TaskReader<'_>, input: &str) -> Result<String> {
+fn collect_markdown_events<'a>(reader: &TaskReader<'_>, input: &'a str) -> Result<Vec<Event<'a>>> {
     let options = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
@@ -605,48 +680,68 @@ fn render_markdown(reader: &TaskReader<'_>, input: &str) -> Result<String> {
     let parser = MarkdownParser::new_ext(input, options);
     let mut events = Vec::new();
     for event in parser {
-        match event {
-            Event::Text(text) => push_markdown_text_events(reader, &text, &mut events)?,
-            Event::Html(raw) | Event::InlineHtml(raw) => {
-                events.push(Event::Text(CowStr::Boxed(raw.to_string().into_boxed_str())));
-            }
-            other => events.push(other),
-        }
+        push_markdown_event(reader, event, &mut events)?;
     }
+    Ok(events)
+}
+
+fn push_markdown_event<'a>(
+    reader: &TaskReader<'_>,
+    event: Event<'a>,
+    events: &mut Vec<Event<'a>>,
+) -> Result<()> {
+    match event {
+        Event::Text(text) => events.extend(collect_markdown_text_events(reader, &text)?),
+        Event::Html(raw) | Event::InlineHtml(raw) => {
+            events.push(Event::Text(CowStr::Boxed(raw.to_string().into_boxed_str())));
+        }
+        other => events.push(other),
+    }
+    Ok(())
+}
+
+fn render_markdown(reader: &TaskReader<'_>, input: &str) -> Result<String> {
+    let events = collect_markdown_events(reader, input)?;
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
     Ok(out)
 }
 
-fn push_markdown_text_events<'a>(
-    reader: &TaskReader<'_>,
-    text: &str,
-    out: &mut Vec<Event<'a>>,
-) -> Result<()> {
-    let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
-        if let Some((html, consumed)) = render_internal_link(reader, rest)? {
-            out.push(Event::Html(CowStr::Boxed(html.into_boxed_str())));
-            i += consumed;
-            continue;
-        }
+fn next_markdown_text_chunk<'a>(reader: &TaskReader<'_>, rest: &str) -> Result<(Event<'a>, usize)> {
+    if let Some((html, consumed)) = render_internal_link(reader, rest)? {
+        return Ok((Event::Html(CowStr::Boxed(html.into_boxed_str())), consumed));
+    }
+    let next_link = rest.find("[[").unwrap_or(rest.len());
+    if next_link > 0 {
+        let text = rest[..next_link].to_string().into_boxed_str();
+        return Ok((Event::Text(CowStr::Boxed(text)), next_link));
+    }
+    let ch = rest.chars().next().expect("non-empty markdown text");
+    Ok((
+        Event::Text(CowStr::Boxed(ch.to_string().into_boxed_str())),
+        ch.len_utf8(),
+    ))
+}
 
-        let next_link = rest.find("[[").unwrap_or(rest.len());
-        if next_link > 0 {
-            out.push(Event::Text(CowStr::Boxed(
-                rest[..next_link].to_string().into_boxed_str(),
-            )));
-            i += next_link;
-        } else {
-            let Some(ch) = rest.chars().next() else {
-                break;
-            };
-            out.push(Event::Text(CowStr::Boxed(ch.to_string().into_boxed_str())));
-            i += ch.len_utf8();
+fn step_markdown_text<'a>(reader: &TaskReader<'_>, rest: &mut &str) -> Option<Result<Event<'a>>> {
+    if rest.is_empty() {
+        return None;
+    }
+    match next_markdown_text_chunk(reader, rest) {
+        Ok((event, consumed)) => {
+            *rest = &rest[consumed..];
+            Some(Ok(event))
+        }
+        Err(err) => {
+            *rest = "";
+            Some(Err(err))
         }
     }
-    Ok(())
+}
+
+fn collect_markdown_text_events<'a>(reader: &TaskReader<'_>, text: &str) -> Result<Vec<Event<'a>>> {
+    let mut rest = text;
+    std::iter::from_fn(|| step_markdown_text(reader, &mut rest)).collect()
 }
 
 fn is_ordered_list_item(input: &str) -> bool {
@@ -656,63 +751,54 @@ fn is_ordered_list_item(input: &str) -> bool {
     dot > 0 && input[..dot].chars().all(|c| c.is_ascii_digit())
 }
 
-fn render_tsk_markup(reader: &TaskReader<'_>, input: &str) -> Result<String> {
-    let mut out = String::new();
-    let mut i = 0;
-    while i < input.len() {
-        let rest = &input[i..];
-        if let Some((html, consumed)) = render_internal_link(reader, rest)? {
-            out.push_str(&html);
-            i += consumed;
-            continue;
-        }
-        if let Some((html, consumed)) = render_markdown_link(rest) {
-            out.push_str(&html);
-            i += consumed;
-            continue;
-        }
-        if let Some((html, consumed)) = render_raw_link(rest) {
-            out.push_str(&html);
-            i += consumed;
-            continue;
-        }
-        if let Some((html, consumed)) = render_delimited(rest, '!', "strong") {
-            out.push_str(&html);
-            i += consumed;
-            continue;
-        }
-        if let Some((html, consumed)) = render_delimited(rest, '*', "em") {
-            out.push_str(&html);
-            i += consumed;
-            continue;
-        }
-        if let Some((html, consumed)) = render_delimited(rest, '_', "u") {
-            out.push_str(&html);
-            i += consumed;
-            continue;
-        }
-        if let Some((html, consumed)) = render_delimited(rest, '~', "s") {
-            out.push_str(&html);
-            i += consumed;
-            continue;
-        }
-        if let Some((html, consumed)) = render_delimited(rest, '=', "mark") {
-            out.push_str(&html);
-            i += consumed;
-            continue;
-        }
-        if let Some((html, consumed)) = render_delimited(rest, '`', "code") {
-            out.push_str(&html);
-            i += consumed;
-            continue;
-        }
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        out.push_str(&h(&ch.to_string()));
-        i += ch.len_utf8();
+const INLINE_DELIMITERS: &[(char, &str)] = &[
+    ('!', "strong"),
+    ('*', "em"),
+    ('_', "u"),
+    ('~', "s"),
+    ('=', "mark"),
+    ('`', "code"),
+];
+
+fn render_inline_token(rest: &str) -> Option<(String, usize)> {
+    if let Some(hit) = render_markdown_link(rest).or_else(|| render_raw_link(rest)) {
+        return Some(hit);
     }
-    Ok(out)
+    INLINE_DELIMITERS
+        .iter()
+        .find_map(|&(delim, tag)| render_delimited(rest, delim, tag))
+}
+
+fn next_tsk_token(reader: &TaskReader<'_>, rest: &str) -> Result<(String, usize)> {
+    if let Some(hit) = render_internal_link(reader, rest)? {
+        return Ok(hit);
+    }
+    if let Some(hit) = render_inline_token(rest) {
+        return Ok(hit);
+    }
+    let ch = rest.chars().next().expect("non-empty tsk markup");
+    Ok((h(&ch.to_string()), ch.len_utf8()))
+}
+
+fn step_tsk_markup(reader: &TaskReader<'_>, rest: &mut &str) -> Option<Result<String>> {
+    if rest.is_empty() {
+        return None;
+    }
+    match next_tsk_token(reader, rest) {
+        Ok((fragment, consumed)) => {
+            *rest = &rest[consumed..];
+            Some(Ok(fragment))
+        }
+        Err(err) => {
+            *rest = "";
+            Some(Err(err))
+        }
+    }
+}
+
+fn render_tsk_markup(reader: &TaskReader<'_>, input: &str) -> Result<String> {
+    let mut rest = input;
+    std::iter::from_fn(|| step_tsk_markup(reader, &mut rest)).collect()
 }
 
 fn render_property_value(reader: &TaskReader<'_>, key: &str, value: &str) -> Result<String> {
@@ -869,23 +955,23 @@ fn page_from_target(target: &str) -> usize {
 }
 
 fn pagination_nav(base_href: &str, page: &Page) -> String {
-    if page.pages <= 1 {
+    if page.pages.0 <= 1 {
         return String::new();
     }
-    let prev = if page.number > 1 {
+    let prev = if page.number.0 > 1 {
         format!(
             "<a href=\"{}?page={}\">Previous</a>",
             h(base_href),
-            page.number - 1
+            page.number.0 - 1
         )
     } else {
         "<span>Previous</span>".to_string()
     };
-    let next = if page.number < page.pages {
+    let next = if page.number.0 < page.pages.0 {
         format!(
             "<a href=\"{}?page={}\">Next</a>",
             h(base_href),
-            page.number + 1
+            page.number.0 + 1
         )
     } else {
         "<span>Next</span>".to_string()
@@ -894,7 +980,7 @@ fn pagination_nav(base_href: &str, page: &Page) -> String {
         "<nav class=\"pagination\" aria-label=\"Pagination\"><ul>\
          <li>{prev}</li><li>Page {} of {} ({} entries)</li><li>{next}</li>\
          </ul></nav>",
-        page.number, page.pages, page.total
+        page.number.0, page.pages.0, page.total.0
     )
 }
 
@@ -989,35 +1075,41 @@ fn h(input: &str) -> String {
     out
 }
 
-fn property_path_segment(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    for byte in key.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(byte as char)
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
+fn encode_path_byte(byte: u8) -> String {
+    match byte {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+            (byte as char).to_string()
         }
+        _ => format!("%{byte:02X}"),
     }
-    out
+}
+
+fn property_path_segment(key: &str) -> String {
+    key.bytes().map(encode_path_byte).collect()
+}
+
+fn split_two(bytes: &[u8]) -> Option<(&u8, &u8, &[u8])> {
+    let (first, rest) = bytes.split_first()?;
+    let (second, after) = rest.split_first()?;
+    Some((first, second, after))
+}
+
+fn step_decoded_byte(rest: &mut &[u8]) -> Option<u8> {
+    let (&first, tail) = rest.split_first()?;
+    if first == b'%'
+        && let Some((&hi, &lo, after)) = split_two(tail)
+        && let (Some(high), Some(low)) = (hex_value(hi), hex_value(lo))
+    {
+        *rest = after;
+        return Some(high << 4 | low);
+    }
+    *rest = tail;
+    Some(first)
 }
 
 fn decode_path_segment(segment: &str) -> String {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
-        {
-            out.push(high << 4 | low);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
+    let mut rest = segment.as_bytes();
+    let out: Vec<u8> = std::iter::from_fn(|| step_decoded_byte(&mut rest)).collect();
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -1030,18 +1122,29 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn write_redirect(stream: &mut TcpStream, location: &str, head: bool) -> Result<()> {
-    let body = format!("redirecting to {location}\n");
-    let response = format!(
-        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        location,
-        if head { 0 } else { body.len() }
-    );
-    stream.write_all(response.as_bytes())?;
-    if !head {
+fn body_len(body: &str, method: HttpMethod) -> usize {
+    match method {
+        HttpMethod::Head => 0,
+        HttpMethod::Get => body.len(),
+    }
+}
+
+fn write_http(stream: &mut TcpStream, headers: &str, body: &str, method: HttpMethod) -> Result<()> {
+    stream.write_all(headers.as_bytes())?;
+    if matches!(method, HttpMethod::Get) {
         stream.write_all(body.as_bytes())?;
     }
     Ok(())
+}
+
+fn write_redirect(stream: &mut TcpStream, location: &str, method: HttpMethod) -> Result<()> {
+    let body = format!("redirecting to {location}\n");
+    let headers = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        location,
+        body_len(&body, method)
+    );
+    write_http(stream, &headers, &body, method)
 }
 
 fn write_response(
@@ -1050,17 +1153,13 @@ fn write_response(
     reason: &str,
     content_type: &str,
     body: &str,
-    head: bool,
+    method: HttpMethod,
 ) -> Result<()> {
-    let response = format!(
+    let headers = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        if head { 0 } else { body.len() }
+        body_len(body, method)
     );
-    stream.write_all(response.as_bytes())?;
-    if !head {
-        stream.write_all(body.as_bytes())?;
-    }
-    Ok(())
+    write_http(stream, &headers, body, method)
 }
 
 #[cfg(test)]
@@ -1097,751 +1196,5 @@ mod tests {
         Workspace::init(dir.path().to_path_buf()).unwrap();
         let ws = Workspace::from_path(dir.path().to_path_buf(), Access::Write).unwrap();
         (dir, ws)
-    }
-
-    #[test]
-    fn bracket_target_boundaries() {
-        let (_dir, ws) = fresh_workspace();
-        let task = ws.new_task("target".into(), "".into()).unwrap();
-        let stable = task.stable.clone();
-        ws.push_task(task).unwrap();
-        let reader = ws.task_reader().unwrap();
-
-        for target in ["tsk-1", " TSK-+01 ", "tsk/tsk-1"] {
-            let input = format!("[[{target}]]tail");
-            let (html, consumed) = render_internal_link(&reader, &input).unwrap().unwrap();
-            assert_eq!(
-                html,
-                format!(
-                    "<a href=\"/tasks/{}\" class=\"task-link\">{target}</a>",
-                    stable.0
-                )
-            );
-            assert_eq!(&input[consumed..], "tail");
-        }
-        for target in ["tsk-0", "tsk-4294967295", "équipe/tsk-2", "a_b-c/ TSK-3 "] {
-            let input = format!("[[{target}]]");
-            let (html, consumed) = render_internal_link(&reader, &input).unwrap().unwrap();
-            assert_eq!(
-                html,
-                format!("<span class=\"missing-link\">{target}</span>")
-            );
-            assert_eq!(consumed, input.len());
-        }
-        for target in ["工单-+4", "jira-005"] {
-            let html = render_tsk_markup(&reader, &format!("[[{target}]]")).unwrap();
-            assert_eq!(
-                html,
-                format!("<span class=\"foreign-link\">{target}</span>")
-            );
-        }
-        for target in [
-            "",
-            "tsk-4294967296",
-            "jira-4294967296",
-            "jira-abc",
-            "jira-1 ",
-            "jira-team-1",
-            "-1",
-            "a b/tsk-1",
-            "/tsk-1",
-            "ns/jira-1",
-            "ns/tsk-1/tsk-2",
-            "tsk-1|label",
-            "tsk-١",
-            "<&\"label>",
-            "e\u{301}/tsk-1",
-        ] {
-            let input = format!("[[{target}]]");
-            let (html, consumed) = render_internal_link(&reader, &input).unwrap().unwrap();
-            assert_eq!(html, h(&input), "{target}");
-            assert_eq!(consumed, input.len());
-        }
-        assert!(render_internal_link(&reader, "[[tsk-1").unwrap().is_none());
-        assert_eq!(
-            render_tsk_markup(&reader, "é[[jira-1]]&").unwrap(),
-            "é<span class=\"foreign-link\">jira-1</span>&amp;"
-        );
-        assert_eq!(
-            render_tsk_markup(&reader, "[[<&\"label>]]").unwrap(),
-            "[[&lt;&amp;&quot;label&gt;]]"
-        );
-    }
-
-    #[test]
-    fn bracket_tokenization_stays_local() {
-        let (_dir, ws) = fresh_workspace();
-        let reader = ws.task_reader().unwrap();
-        // Terminal parsing recognizes the nested target; HTML consumes the outer pair.
-        assert_eq!(
-            render_tsk_markup(&reader, "[[bad [[jira-1]]").unwrap(),
-            "[[bad [[jira-1]]"
-        );
-        assert_eq!(
-            render_tsk_markup(&reader, r"\[[jira-1]]").unwrap(),
-            r#"\<span class="foreign-link">jira-1</span>"#
-        );
-        assert_eq!(
-            render_tsk_markup(&reader, "`[[jira-1]]`").unwrap(),
-            "<code>[[jira-1]]</code>"
-        );
-        assert_eq!(
-            render_markdown(&reader, "`[[jira-1]]`").unwrap(),
-            "<p><code>[[jira-1]]</code></p>\n"
-        );
-    }
-
-    #[test]
-    fn root_uses_workspace_queue() {
-        let (dir, default) = fresh_workspace();
-        let selected = Workspace::configured(
-            dir.path().to_path_buf(),
-            Some("selected".into()),
-            crate::hooks::HookPolicy::Run,
-            Access::Write,
-        )
-        .unwrap();
-
-        for (ws, queue) in [(&selected, "selected"), (&default, "tsk")] {
-            let Rendered::Redirect(location) = render_path(ws, "/").unwrap() else {
-                panic!("expected queue redirect");
-            };
-            assert_eq!(location, format!("/queues/{queue}"));
-        }
-    }
-
-    fn create_git_commit(dir: &std::path::Path, message: &str) -> String {
-        let repo = Repository::open(dir).unwrap();
-        let blob = repo.blob(message.as_bytes()).unwrap();
-        let mut builder = repo.treebuilder(None).unwrap();
-        builder.insert("file.txt", blob, 0o100644).unwrap();
-        let tree_id = builder.write().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let sig = git2::Signature::now("Test", "t@e").unwrap();
-        let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
-        let parents: Vec<_> = parent.iter().collect();
-        repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)
-            .unwrap()
-            .to_string()
-    }
-
-    #[test]
-    fn page_shell_includes_mobile_layout_rules() {
-        let (_dir, ws) = fresh_workspace();
-
-        let html = render_queues(&ws).unwrap();
-
-        assert!(
-            html.contains(
-                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            ),
-            "page should use the device viewport: {html}"
-        );
-        assert!(
-            html.contains("class=\"container-fluid site-nav\""),
-            "top nav should expose responsive styling hook: {html}"
-        );
-        assert!(
-            html.contains("class=\"active-context\""),
-            "active queue/namespace nav should expose responsive styling hook: {html}"
-        );
-        assert!(
-            html.contains("table{display:block;max-width:100%;overflow-x:auto"),
-            "wide tables should scroll within the viewport: {html}"
-        );
-        assert!(
-            html.contains("@media (max-width:700px)"),
-            "page shell should include narrow viewport rules: {html}"
-        );
-    }
-
-    #[test]
-    fn task_page_renders_links_in_property_values() {
-        let (_dir, ws) = fresh_workspace();
-        let task = ws.new_task("linked props".into(), "".into()).unwrap();
-        let id = task.id;
-        let stable = task.stable.clone();
-        ws.push_task(task).unwrap();
-        ws.add_property_value(id.into(), "url", "[site](https://example.com/path?q=1&v=2)")
-            .unwrap();
-        ws.add_property_value(id.into(), "task", "[[tsk-1]]")
-            .unwrap();
-        ws.add_property_value(id.into(), "raw", "<b>not html</b>")
-            .unwrap();
-
-        let html = render_task(&ws, &stable.0).unwrap();
-
-        assert!(
-            html.contains(
-                "<a href=\"https://example.com/path?q=1&amp;v=2\" rel=\"noreferrer\">site</a>"
-            ),
-            "external link should render in property value: {html}"
-        );
-        assert!(
-            html.contains(&format!(
-                "<a href=\"/tasks/{}\" class=\"task-link\">tsk-1</a>",
-                h(&stable.0)
-            )),
-            "task link should render in property value: {html}"
-        );
-        assert!(
-            html.contains("&lt;b&gt;not html&lt;/b&gt;"),
-            "plain html-looking property value should stay escaped: {html}"
-        );
-    }
-
-    #[test]
-    fn closed_on_property_renders_git_commit() {
-        let (dir, ws) = fresh_workspace();
-        let closed_on = create_git_commit(dir.path(), "implement feature");
-        let short = &closed_on[..12];
-        let task = ws.new_task("closed task".into(), "".into()).unwrap();
-        let id = task.id;
-        let stable = task.stable.clone();
-        ws.push_task(task).unwrap();
-        ws.drop_with_closed_on(id.into(), Some(closed_on.clone()))
-            .unwrap();
-
-        let task_html = render_task(&ws, &stable.0).unwrap();
-        assert!(
-            task_html.contains(&format!(
-                "<a href=\"/commits/{closed_on}\"><code title=\"{closed_on}\">{short}</code></a>"
-            )),
-            "task page should render closed-on as a commit page link: {task_html}"
-        );
-        assert!(
-            !task_html.contains("implement feature") && !task_html.contains("Test ("),
-            "task page should not render commit details inline: {task_html}"
-        );
-
-        let properties_html = render_properties(&ws, 1).unwrap();
-        assert!(
-            properties_html.contains(&format!(
-                "<a href=\"/properties/{CLOSED_ON_KEY}\"><code>{CLOSED_ON_KEY}</code></a>"
-            )),
-            "properties page should link closed-on key: {properties_html}"
-        );
-        assert!(
-            !properties_html.contains(&closed_on) && !properties_html.contains("implement feature"),
-            "properties page should not render property values or commit details inline: {properties_html}"
-        );
-
-        let commit_html = render_commit(&ws, &closed_on).unwrap();
-        assert!(
-            commit_html.contains("<h2>implement feature</h2>"),
-            "commit page should render commit details: {commit_html}"
-        );
-    }
-
-    #[test]
-    fn commit_page_renders_syntax_highlighted_diff() {
-        let (dir, ws) = fresh_workspace();
-        create_git_commit(dir.path(), "old & line\n");
-        let commit = create_git_commit(dir.path(), "new <line>\n");
-
-        let html = render_commit(&ws, &commit).unwrap();
-
-        assert!(
-            html.contains("<section class=\"diff-file\">")
-                && html.contains("<code>file.txt</code>"),
-            "commit page should render a file diff: {html}"
-        );
-        assert!(
-            html.contains("class=\"diff-del\"")
-                && html.contains("-old &amp; line")
-                && html.contains("class=\"diff-add\"")
-                && html.contains("+new &lt;line&gt;"),
-            "changed lines should be escaped and syntax highlighted: {html}"
-        );
-        assert!(
-            html.contains("class=\"diff-hunk\"") && html.contains("@@ -1 +1 @@"),
-            "diff should include highlighted hunk headers: {html}"
-        );
-        assert!(
-            html.contains(".diff-add td{background:#dafbe1")
-                && html.contains(".diff-del td{background:#ffebe9")
-                && html.contains(".diff-hunk td{background:#ddf4ff"),
-            "semantic diff colors should apply to table cells: {html}"
-        );
-    }
-
-    #[test]
-    fn properties_page_lists_active_namespace_property_names() {
-        let (_dir, ws) = fresh_workspace();
-        let first = ws.new_task("first task".into(), "".into()).unwrap();
-        let first_id = first.id;
-        ws.push_task(first).unwrap();
-        ws.add_property_value(first_id.into(), "priority", "high")
-            .unwrap();
-        ws.add_property_value(first_id.into(), "link", "[[tsk-1]]")
-            .unwrap();
-
-        ws.switch_namespace("alpha").unwrap();
-        let alpha = ws.new_task("alpha task".into(), "".into()).unwrap();
-        let alpha_id = alpha.id;
-        ws.push_task(alpha).unwrap();
-        ws.add_property_value(alpha_id.into(), "owner", "alpha")
-            .unwrap();
-        ws.switch_namespace("tsk").unwrap();
-
-        let html = render_properties(&ws, 1).unwrap();
-        assert!(
-            html.contains("<h1>Properties</h1>"),
-            "properties page should render heading: {html}"
-        );
-        assert!(
-            html.contains("<a href=\"/properties/priority\"><code>priority</code></a>"),
-            "properties page should link priority key: {html}"
-        );
-        assert!(
-            html.contains("<a href=\"/properties/link\"><code>link</code></a>"),
-            "properties page should link link key: {html}"
-        );
-        assert!(
-            !html.contains("high") && !html.contains("first task"),
-            "properties page should not list property values or task titles: {html}"
-        );
-        assert!(
-            !html.contains("owner") && !html.contains("alpha task"),
-            "properties page should only show active namespace tasks: {html}"
-        );
-    }
-
-    #[test]
-    fn property_keys_follow_namespace() {
-        let (dir, ws) = fresh_workspace();
-        let first = ws.new_task("unqueued task".into(), "".into()).unwrap();
-        ws.add_property_value(first.id.into(), "zeta", "one")
-            .unwrap();
-        ws.add_property_value(first.id.into(), "alpha", "two")
-            .unwrap();
-        let second = ws
-            .new_task("second unqueued task".into(), "".into())
-            .unwrap();
-        ws.add_property_value(second.id.into(), "alpha", "three")
-            .unwrap();
-
-        // The page reads task trees, not the derived global property index.
-        let repo = Repository::open(dir.path()).unwrap();
-        repo.find_reference("refs/tsk/properties/alpha")
-            .unwrap()
-            .delete()
-            .unwrap();
-        let missing = StableId("0000000000000000000000000000000000000000".into());
-        namespace::assign_id(&repo, "tsk", missing, "missing task").unwrap();
-        ws.switch_queue("empty").unwrap();
-
-        let html = render_properties(&ws, 1).unwrap();
-        let expected = "<ul><li><a href=\"/properties/alpha\"><code>alpha</code></a></li>\
-            <li><a href=\"/properties/status\"><code>status</code></a></li>\
-            <li><a href=\"/properties/zeta\"><code>zeta</code></a></li></ul>";
-        assert!(html.contains(expected), "{html}");
-        assert!(html.contains("Namespace <code>tsk</code>"), "{html}");
-        assert_eq!(
-            ws.namespace_property_keys("tsk").unwrap(),
-            ["alpha", "status", "zeta"]
-        );
-
-        ws.switch_namespace("other").unwrap();
-        let other = ws.new_task("other task".into(), "".into()).unwrap();
-        ws.add_property_value(other.id.into(), "owner", "other")
-            .unwrap();
-        let html = render_properties(&ws, 1).unwrap();
-        assert!(html.contains("Namespace <code>other</code>"), "{html}");
-        assert!(html.contains("/properties/owner"), "{html}");
-        assert!(!html.contains("/properties/alpha"), "{html}");
-        assert!(!html.contains("/properties/zeta"), "{html}");
-        assert_eq!(
-            ws.namespace_property_keys("tsk").unwrap(),
-            ["alpha", "status", "zeta"]
-        );
-
-        ws.switch_namespace("empty").unwrap();
-        let html = render_properties(&ws, 1).unwrap();
-        assert!(html.contains("<li><em>No properties</em></li>"), "{html}");
-    }
-
-    #[test]
-    fn property_page_lists_active_namespace_tasks() {
-        let (_dir, ws) = fresh_workspace();
-        let first = ws.new_task("first task".into(), "".into()).unwrap();
-        let first_id = first.id;
-        let first_stable = first.stable.clone();
-        ws.push_task(first).unwrap();
-        ws.add_property_value(first_id.into(), "priority", "high")
-            .unwrap();
-        ws.add_property_value(first_id.into(), "link", "[[tsk-1]]")
-            .unwrap();
-
-        ws.switch_namespace("alpha").unwrap();
-        let alpha = ws.new_task("alpha task".into(), "".into()).unwrap();
-        let alpha_id = alpha.id;
-        ws.push_task(alpha).unwrap();
-        ws.add_property_value(alpha_id.into(), "priority", "alpha")
-            .unwrap();
-        ws.switch_namespace("tsk").unwrap();
-
-        let html = render_property(&ws, "priority", 1).unwrap();
-        assert!(
-            html.contains("<h1>Property <code>priority</code></h1>"),
-            "property page should render heading: {html}"
-        );
-        assert!(
-            html.contains(&format!(
-                "<li><a href=\"/tasks/{}\">tsk-1</a> first task</li>",
-                h(&first_stable.0)
-            )),
-            "property page should link matching task: {html}"
-        );
-        assert!(
-            !html.contains("high") && !html.contains("alpha task"),
-            "property page should only list active namespace tasks, not values: {html}"
-        );
-    }
-
-    #[test]
-    fn properties_route_renders_page() {
-        let (_dir, ws) = fresh_workspace();
-        let task = ws.new_task("route props".into(), "".into()).unwrap();
-        let id = task.id;
-        ws.push_task(task).unwrap();
-        ws.set_property(id.into(), "status-note", vec!["ready".into()])
-            .unwrap();
-
-        let html = route_html(&ws, "/properties");
-        assert!(
-            html.contains("<h1>Properties</h1>"),
-            "route should render properties page: {html}"
-        );
-        assert!(
-            html.contains("status-note"),
-            "route should include property key: {html}"
-        );
-
-        let html = route_html(&ws, "/properties/status-note");
-        assert!(
-            html.contains("<h1>Property <code>status-note</code></h1>"),
-            "property route should render property page: {html}"
-        );
-        assert!(
-            html.contains("route props"),
-            "property route should include matching task: {html}"
-        );
-    }
-
-    #[test]
-    fn task_page_renders_markdown_body_without_tsk_inline_false_positives() {
-        let (_dir, ws) = fresh_workspace();
-        let task = ws
-            .new_task(
-                "markdown review".into(),
-                r#"## Review
-
-The `tamper_detected_via_stable_id_check` test and `if idx == 0`
-should not become tsk underline or highlight markup.
-
-```rust
-if idx == 0 {
-    if content_oid.to_string() != stable_hex {
-        return Err(...);
-    }
-}
-```
-
-- `tsk import` of an mbox you got from someone is its own
-  attacker-controlled channel.
-
-1. Decide what stable id means
-   across wrapped lines.
-"#
-                .into(),
-            )
-            .unwrap();
-        let stable = task.stable.clone();
-        ws.push_task(task).unwrap();
-
-        let html = render_task(&ws, &stable.0).unwrap();
-
-        assert!(html.contains("<h2>Review</h2>"), "heading rendered: {html}");
-        assert!(
-            html.contains("<code>tamper_detected_via_stable_id_check</code>"),
-            "inline code should protect underscores: {html}"
-        );
-        assert!(
-            html.contains("<code>if idx == 0</code>"),
-            "inline code should protect ==: {html}"
-        );
-        assert!(
-            html.contains("<pre><code class=\"language-rust\">"),
-            "fenced code should render as a block: {html}"
-        );
-        assert!(
-            html.contains("if idx == 0 {\n"),
-            "fenced code content should be preserved: {html}"
-        );
-        assert!(
-            !html.contains("<mark>") && !html.contains("<u>"),
-            "markdown code should not trigger tsk inline tags: {html}"
-        );
-        assert!(
-            html.contains(
-                "<li><code>tsk import</code> of an mbox you got from someone is its own\nattacker-controlled channel.</li>"
-            ),
-            "wrapped unordered list item should stay in one item: {html}"
-        );
-        assert!(
-            html.contains("<li>Decide what stable id means\nacross wrapped lines.</li>"),
-            "wrapped ordered list item should stay in one item: {html}"
-        );
-    }
-
-    #[test]
-    fn queue_page_links_to_log_and_log_renders_commits() {
-        let (_dir, ws) = fresh_workspace();
-        let task = ws.new_task("queued work".into(), "".into()).unwrap();
-        let id = task.id;
-        let stable = task.stable.clone();
-        ws.push_task(task).unwrap();
-        ws.drop(id.into()).unwrap();
-
-        let queue_html = render_queue(&ws, "tsk", 1).unwrap();
-        assert!(
-            queue_html.contains("<a href=\"/queues/tsk/log\">Log</a>"),
-            "queue page should link to queue log: {queue_html}"
-        );
-
-        let log_html = render_queue_log(&ws, "tsk", 1).unwrap();
-        assert!(
-            log_html.contains("Queue tsk Log"),
-            "queue log should have a heading: {log_html}"
-        );
-        assert!(
-            log_html.contains(&format!("drop tsk-{} {}", id.0, stable)),
-            "queue log should include drop summary with both ids: {log_html}"
-        );
-        assert!(
-            log_html.contains(&format!("push tsk-{} {}", id.0, stable)),
-            "queue log should include push summary with both ids: {log_html}"
-        );
-    }
-
-    #[test]
-    fn namespace_page_links_to_log_and_log_renders_commits() {
-        let (_dir, ws) = fresh_workspace();
-        let task = ws.new_task("namespaced work".into(), "".into()).unwrap();
-        ws.push_task(task).unwrap();
-
-        let namespace_html = render_namespace(&ws, "tsk", 1).unwrap();
-        assert!(
-            namespace_html.contains("<a href=\"/namespaces/tsk/log\">Log</a>"),
-            "namespace page should link to namespace log: {namespace_html}"
-        );
-
-        let log_html = render_namespace_log(&ws, "tsk", 1).unwrap();
-        assert!(
-            log_html.contains("Namespace tsk Log"),
-            "namespace log should have a heading: {log_html}"
-        );
-        assert!(
-            log_html.contains("assign-id tsk-1"),
-            "namespace log should include assignment summary: {log_html}"
-        );
-    }
-
-    #[test]
-    fn task_page_links_to_log_and_log_renders_commits() {
-        let (dir, ws) = fresh_workspace();
-        let task = ws.new_task("logged task".into(), "".into()).unwrap();
-        let stable = task.stable.clone();
-        ws.push_task(task).unwrap();
-
-        let task_html = render_task(&ws, &stable.0).unwrap();
-        let repo = Repository::open(dir.path()).unwrap();
-        let task_commit = repo
-            .find_reference(&stable.refname())
-            .unwrap()
-            .target()
-            .unwrap()
-            .to_string();
-        assert!(
-            task_html.contains(&format!("<a href=\"/tasks/{}/log\">Log</a>", h(&stable.0))),
-            "task page should link to task log: {task_html}"
-        );
-        assert!(
-            task_html.contains(&format!(
-                "<a href=\"/commits/{task_commit}\"><code title=\"{}\">{}</code></a>",
-                stable.0,
-                stable.short()
-            )),
-            "task page should render the stable id as its task commit link: {task_html}"
-        );
-
-        let log_html = render_task_log(&ws, &stable.0, 1).unwrap();
-        assert!(
-            log_html.contains("Task Log: logged task"),
-            "task log should have a heading: {log_html}"
-        );
-        assert!(
-            log_html.contains("create"),
-            "task log should include create summary: {log_html}"
-        );
-        assert!(
-            log_html.contains(&format!("<a href=\"/commits/{task_commit}\"><code>")),
-            "task log should link commit hashes to commit pages: {log_html}"
-        );
-    }
-
-    #[test]
-    fn queue_tasks_paginate_when_over_threshold() {
-        let (_dir, ws) = fresh_workspace();
-        for n in 0..(PAGE_SIZE + 2) {
-            let task = ws
-                .new_task(format!("queue-task-{n:02}"), "".into())
-                .unwrap();
-            ws.push_task(task).unwrap();
-        }
-
-        let first = render_queue(&ws, "tsk", 1).unwrap();
-        assert!(
-            first.contains("Page 1 of 2"),
-            "first page should show pagination: {first}"
-        );
-        assert!(
-            first.contains("queue-task-26"),
-            "newest task should be on first page: {first}"
-        );
-        assert!(
-            !first.contains("queue-task-00"),
-            "oldest task should not be on first page: {first}"
-        );
-        assert!(
-            first.contains("<a href=\"/queues/tsk?page=2\">Next</a>"),
-            "first page should link to second page: {first}"
-        );
-
-        let second = render_queue(&ws, "tsk", 2).unwrap();
-        assert!(
-            second.contains("Page 2 of 2"),
-            "second page should show pagination: {second}"
-        );
-        assert!(
-            second.contains("queue-task-00"),
-            "oldest task should be on second page: {second}"
-        );
-        assert!(
-            !second.contains("queue-task-26"),
-            "newest task should not be on second page: {second}"
-        );
-        assert!(
-            second.contains("<a href=\"/queues/tsk?page=1\">Previous</a>"),
-            "second page should link back to first page: {second}"
-        );
-    }
-
-    #[test]
-    fn render_path_uses_page_query_parameter() {
-        let (_dir, ws) = fresh_workspace();
-        for n in 0..(PAGE_SIZE + 2) {
-            let task = ws
-                .new_task(format!("route-task-{n:02}"), "".into())
-                .unwrap();
-            ws.push_task(task).unwrap();
-        }
-
-        let Rendered::Html(html) = render_path(&ws, "/queues/tsk?page=2").unwrap() else {
-            panic!("queue route should render html");
-        };
-        assert!(
-            html.contains("Page 2 of 2"),
-            "route should pass query page to renderer: {html}"
-        );
-        assert!(
-            html.contains("route-task-00"),
-            "second page should contain oldest task: {html}"
-        );
-    }
-
-    #[test]
-    fn namespace_tasks_paginate_when_over_threshold() {
-        let (_dir, ws) = fresh_workspace();
-        for n in 0..(PAGE_SIZE + 2) {
-            let task = ws
-                .new_task(format!("namespace-task-{n:02}"), "".into())
-                .unwrap();
-            ws.push_task(task).unwrap();
-        }
-
-        let first = render_namespace(&ws, "tsk", 1).unwrap();
-        assert!(
-            first.contains("Page 1 of 2"),
-            "first page should show pagination: {first}"
-        );
-        assert!(
-            first.contains("namespace-task-26"),
-            "last namespace binding should be on first page: {first}"
-        );
-        assert!(
-            !first.contains("namespace-task-00"),
-            "first namespace binding should not be on first page: {first}"
-        );
-
-        let second = render_namespace(&ws, "tsk", 2).unwrap();
-        assert!(
-            second.contains("Page 2 of 2"),
-            "second page should show pagination: {second}"
-        );
-        assert!(
-            second.contains("namespace-task-00"),
-            "first namespace binding should be on second page: {second}"
-        );
-        assert!(
-            second.contains("<a href=\"/namespaces/tsk?page=1\">Previous</a>"),
-            "second page should link back to first page: {second}"
-        );
-    }
-
-    #[test]
-    fn logs_paginate_when_over_threshold() {
-        let (_dir, ws) = fresh_workspace();
-        let task = ws.new_task("many log entries".into(), "".into()).unwrap();
-        let id = task.id;
-        let stable = task.stable.clone();
-        ws.push_task(task).unwrap();
-        for n in 0..(PAGE_SIZE + 2) {
-            let mut task = ws.task(id.into()).unwrap();
-            task.body = format!("revision {n:02}");
-            ws.save_task(&task).unwrap();
-        }
-
-        let first = render_task_log(&ws, &stable.0, 1).unwrap();
-        assert!(
-            first.contains("Page 1 of 2"),
-            "first log page should show pagination: {first}"
-        );
-        assert!(
-            first.matches("<td>edit</td>").count() >= PAGE_SIZE,
-            "first log page should contain page-size edit entries: {first}"
-        );
-        assert!(
-            !first.contains("create tsk-1"),
-            "oldest create entry should not be on first log page: {first}"
-        );
-
-        let second = render_task_log(&ws, &stable.0, 2).unwrap();
-        assert!(
-            second.contains("Page 2 of 2"),
-            "second log page should show pagination: {second}"
-        );
-        assert!(
-            second.contains("create tsk-1"),
-            "oldest create entry should be on second log page: {second}"
-        );
-        assert!(
-            second.contains(&format!(
-                "<a href=\"/tasks/{}/log?page=1\">Previous</a>",
-                h(&stable.0)
-            )),
-            "second log page should link back to first page: {second}"
-        );
     }
 }

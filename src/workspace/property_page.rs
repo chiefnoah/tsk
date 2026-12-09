@@ -5,7 +5,7 @@ use crate::errors::Result;
 use crate::id::Id;
 use crate::namespace;
 use crate::object::{self, StableId, Task};
-use crate::page::Page;
+use crate::page::{EntryCount, Page, PageNumber};
 use git2::Repository;
 use std::collections::BTreeSet;
 
@@ -40,7 +40,7 @@ impl Workspace {
         })?;
 
         // Missing tasks and nonmatches do not count toward the page bounds.
-        let window = Page::new(matches.len(), requested);
+        let window = Page::new(EntryCount(matches.len()), PageNumber(requested));
         let rows = matches
             .into_iter()
             .skip(window.range.start)

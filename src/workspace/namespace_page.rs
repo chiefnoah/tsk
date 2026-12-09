@@ -4,12 +4,15 @@ use super::{LogCommit, TaskPreview, Workspace};
 use crate::errors::Result;
 use crate::namespace;
 use crate::object::StableId;
-use crate::page::Page;
+use crate::page::{EntryCount, Page, PageNumber};
 use crate::references::{self, BindingMap};
 use git2::Repository;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BindingNumber(pub(crate) u32);
+
 pub(crate) struct BindingRow {
-    pub human: u32,
+    pub human: BindingNumber,
     pub task: TaskPreview,
 }
 
@@ -22,7 +25,7 @@ impl Workspace {
         namespace::validate_name(name)?;
         let repo = self.repo()?;
         let bindings = namespace::read(&repo, name)?.mapping;
-        let page = Page::new(bindings.len(), requested);
+        let page = Page::new(EntryCount(bindings.len()), PageNumber(requested));
         let mut rows = Vec::with_capacity(page.range.len());
         // Count all bindings, but inspect task objects only on the requested page.
         for (human, stable) in bindings
@@ -32,7 +35,7 @@ impl Workspace {
             .take(page.range.len())
         {
             rows.push(BindingRow {
-                human,
+                human: BindingNumber(human),
                 task: TaskPreview::read(&repo, stable)?,
             });
         }
