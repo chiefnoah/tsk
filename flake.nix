@@ -6,6 +6,11 @@
       url = "github:cachix/git-hooks.nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    training-wheels = {
+      url = "git+https://tangled.org/ngp.computer/training-wheels?ref=master";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.git-hooks.follows = "pre-commit-hooks";
+    };
     utils.url = "github:numtide/flake-utils";
   };
 
@@ -14,6 +19,7 @@
       self,
       nixpkgs,
       pre-commit-hooks,
+      training-wheels,
       utils,
       naersk,
     }:
@@ -31,6 +37,7 @@
         tsk = naersk-lib.buildPackage ./.;
         pre-commit-check = pre-commit-hooks.lib.${system}.run {
           src = ./.;
+          imports = [ training-wheels.preCommitModules.default ];
           hooks = {
             clippy.enable = true;
             nixfmt.enable = true;
