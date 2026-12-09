@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 fn tsk_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tsk")
@@ -21,7 +21,7 @@ fn init_git_repo(dir: &Path) {
     }
 }
 
-fn run_tsk(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+fn spawn_tsk(dir: &Path, args: &[&str], stdin: Option<&str>) -> Child {
     let mut cmd = Command::new(tsk_bin());
     cmd.arg("-C").arg(dir).args(args);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -30,7 +30,11 @@ fn run_tsk(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
     } else {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd.spawn().unwrap();
+    cmd.spawn().unwrap()
+}
+
+fn run_tsk(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    let mut child = spawn_tsk(dir, args, stdin);
     if let Some(input) = stdin {
         child
             .stdin
@@ -804,40 +808,55 @@ fn prop_noops_still_run_hooks() {
     }
 }
 
-#[test]
-fn prop_hook_failure_boundaries() {
-    for action in ["add", "set", "unset"] {
-        for phase in ["pre", "post"] {
-            let tmp = tempfile::tempdir().unwrap();
-            init_git_repo(tmp.path());
-            checked_tsk(tmp.path(), &["push", "--", "Failure hooks"], None);
-            checked_tsk(tmp.path(), &["prop", "set", "-t", "1", "tag", "old"], None);
-            let script = r#"#!/bin/sh
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OtherProp {
+    Present,
+    Absent,
+}
+
+fn check_prop_failure_case(
+    action: &str,
+    phase: &str,
+    value: &str,
+    expected: &str,
+    expect_other: OtherProp,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    init_git_repo(tmp.path());
+    checked_tsk(tmp.path(), &["push", "--", "Failure hooks"], None);
+    checked_tsk(tmp.path(), &["prop", "set", "-t", "1", "tag", "old"], None);
+    let script = r#"#!/bin/sh
 set -e
 "$TSK_BIN" --no-hooks prop set -T "$TSK_TASK_ID" other child
 echo "property hook failed" >&2
 exit 1
 "#;
-            checked_tsk(
-                tmp.path(),
-                &["hook", "create", &format!("{phase}/prop/tag"), "-f", "-"],
-                Some(script),
-            );
-            let value = if action == "unset" { "old" } else { "next" };
-            let result = run_tsk(tmp.path(), &["prop", action, "-t", "1", "tag", value], None);
-            assert!(!result.status.success());
-            assert!(String::from_utf8_lossy(&result.stderr).contains("property hook failed"));
-            let get = run_tsk(tmp.path(), &["prop", "get", "-t", "1", "tag"], None);
-            let expected = match (phase, action) {
-                ("pre", _) => "old",
-                (_, "add") => "old\nnext",
-                (_, "set") => "next",
-                _ => "",
-            };
-            assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), expected);
-            let other = run_tsk(tmp.path(), &["prop", "get", "-t", "1", "other"], None);
-            assert_eq!(other.status.success(), phase == "post");
-        }
+    checked_tsk(
+        tmp.path(),
+        &["hook", "create", &format!("{phase}/prop/tag"), "-f", "-"],
+        Some(script),
+    );
+    let result = run_tsk(tmp.path(), &["prop", action, "-t", "1", "tag", value], None);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("property hook failed"));
+    let get = run_tsk(tmp.path(), &["prop", "get", "-t", "1", "tag"], None);
+    assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), expected);
+    let other = run_tsk(tmp.path(), &["prop", "get", "-t", "1", "other"], None);
+    assert_eq!(other.status.success(), expect_other == OtherProp::Present);
+}
+
+#[test]
+fn prop_hook_failure_boundaries() {
+    const CASES: [(&str, &str, &str, &str, OtherProp); 6] = [
+        ("add", "pre", "next", "old", OtherProp::Absent),
+        ("add", "post", "next", "old\nnext", OtherProp::Present),
+        ("set", "pre", "next", "old", OtherProp::Absent),
+        ("set", "post", "next", "next", OtherProp::Present),
+        ("unset", "pre", "old", "old", OtherProp::Absent),
+        ("unset", "post", "old", "", OtherProp::Present),
+    ];
+    for (action, phase, value, expected, expect_other) in CASES {
+        check_prop_failure_case(action, phase, value, expected, expect_other);
     }
 }
 

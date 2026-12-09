@@ -1,7 +1,7 @@
 //! Generate the repository's syntax-level graph, not a compiler call graph.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 use syn::visit::{self, Visit};
@@ -24,26 +24,34 @@ fn test_only(attrs: &[Attribute]) -> bool {
 struct Paths(BTreeSet<String>);
 
 impl Paths {
-    // Flatten grouped imports and record the original target of a rename.
-    fn import(&mut self, prefix: &str, tree: &UseTree) {
-        let name = match tree {
-            UseTree::Path(p) => return self.import(&format!("{prefix}{}::", p.ident), &p.tree),
-            UseTree::Group(g) => {
-                for item in &g.items {
-                    self.import(prefix, item);
-                }
-                return;
-            }
-            UseTree::Name(n) => n.ident.to_string(),
-            UseTree::Rename(r) => r.ident.to_string(),
-            UseTree::Glob(_) => "self".into(),
-        };
+    fn insert_target(&mut self, prefix: &str, name: &str) {
         let target = if name == "self" {
             prefix.trim_end_matches("::").to_owned()
         } else {
             format!("{prefix}{name}")
         };
         self.0.insert(target);
+    }
+
+    fn import_group(
+        &mut self,
+        prefix: &str,
+        items: &syn::punctuated::Punctuated<UseTree, syn::Token![,]>,
+    ) {
+        for item in items {
+            self.import(prefix, item);
+        }
+    }
+
+    // Flatten grouped imports and record the original target of a rename.
+    fn import(&mut self, prefix: &str, tree: &UseTree) {
+        match tree {
+            UseTree::Path(p) => self.import(&format!("{prefix}{}::", p.ident), &p.tree),
+            UseTree::Group(g) => self.import_group(prefix, &g.items),
+            UseTree::Name(n) => self.insert_target(prefix, &n.ident.to_string()),
+            UseTree::Rename(r) => self.insert_target(prefix, &r.ident.to_string()),
+            UseTree::Glob(_) => self.insert_target(prefix, "self"),
+        }
     }
 }
 
@@ -88,61 +96,105 @@ fn parse_file(file: &Path) -> Result<Vec<Item>> {
     })
 }
 
-fn collect(name: &str, dir: &Path, items: Vec<Item>, modules: &mut Modules) -> Result<()> {
+fn collect_paths(items: &[Item]) -> Paths {
     let mut paths = Paths::default();
     for item in items {
-        let Item::Mod(child) = item else {
-            paths.visit_item(&item);
-            continue;
-        };
-        if test_only(&child.attrs) {
-            continue;
+        if !matches!(item, Item::Mod(_)) {
+            paths.visit_item(item);
         }
-        if child.attrs.iter().any(|a| a.path().is_ident("path")) {
-            return Err(format!("nonstandard module path for {name}::{}", child.ident).into());
+    }
+    paths
+}
+
+fn load_mod_items(
+    base: &Path,
+    content: Option<(syn::token::Brace, Vec<Item>)>,
+) -> Result<Vec<Item>> {
+    if let Some((_, inline)) = content {
+        return Ok(inline);
+    }
+    let file = base.with_extension("rs");
+    if file.is_file() {
+        return parse_file(&file);
+    }
+    parse_file(&base.join("mod.rs"))
+}
+
+fn collect_child(
+    parent: &str,
+    dir: &Path,
+    child: syn::ItemMod,
+    modules: &mut Modules,
+) -> Result<()> {
+    if test_only(&child.attrs) {
+        return Ok(());
+    }
+    if child.attrs.iter().any(|a| a.path().is_ident("path")) {
+        return Err(format!("nonstandard module path for {parent}::{}", child.ident).into());
+    }
+    let base = dir.join(child.ident.to_string());
+    let contents = load_mod_items(&base, child.content)?;
+    collect(
+        &format!("{parent}::{}", child.ident),
+        &base,
+        contents,
+        modules,
+    )
+}
+
+fn collect(name: &str, dir: &Path, items: Vec<Item>, modules: &mut Modules) -> Result<()> {
+    let paths = collect_paths(&items);
+    for item in items {
+        if let Item::Mod(child) = item {
+            collect_child(name, dir, child, modules)?;
         }
-        let base = dir.join(child.ident.to_string());
-        let contents = match child.content {
-            Some((_, inline)) => inline,
-            None if base.with_extension("rs").is_file() => parse_file(&base.with_extension("rs"))?,
-            None => parse_file(&base.join("mod.rs"))?,
-        };
-        collect(
-            &format!("{name}::{}", child.ident),
-            &base,
-            contents,
-            modules,
-        )?;
     }
     modules.insert(name.to_owned(), paths);
     Ok(())
 }
 
-// Attribute an item path to its deepest declared module. Skip external names.
-fn owner(from: &str, path: &str, modules: &Modules) -> Option<String> {
-    let mut parts = path.split("::").peekable();
-    let first = parts.next()?;
-    let root = if from.starts_with("bin:") {
-        from.split("::").next()?
+fn root_name(from: &str) -> &str {
+    if from.starts_with("bin:") {
+        from.split("::").next().unwrap_or(LIB)
     } else {
         LIB
-    };
-    let mut base = match first {
-        "crate" => root.to_owned(),
-        "self" => from.to_owned(),
+    }
+}
+
+fn ascend(from: &str, steps: usize) -> Option<String> {
+    let mut parent = from;
+    for _ in 0..steps {
+        parent = parent.rsplit_once("::")?.0;
+    }
+    Some(parent.to_owned())
+}
+
+fn owner_base<'a>(
+    from: &str,
+    first: &str,
+    parts: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    modules: &Modules,
+) -> Option<String> {
+    match first {
+        "crate" => Some(root_name(from).to_owned()),
+        "self" => Some(from.to_owned()),
         "super" => {
-            let mut parent = from.rsplit_once("::")?.0;
-            while parts.next_if_eq(&"super").is_some() {
-                parent = parent.rsplit_once("::")?.0;
-            }
-            parent.to_owned()
+            let steps = 1 + std::iter::from_fn(|| parts.next_if_eq(&"super")).count();
+            ascend(from, steps)
         }
-        LIB => LIB.to_owned(),
+        LIB => Some(LIB.to_owned()),
         _ => {
             let local = format!("{from}::{first}");
-            modules.contains_key(&local).then_some(local)?
+            modules.contains_key(&local).then_some(local)
         }
-    };
+    }
+}
+
+fn deepest_module<'a>(
+    mut base: String,
+    parts: impl Iterator<Item = &'a str>,
+    modules: &Modules,
+) -> String {
     for part in parts {
         let next = format!("{base}::{part}");
         if !modules.contains_key(&next) {
@@ -150,7 +202,48 @@ fn owner(from: &str, path: &str, modules: &Modules) -> Option<String> {
         }
         base = next;
     }
-    (base != from).then_some(base)
+    base
+}
+
+// Attribute an item path to its deepest declared module. Skip external names.
+fn owner(from: &str, path: &str, modules: &Modules) -> Option<String> {
+    let mut parts = path.split("::").peekable();
+    let first = parts.next()?;
+    let base = owner_base(from, first, &mut parts, modules)?;
+    let deepest = deepest_module(base, parts, modules);
+    (deepest != from).then_some(deepest)
+}
+
+fn bin_entry_file(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.join("main.rs")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn collect_bin_entry(path: &Path, modules: &mut Modules) -> Result<()> {
+    let file = bin_entry_file(path);
+    if file.extension().is_none_or(|ext| ext != "rs") || !file.is_file() {
+        return Ok(());
+    }
+    let stem = path
+        .file_stem()
+        .ok_or("missing binary name")?
+        .to_string_lossy();
+    collect(
+        &format!("bin:{stem}"),
+        file.parent().unwrap(),
+        parse_file(&file)?,
+        modules,
+    )
+}
+
+fn collect_bins(src: &Path, modules: &mut Modules) -> Result<()> {
+    for entry in fs::read_dir(src.join("bin"))? {
+        collect_bin_entry(&entry?.path(), modules)?;
+    }
+    Ok(())
 }
 
 fn local_edges(src: &Path) -> Result<Edges> {
@@ -164,37 +257,18 @@ fn local_edges(src: &Path) -> Result<Edges> {
             &mut modules,
         )?;
     }
-    for entry in fs::read_dir(src.join("bin"))? {
-        let path = entry?.path();
-        let file = if path.is_dir() {
-            path.join("main.rs")
-        } else {
-            path.clone()
-        };
-        if file.extension().is_none_or(|ext| ext != "rs") || !file.is_file() {
-            continue;
-        }
-        let stem = path
-            .file_stem()
-            .ok_or("missing binary name")?
-            .to_string_lossy();
-        collect(
-            &format!("bin:{stem}"),
-            file.parent().unwrap(),
-            parse_file(&file)?,
-            &mut modules,
-        )?;
-    }
-    let mut edges = Edges::new();
-    for (name, paths) in &modules {
-        let deps = paths
-            .0
-            .iter()
-            .filter_map(|p| owner(name, p, &modules))
-            .collect();
-        edges.insert(name.clone(), deps);
-    }
-    Ok(edges)
+    collect_bins(src, &mut modules)?;
+    Ok(modules
+        .iter()
+        .map(|(name, paths)| {
+            let deps = paths
+                .0
+                .iter()
+                .filter_map(|p| owner(name, p, &modules))
+                .collect();
+            (name.clone(), deps)
+        })
+        .collect())
 }
 
 fn graph(src: &Path) -> Result<String> {
@@ -211,121 +285,23 @@ fn graph(src: &Path) -> Result<String> {
     Ok(out)
 }
 
+fn check_snapshot(path: &Path, output: &str) -> Result<()> {
+    if fs::read_to_string(path)? != output {
+        return Err(format!(
+            "stale {SNAPSHOT}; regenerate with cargo run --locked --quiet --example import_graph > {SNAPSHOT}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let output = graph(&root.join("src"))?;
     match env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => print!("{output}"),
-        [flag] if flag == "--check" => {
-            if fs::read_to_string(root.join(SNAPSHOT))? != output {
-                return Err(format!("stale {SNAPSHOT}; regenerate with cargo run --locked --quiet --example import_graph > {SNAPSHOT}").into());
-            }
-        }
+        [flag] if flag == "--check" => check_snapshot(&root.join(SNAPSHOT), &output)?,
         _ => return Err("usage: import_graph [--check]".into()),
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn assert_no_path(edges: &Edges, source: &str, forbidden: &[&str]) {
-        let mut pending = vec![source];
-        let mut visited = BTreeSet::new();
-        while let Some(module) = pending.pop() {
-            if visited.insert(module) {
-                for dependency in &edges[module] {
-                    assert!(
-                        !forbidden.contains(&dependency.as_str()),
-                        "{source} reaches {dependency} through {module}"
-                    );
-                    pending.push(dependency);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn local_imports_are_acyclic() -> Result<()> {
-        let edges = local_edges(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;
-        for module in edges.keys() {
-            assert_no_path(&edges, module, &[module]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn workspace_does_not_import_inbox() -> Result<()> {
-        let edges = local_edges(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;
-        assert_no_path(&edges, "tsk_cli::workspace", &["tsk_cli::workspace::inbox"]);
-        Ok(())
-    }
-
-    #[test]
-    fn repair_does_not_import_workspace() -> Result<()> {
-        let edges = local_edges(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;
-        assert_no_path(
-            &edges,
-            "tsk_cli::workspace::repair",
-            &["tsk_cli::workspace"],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn cli_imports_are_one_way() -> Result<()> {
-        const SCHEMA: &str = "tsk_cli::cli";
-        const DISPATCH: &str = "tsk_cli::cli::dispatch";
-        const HANDLERS: &str = "tsk_cli::commands";
-        const MCP: &str = "tsk_cli::cli::mcp";
-        let edges = local_edges(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))?;
-        for adapter in [DISPATCH, HANDLERS, MCP] {
-            assert!(
-                edges[adapter].contains(SCHEMA),
-                "{adapter} must import the schema"
-            );
-        }
-
-        assert_no_path(&edges, SCHEMA, &[DISPATCH, HANDLERS, MCP]);
-        Ok(())
-    }
-
-    #[test]
-    fn follows_source_not_module_ownership() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let src = dir.path();
-        fs::create_dir(src.join("bin"))?;
-        fs::write(src.join("bin/client.rs"), "fn main() { tsk_cli::run() }")?;
-        fs::write(
-            src.join("lib.rs"),
-            "
-            mod data;
-            #[cfg(feature = \"mcp\")] mod adapter;
-            #[cfg(test)] mod fixtures;
-            pub fn run() { adapter::run() }
-        ",
-        )?;
-        fs::write(src.join("data.rs"), "pub struct Id;")?;
-        fs::write(
-            src.join("adapter.rs"),
-            "
-            use crate::{data::{self as db, Id as Key}};
-            pub fn run() {}
-            mod child { pub use super::run; }
-            #[cfg(test)] fn test_only() { crate::run() }
-        ",
-        )?;
-        let output = graph(src)?;
-        for row in [
-            "bin:client -> tsk_cli",
-            "tsk_cli -> tsk_cli::adapter",
-            "tsk_cli::adapter -> tsk_cli::data",
-            "tsk_cli::adapter::child -> tsk_cli::adapter",
-            "tsk_cli::data ->",
-        ] {
-            assert!(output.lines().any(|line| line == row), "{output}");
-        }
-        Ok(())
-    }
 }

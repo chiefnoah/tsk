@@ -102,6 +102,62 @@ fn setup_two_clones() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (dir, alice, bob)
 }
 
+fn write_executable(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, body).unwrap();
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+fn run_with_fake_fzf(
+    dir: &Path,
+    fzf_body: &str,
+    args: &[&str],
+) -> (i32, String, String, std::io::Result<String>) {
+    let fake_bin = tempfile::tempdir().unwrap();
+    let capture = fake_bin.path().join("fzf-input");
+    write_executable(&fake_bin.path().join("fzf"), fzf_body);
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&old_path)),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(Command::new(tsk_bin())
+        .current_dir(dir)
+        .env("PATH", path)
+        .env("FZF_CAPTURE", &capture)
+        .env("TSK_TEST_ALLOW_FZF", "1")
+        .args(args));
+    (code, stdout, stderr, std::fs::read_to_string(capture))
+}
+
+fn run_with_stdin(dir: &Path, args: &[&str], stdin: &[u8]) -> (i32, String, String) {
+    use std::io::Write as _;
+
+    let mut child = Command::new(tsk_bin())
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tsk");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin should be piped")
+        .write_all(stdin)
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait for tsk");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
 #[test]
 fn cli_works_inside_linked_git_worktree() {
     let dir = tempfile::tempdir().unwrap();
@@ -897,8 +953,6 @@ fn drop_can_record_current_head_commit() {
 
 #[test]
 fn reopen_without_id_uses_fzf_search_with_body_option() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
     tsk_ok(
@@ -917,30 +971,11 @@ fn reopen_without_id_uses_fzf_search_with_body_option() {
     );
     tsk_ok(dir.path(), &["assign", "review", "-T", "tsk-3", "-R", ""]);
 
-    let fake_bin = tempfile::tempdir().unwrap();
-    let capture = fake_bin.path().join("fzf-input");
-    let fzf = fake_bin.path().join("fzf");
-    std::fs::write(
-        &fzf,
+    let (code, stdout, stderr, input) = run_with_fake_fzf(
+        dir.path(),
         "#!/bin/sh\ntr '\\000' '\\n' > \"$FZF_CAPTURE\"\ngrep '^tsk-2\t' \"$FZF_CAPTURE\" | head -n 1 | tr '\\n' '\\000'\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&fzf).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&fzf, perms).unwrap();
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dir.path())
-        .env("PATH", path)
-        .env("FZF_CAPTURE", &capture)
-        .env("TSK_TEST_ALLOW_FZF", "1")
-        .args(["reopen", "-b"]);
-    let (code, stdout, stderr) = run(&mut cmd);
+        &["reopen", "-b"],
+    );
     assert_eq!(
         code, 0,
         "reopen should succeed: stdout={stdout} stderr={stderr}"
@@ -949,7 +984,7 @@ fn reopen_without_id_uses_fzf_search_with_body_option() {
         stdout.contains("Reopened tsk-2"),
         "reopen should print reopened id: {stdout}"
     );
-    let input = std::fs::read_to_string(capture).unwrap();
+    let input = input.unwrap();
     assert!(
         input.contains("body needle for reopen"),
         "reopen -b should include task body in fzf input: {input}"
@@ -990,37 +1025,16 @@ fn edit_without_id_uses_top_task() {
 
 #[test]
 fn task_id_f_flag_fuzzy_finds_by_title_without_body() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
     tsk_ok(dir.path(), &["push", "top task\n\nbody needle"]);
     tsk_ok(dir.path(), &["append", "selected task\n\nselected body"]);
 
-    let fake_bin = tempfile::tempdir().unwrap();
-    let capture = fake_bin.path().join("fzf-input");
-    let fzf = fake_bin.path().join("fzf");
-    std::fs::write(
-        &fzf,
+    let (code, stdout, stderr, input) = run_with_fake_fzf(
+        dir.path(),
         "#!/bin/sh\ntr '\\000' '\\n' > \"$FZF_CAPTURE\"\ngrep '^tsk-2\t' \"$FZF_CAPTURE\" | head -n 1 | tr '\\n' '\\000'\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&fzf).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&fzf, perms).unwrap();
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dir.path())
-        .env("PATH", path)
-        .env("FZF_CAPTURE", &capture)
-        .env("TSK_TEST_ALLOW_FZF", "1")
-        .args(["show", "-f", "-R"]);
-    let (code, stdout, stderr) = run(&mut cmd);
+        &["show", "-f", "-R"],
+    );
     assert_eq!(
         code, 0,
         "show -f should succeed: stdout={stdout} stderr={stderr}"
@@ -1030,7 +1044,7 @@ fn task_id_f_flag_fuzzy_finds_by_title_without_body() {
         "selected task should be shown: {stdout}"
     );
 
-    let input = std::fs::read_to_string(capture).unwrap();
+    let input = input.unwrap();
     assert!(
         input.contains("tsk-1\ttop task") && input.contains("tsk-2\tselected task"),
         "fuzzy picker should include task titles: {input}"
@@ -1043,43 +1057,22 @@ fn task_id_f_flag_fuzzy_finds_by_title_without_body() {
 
 #[test]
 fn task_id_capital_f_flag_fuzzy_finds_with_body() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
     tsk_ok(dir.path(), &["push", "top task\n\nold body"]);
     tsk_ok(dir.path(), &["append", "selected task\n\nbody needle"]);
 
-    let fake_bin = tempfile::tempdir().unwrap();
-    let capture = fake_bin.path().join("fzf-input");
-    let fzf = fake_bin.path().join("fzf");
-    std::fs::write(
-        &fzf,
+    let (code, stdout, stderr, input) = run_with_fake_fzf(
+        dir.path(),
         "#!/bin/sh\ntr '\\000' '\\n' > \"$FZF_CAPTURE\"\ngrep 'body needle' \"$FZF_CAPTURE\" | head -n 1 | tr '\\n' '\\000'\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&fzf).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&fzf, perms).unwrap();
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dir.path())
-        .env("PATH", path)
-        .env("FZF_CAPTURE", &capture)
-        .env("TSK_TEST_ALLOW_FZF", "1")
-        .args(["edit", "-F", "-b", "new body"]);
-    let (code, stdout, stderr) = run(&mut cmd);
+        &["edit", "-F", "-b", "new body"],
+    );
     assert_eq!(
         code, 0,
         "edit -F should succeed: stdout={stdout} stderr={stderr}"
     );
 
-    let input = std::fs::read_to_string(capture).unwrap();
+    let input = input.unwrap();
     assert!(
         input.contains("body needle"),
         "-F picker input should include bodies: {input}"
@@ -1250,43 +1243,22 @@ fn queue_mutations_require_active_queue_membership() {
 
 #[test]
 fn prioritize_without_id_fuzzy_finds_active_queue() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
     tsk_ok(dir.path(), &["push", "top task"]);
     tsk_ok(dir.path(), &["append", "selected task"]);
 
-    let fake_bin = tempfile::tempdir().unwrap();
-    let capture = fake_bin.path().join("fzf-input");
-    let fzf = fake_bin.path().join("fzf");
-    std::fs::write(
-        &fzf,
+    let (code, stdout, stderr, input) = run_with_fake_fzf(
+        dir.path(),
         "#!/bin/sh\ntr '\\000' '\\n' > \"$FZF_CAPTURE\"\ngrep '^tsk-2\t' \"$FZF_CAPTURE\" | head -n 1 | tr '\\n' '\\000'\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&fzf).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&fzf, perms).unwrap();
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dir.path())
-        .env("PATH", path)
-        .env("FZF_CAPTURE", &capture)
-        .env("TSK_TEST_ALLOW_FZF", "1")
-        .args(["prioritize"]);
-    let (code, stdout, stderr) = run(&mut cmd);
+        &["prioritize"],
+    );
     assert_eq!(
         code, 0,
         "prioritize should succeed: stdout={stdout} stderr={stderr}"
     );
 
-    let input = std::fs::read_to_string(capture).unwrap();
+    let input = input.unwrap();
     assert!(
         input.contains("tsk-1\ttop task") && input.contains("tsk-2\tselected task"),
         "prioritize picker should include active queue tasks: {input}"
@@ -1340,8 +1312,6 @@ fn queue_set_can_pull_changes_pull_permission() {
 
 #[test]
 fn pull_without_id_fuzzy_finds_source_queue() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
     tsk_ok(dir.path(), &["queue", "create", "private", "-p"]);
@@ -1350,30 +1320,11 @@ fn pull_without_id_fuzzy_finds_source_queue() {
     tsk_ok(dir.path(), &["append", "private selected"]);
     tsk_ok(dir.path(), &["queue", "switch", "tsk"]);
 
-    let fake_bin = tempfile::tempdir().unwrap();
-    let capture = fake_bin.path().join("fzf-input");
-    let fzf = fake_bin.path().join("fzf");
-    std::fs::write(
-        &fzf,
+    let (code, stdout, stderr, input) = run_with_fake_fzf(
+        dir.path(),
         "#!/bin/sh\ntr '\\000' '\\n' > \"$FZF_CAPTURE\"\ngrep '^tsk-2\t' \"$FZF_CAPTURE\" | head -n 1 | tr '\\n' '\\000'\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&fzf).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&fzf, perms).unwrap();
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dir.path())
-        .env("PATH", path)
-        .env("FZF_CAPTURE", &capture)
-        .env("TSK_TEST_ALLOW_FZF", "1")
-        .args(["pull", "private"]);
-    let (code, stdout, stderr) = run(&mut cmd);
+        &["pull", "private"],
+    );
     assert_eq!(
         code, 0,
         "pull should succeed: stdout={stdout} stderr={stderr}"
@@ -1383,7 +1334,7 @@ fn pull_without_id_fuzzy_finds_source_queue() {
         "pull should report selected task: {stdout}"
     );
 
-    let input = std::fs::read_to_string(capture).unwrap();
+    let input = input.unwrap();
     assert!(
         input.contains("tsk-1\tprivate top") && input.contains("tsk-2\tprivate selected"),
         "pull picker should include source queue tasks: {input}"
@@ -1502,29 +1453,22 @@ fn show_latest_commit_prints_task_ref_tip_only() {
 
 #[test]
 fn edit_reports_new_blocking_tasks_on_stderr() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
     tsk_ok(dir.path(), &["push", "parent"]);
 
     let editor_dir = tempfile::tempdir().unwrap();
     let editor = editor_dir.path().join("editor");
-    std::fs::write(
+    write_executable(
         &editor,
         "#!/bin/sh\ncat > \"$1\" <<'EOF'\nparent\n\nneeds [> prereq from editor <]\nEOF\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&editor).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&editor, perms).unwrap();
+    );
 
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dir.path())
+    let (code, stdout, stderr) = run(Command::new(tsk_bin())
+        .current_dir(dir.path())
         .env("EDITOR", &editor)
         .env_remove("VISUAL")
-        .args(["edit", "-T", "tsk-1"]);
-    let (code, stdout, stderr) = run(&mut cmd);
+        .args(["edit", "-T", "tsk-1"]));
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
     assert!(
         stderr.contains("Created blocking task [[tsk-2]]\tprereq from editor"),
@@ -1545,37 +1489,16 @@ fn edit_reports_new_blocking_tasks_on_stderr() {
 
 #[test]
 fn assign_without_target_uses_fzf_queue_picker() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
     tsk_ok(dir.path(), &["queue", "create", "review"]);
     tsk_ok(dir.path(), &["push", "assign me"]);
 
-    let fake_bin = tempfile::tempdir().unwrap();
-    let capture = fake_bin.path().join("fzf-input");
-    let fzf = fake_bin.path().join("fzf");
-    std::fs::write(
-        &fzf,
+    let (code, stdout, stderr, input) = run_with_fake_fzf(
+        dir.path(),
         "#!/bin/sh\ntr '\\000' '\\n' > \"$FZF_CAPTURE\"\nprintf 'review\\n'\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&fzf).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&fzf, perms).unwrap();
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dir.path())
-        .env("PATH", path)
-        .env("FZF_CAPTURE", &capture)
-        .env("TSK_TEST_ALLOW_FZF", "1")
-        .args(["assign", "-T", "tsk-1", "-R", ""]);
-    let (code, stdout, stderr) = run(&mut cmd);
+        &["assign", "-T", "tsk-1", "-R", ""],
+    );
     assert_eq!(
         code, 0,
         "assign should succeed: stdout={stdout} stderr={stderr}"
@@ -1585,7 +1508,7 @@ fn assign_without_target_uses_fzf_queue_picker() {
         "assign should print picked queue: {stdout}"
     );
 
-    let input = std::fs::read_to_string(capture).unwrap();
+    let input = input.unwrap();
     assert!(
         input.lines().any(|line| line == "review"),
         "assign picker should include review queue: {input}"
@@ -1889,29 +1812,15 @@ fn edit_body_flag_replaces_body_without_editor() {
 
 #[test]
 fn edit_body_flag_can_read_stdin_and_expand_dependencies() {
-    use std::io::Write as _;
-
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
     tsk_ok(dir.path(), &["push", "parent"]);
 
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dir.path())
-        .args(["edit", "-T", "tsk-1", "-b", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn tsk edit");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin should be piped")
-        .write_all(b"needs [> prereq from stdin <]\n")
-        .expect("write stdin");
-    let output = child.wait_with_output().expect("wait for tsk edit");
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (code, stdout, stderr) = run_with_stdin(
+        dir.path(),
+        &["edit", "-T", "tsk-1", "-b", "-"],
+        b"needs [> prereq from stdin <]\n",
+    );
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
     assert!(
         stderr.contains("Created blocking task [[tsk-2]]\tprereq from stdin"),
@@ -1980,8 +1889,6 @@ fn divergent_task_edits_merge_on_pull() {
 
 #[test]
 fn body_conflict_on_pull_opens_editor_and_commits_result() {
-    use std::os::unix::fs::PermissionsExt;
-
     let (_dir, alice, bob) = setup_two_clones();
 
     tsk_ok(&alice, &["push", "link target"]);
@@ -1995,21 +1902,16 @@ fn body_conflict_on_pull_opens_editor_and_commits_result() {
 
     let editor_dir = tempfile::tempdir().unwrap();
     let editor = editor_dir.path().join("resolve-conflict");
-    std::fs::write(
+    write_executable(
         &editor,
         "#!/bin/sh\nfor arg do path=$arg; done\nprintf 'resolved title\\n\\nresolved body links [[tsk-1]]\\n' > \"$path\"\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&editor).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&editor, perms).unwrap();
+    );
 
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(&bob)
+    let (code, stdout, stderr) = run(Command::new(tsk_bin())
+        .current_dir(&bob)
         .env("EDITOR", "false")
         .env("VISUAL", format!("{} --wait", editor.display()))
-        .arg("git-pull");
-    let (code, stdout, stderr) = run(&mut cmd);
+        .arg("git-pull"));
     assert_eq!(
         code, 0,
         "git-pull should succeed: stdout={stdout} stderr={stderr}"
@@ -2181,30 +2083,18 @@ fn namespace_collision_rewrites_local_internal_links() {
 
 #[test]
 fn push_and_append_dash_read_title_and_body_from_stdin() {
-    use std::io::Write as _;
-
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
 
     // `tsk push -` reads the whole task text from stdin and parses it the
     // same way `tsk edit` parses its editor buffer: first line is the
     // title, the remainder (after a separating blank line) is the body.
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dir.path())
-        .args(["push", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn tsk push -");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin piped")
-        .write_all(b"Stdin title\n\nstdin body line one\nstdin body line two\n")
-        .expect("write stdin");
-    let output = child.wait_with_output().expect("wait for tsk push");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "tsk push - failed: {stderr}");
+    let (code, _stdout, stderr) = run_with_stdin(
+        dir.path(),
+        &["push", "-"],
+        b"Stdin title\n\nstdin body line one\nstdin body line two\n",
+    );
+    assert_eq!(code, 0, "tsk push - failed: {stderr}");
 
     let show = tsk_ok(dir.path(), &["show", "-T", "tsk-1", "-R"]);
     assert!(
@@ -2213,26 +2103,12 @@ fn push_and_append_dash_read_title_and_body_from_stdin() {
     );
 
     // `tsk append -` works the same way and lands at the bottom.
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dir.path())
-        .args(["append", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn tsk append -");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin piped")
-        .write_all(b"Appended title\n\nappended body\n")
-        .expect("write stdin");
-    let output = child.wait_with_output().expect("wait for tsk append");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "tsk append - failed: {stderr}"
+    let (code, _stdout, stderr) = run_with_stdin(
+        dir.path(),
+        &["append", "-"],
+        b"Appended title\n\nappended body\n",
     );
+    assert_eq!(code, 0, "tsk append - failed: {stderr}");
 
     let list = tsk_ok(dir.path(), &["list"]);
     assert!(
@@ -2294,8 +2170,6 @@ fn import_binds_after_all_histories() {
 
 #[test]
 fn show_raw_piped_into_push_imports_task_unchanged() {
-    use std::io::Write as _;
-
     // The headline use case: print a task with `tsk show -R` in one repo
     // and import it into another by piping the raw text into `tsk push -`.
     let src = tempfile::tempdir().unwrap();
@@ -2306,20 +2180,8 @@ fn show_raw_piped_into_push_imports_task_unchanged() {
     let dst = tempfile::tempdir().unwrap();
     init_repo_with_commit(dst.path());
 
-    let mut cmd = Command::new(tsk_bin());
-    cmd.current_dir(dst.path())
-        .args(["push", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn tsk push -");
-    {
-        let stdin = child.stdin.as_mut().expect("stdin piped");
-        stdin.write_all(raw.as_bytes()).expect("write stdin");
-    }
-    let output = child.wait_with_output().expect("wait for tsk push");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "import failed: {stderr}");
+    let (code, _stdout, stderr) = run_with_stdin(dst.path(), &["push", "-"], raw.as_bytes());
+    assert_eq!(code, 0, "import failed: {stderr}");
 
     // The imported text matches the source byte-for-byte, and the stable
     // id is content-addressed so both repos address the same task.

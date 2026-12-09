@@ -2,7 +2,7 @@ use lsp_server::Message;
 use serde_json::{Value, json};
 use std::io::{Cursor, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use url::Url;
 
 fn task(dir: &Path, args: &[&str]) {
@@ -26,12 +26,12 @@ fn notification(method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0", "method":method, "params":params})
 }
 
-fn transcript(cwd: &Path, pinned: Option<&Path>, messages: Vec<Value>) -> Vec<Value> {
+fn spawn_lsp(cwd: &Path, pinned: Option<&Path>) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tsk"));
     if let Some(path) = pinned {
         command.arg("-C").arg(path);
     }
-    let mut child = command
+    command
         .current_dir(cwd)
         .arg("lsp")
         .env_remove("TSK_ROOT")
@@ -39,25 +39,33 @@ fn transcript(cwd: &Path, pinned: Option<&Path>, messages: Vec<Value>) -> Vec<Va
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
+        .unwrap()
+}
+
+fn write_lsp_messages(mut input: impl Write, messages: Vec<Value>) {
     for message in messages {
         let body = message.to_string();
         write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
     }
-    drop(input);
+}
+
+fn read_lsp_replies(stdout: Vec<u8>) -> Vec<Value> {
+    let mut stream = Cursor::new(stdout);
+    std::iter::from_fn(|| Message::read(&mut stream).unwrap())
+        .map(|message| serde_json::to_value(message).unwrap())
+        .collect()
+}
+
+fn transcript(cwd: &Path, pinned: Option<&Path>, messages: Vec<Value>) -> Vec<Value> {
+    let mut child = spawn_lsp(cwd, pinned);
+    write_lsp_messages(child.stdin.take().unwrap(), messages);
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut stream = Cursor::new(output.stdout);
-    let mut replies = Vec::new();
-    while let Some(message) = Message::read(&mut stream).unwrap() {
-        replies.push(serde_json::to_value(message).unwrap());
-    }
-    replies
+    read_lsp_replies(output.stdout)
 }
 
 fn exchange(cwd: &Path, pinned: Option<&Path>, messages: Vec<Value>) -> Vec<Value> {

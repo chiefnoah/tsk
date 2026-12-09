@@ -65,39 +65,46 @@ fn invalid_input_skips_bootstrap() {
     }
 }
 
-#[test]
-fn selector_name_contract() {
+fn invalid_selector_reason(kind: &str, invalid: &str) -> String {
+    if invalid.is_empty() {
+        format!("{kind} name cannot be empty")
+    } else {
+        format!("{kind} '{invalid}' must contain only alphanumerics, '-', or '_'")
+    }
+}
+
+fn check_selector_contract(dir: &Path, selector: &str, kind: &str) {
     const SELECTED: &str = "équipe-東京_2";
     const ERROR_EXIT: i32 = 2;
+    let run = |args: &[&str]| command(dir).args(args).output().unwrap();
+    assert_eq!(
+        success(run(&[selector, "switch", SELECTED])),
+        format!("Switched to {selector} '{SELECTED}'\n")
+    );
+
+    // A decomposed accent is not a Unicode alphanumeric character.
+    for invalid in ["", "bad/name", "e\u{301}"] {
+        let reason = invalid_selector_reason(kind, invalid);
+        let out = run(&[selector, "switch", invalid]);
+        assert_eq!(out.status.code(), Some(ERROR_EXIT));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            format!("General parsing error: {reason}\n").as_bytes()
+        );
+        assert_eq!(
+            success(run(&[selector, "current"])),
+            format!("{SELECTED}\n")
+        );
+    }
+}
+
+#[test]
+fn selector_name_contract() {
     let dir = tempfile::tempdir().unwrap();
     repo(dir.path());
-    let run = |args: &[&str]| command(dir.path()).args(args).output().unwrap();
-
     for (selector, kind) in [("namespace", "Namespace"), ("queue", "Queue")] {
-        assert_eq!(
-            success(run(&[selector, "switch", SELECTED])),
-            format!("Switched to {selector} '{SELECTED}'\n")
-        );
-
-        // A decomposed accent is not a Unicode alphanumeric character.
-        for invalid in ["", "bad/name", "e\u{301}"] {
-            let reason = if invalid.is_empty() {
-                format!("{kind} name cannot be empty")
-            } else {
-                format!("{kind} '{invalid}' must contain only alphanumerics, '-', or '_'")
-            };
-            let out = run(&[selector, "switch", invalid]);
-            assert_eq!(out.status.code(), Some(ERROR_EXIT));
-            assert!(out.stdout.is_empty());
-            assert_eq!(
-                out.stderr,
-                format!("General parsing error: {reason}\n").as_bytes()
-            );
-            assert_eq!(
-                success(run(&[selector, "current"])),
-                format!("{SELECTED}\n")
-            );
-        }
+        check_selector_contract(dir.path(), selector, kind);
     }
 }
 
@@ -155,9 +162,27 @@ fn follow_keeps_workspace() {
 }
 
 #[cfg(feature = "mcp")]
+fn write_mcp_init(mut stdin: std::process::ChildStdin) -> std::process::ChildStdin {
+    use std::io::Write;
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"test","version":"1"}}}}}}"#
+    )
+    .unwrap();
+    stdin
+}
+
+#[cfg(feature = "mcp")]
+fn read_line_from(stdout: std::process::ChildStdout) -> String {
+    use std::io::{BufRead, BufReader};
+    let mut response = String::new();
+    BufReader::new(stdout).read_line(&mut response).unwrap();
+    response
+}
+
+#[cfg(feature = "mcp")]
 #[test]
 fn mcp_starts_outside_repository() {
-    use std::io::Write;
     use std::process::Stdio;
 
     let dir = tempfile::tempdir().unwrap();
@@ -168,17 +193,9 @@ fn mcp_starts_outside_repository() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    writeln!(
-        stdin,
-        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"test","version":"1"}}}}}}"#
-    )
-    .unwrap();
+    let stdin = write_mcp_init(child.stdin.take().unwrap());
     // A successful handshake proves that MCP does not open a workspace at startup.
-    use std::io::{BufRead, BufReader};
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut response = String::new();
-    stdout.read_line(&mut response).unwrap();
+    let response = read_line_from(child.stdout.take().unwrap());
     assert!(response.contains("\"result\""), "{response}");
     assert!(!dir.path().join(".git").exists());
     drop(stdin);
