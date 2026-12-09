@@ -57,24 +57,27 @@ pub struct ExportOpts {
     pub bind: Option<(String, u32)>,
 }
 
+fn collect_chain(repo: &Repository, tip: Oid) -> Result<Vec<Oid>> {
+    let root = repo.find_commit(tip)?;
+    let mut chain: Vec<Oid> = std::iter::successors(Some(root), |c| c.parent(0).ok())
+        .map(|c| c.id())
+        .collect();
+    chain.reverse();
+    Ok(chain)
+}
+
 pub fn export_task(repo: &Repository, stable: &StableId, opts: &ExportOpts) -> Result<String> {
     let r = repo.find_reference(&stable.refname())?;
     let tip = r
         .target()
         .ok_or_else(|| Error::Parse("task ref empty".into()))?;
     // Collect root → tip.
-    let mut chain: Vec<Oid> = Vec::new();
-    let mut cur = Some(repo.find_commit(tip)?);
-    while let Some(c) = cur {
-        chain.push(c.id());
-        cur = c.parent(0).ok();
-    }
-    chain.reverse();
+    let chain = collect_chain(repo, tip)?;
     let mut out = String::new();
     for (idx, oid) in chain.iter().enumerate() {
         let commit = repo.find_commit(*oid)?;
         let parent = commit.parent(0).ok().map(|p| p.id());
-        let bind = if idx == 0 { opts.bind.as_ref() } else { None };
+        let bind = (idx == 0).then_some(opts.bind.as_ref()).flatten();
         write_entry(&mut out, repo, &commit, parent, stable, bind)?;
     }
     Ok(out)
@@ -188,10 +191,19 @@ struct Entry {
     files: BTreeMap<String, Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommitCount(pub usize);
+
+impl std::fmt::Display for CommitCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 #[derive(Debug)]
 pub struct ImportResult {
     pub stable: StableId,
-    pub commits_imported: usize,
+    pub commits_imported: CommitCount,
     /// Hint from the sender: namespace + human id under which they had this
     /// task bound. Currently unused by the workspace layer (recipient decides
     /// binding) but parsed and exposed so future commands can honor it.
@@ -214,14 +226,7 @@ fn import_task(repo: &Repository, mbox: &str) -> Result<ImportResult> {
         .ok_or_else(|| Error::Parse("no patch entries found".into()))
 }
 
-/// Import every task in an mbox stream. Entries are grouped by their
-/// `X-Tsk-Stable-Id` header (consecutive entries with the same stable id
-/// belong to the same task's chain) and each group is imported in order.
-pub fn import_mbox(repo: &Repository, mbox: &str) -> Result<Vec<ImportResult>> {
-    let entries = parse_mbox(mbox)?;
-    if entries.is_empty() {
-        return Err(Error::Parse("no patch entries found".into()));
-    }
+fn group_entries(entries: Vec<Entry>) -> Vec<Vec<Entry>> {
     // Group consecutive entries by stable id.
     let mut groups: Vec<Vec<Entry>> = Vec::new();
     for e in entries {
@@ -230,11 +235,78 @@ pub fn import_mbox(repo: &Repository, mbox: &str) -> Result<Vec<ImportResult>> {
             _ => groups.push(vec![e]),
         }
     }
-    let mut out = Vec::with_capacity(groups.len());
-    for group in groups {
-        out.push(import_one_chain(repo, &group)?);
+    groups
+}
+
+/// Import every task in an mbox stream. Entries are grouped by their
+/// `X-Tsk-Stable-Id` header (consecutive entries with the same stable id
+/// belong to the same task's chain) and each group is imported in order.
+pub fn import_mbox(repo: &Repository, mbox: &str) -> Result<Vec<ImportResult>> {
+    let entries = parse_mbox(mbox)?;
+    if entries.is_empty() {
+        return Err(Error::Parse("no patch entries found".into()));
     }
-    Ok(out)
+    group_entries(entries)
+        .into_iter()
+        .map(|group| import_one_chain(repo, &group))
+        .collect()
+}
+
+fn check_root_stable(idx: usize, stable_hex: &str, content_oid: Oid) -> Result<()> {
+    if idx == 0 && content_oid.to_string() != stable_hex {
+        return Err(Error::Parse(format!(
+            "stable id verification failed: expected {stable_hex}, content sha is {content_oid}"
+        )));
+    }
+    Ok(())
+}
+
+fn insert_entry_files(
+    repo: &Repository,
+    tb: &mut git2::TreeBuilder<'_>,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    for (name, bytes) in files {
+        if name == CONTENT_FILE || name == TITLE_FILE {
+            continue;
+        }
+        let oid = repo.blob(bytes)?;
+        tb.insert(name.as_str(), oid, 0o100644)?;
+    }
+    Ok(())
+}
+
+fn build_entry_tree(repo: &Repository, stable_hex: &str, idx: usize, e: &Entry) -> Result<Oid> {
+    let content = e
+        .files
+        .get(CONTENT_FILE)
+        .ok_or_else(|| Error::Parse("entry missing 'content' file".into()))?;
+    // Validate content without a title cache; preserve property bytes below.
+    std::str::from_utf8(content).map_err(|err| Error::Parse(err.to_string()))?;
+    let content_oid = repo.blob(content)?;
+    check_root_stable(idx, stable_hex, content_oid)?;
+    let mut tb = repo.treebuilder(None)?;
+    tb.insert(CONTENT_FILE, content_oid, 0o100644)?;
+    insert_entry_files(repo, &mut tb, &e.files)?;
+    Ok(tb.write()?)
+}
+
+fn commit_entry(repo: &Repository, e: &Entry, tree_oid: Oid, prev: Option<Oid>) -> Result<Oid> {
+    // Author = original sender (from the From: / Date: headers).
+    // Committer = local user — same shape as `git rebase`, so the
+    // history records who applied the import while preserving authorship.
+    let author = Signature::new(&e.author_name, &e.author_email, &e.when)?;
+    let committer = crate::ref_store::signature(repo);
+    let parent = prev.map(|o| repo.find_commit(o)).transpose()?;
+    let parent_refs: Vec<&git2::Commit> = parent.iter().collect();
+    Ok(repo.commit(
+        None,
+        &author,
+        &committer,
+        &e.message,
+        &repo.find_tree(tree_oid)?,
+        &parent_refs,
+    )?)
 }
 
 fn import_one_chain(repo: &Repository, entries: &[Entry]) -> Result<ImportResult> {
@@ -248,86 +320,45 @@ fn import_one_chain(repo: &Repository, entries: &[Entry]) -> Result<ImportResult
                 stable_hex, e.stable
             )));
         }
-        // Build the tree from the file map.
-        let mut tb = repo.treebuilder(None)?;
-        let content = e
-            .files
-            .get(CONTENT_FILE)
-            .ok_or_else(|| Error::Parse("entry missing 'content' file".into()))?;
-        let content_oid = repo.blob(content)?;
-        if idx == 0 {
-            // Verify stable id == sha of root content blob.
-            if content_oid.to_string() != stable_hex {
-                return Err(Error::Parse(format!(
-                    "stable id verification failed: expected {stable_hex}, content sha is {content_oid}"
-                )));
-            }
-        }
-        tb.insert(CONTENT_FILE, content_oid, 0o100644)?;
-        // Validate content without a title cache; preserve property bytes below.
-        std::str::from_utf8(content).map_err(|e| Error::Parse(e.to_string()))?;
-        for (name, bytes) in &e.files {
-            if name == CONTENT_FILE || name == TITLE_FILE {
-                continue;
-            }
-            let oid = repo.blob(bytes)?;
-            tb.insert(name.as_str(), oid, 0o100644)?;
-        }
-        let tree_oid = tb.write()?;
-        // Author = original sender (from the From: / Date: headers).
-        // Committer = local user — same shape as `git rebase`, so the
-        // history records who applied the import while preserving authorship.
-        let author = Signature::new(&e.author_name, &e.author_email, &e.when)?;
-        let committer = crate::ref_store::signature(repo);
-        let parents: Vec<git2::Commit> = prev
-            .into_iter()
-            .map(|o| repo.find_commit(o).unwrap())
-            .collect();
-        let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
-        let commit_oid = repo.commit(
-            None,
-            &author,
-            &committer,
-            &e.message,
-            &repo.find_tree(tree_oid)?,
-            &parent_refs,
-        )?;
-        prev = Some(commit_oid);
+        let tree_oid = build_entry_tree(repo, &stable_hex, idx, e)?;
+        prev = Some(commit_entry(repo, e, tree_oid, prev)?);
     }
     let stable = StableId(stable_hex);
     repo.reference(&stable.refname(), prev.unwrap(), true, "import")?;
     Ok(ImportResult {
         stable,
-        commits_imported: entries.len(),
+        commits_imported: CommitCount(entries.len()),
         ns_bind,
     })
 }
 
-fn parse_mbox(s: &str) -> Result<Vec<Entry>> {
-    let mut entries = Vec::new();
+fn mbox_boundaries(s: &str) -> Vec<usize> {
     // Split on lines starting with "From " (the mbox separator). The "From "
     // line is part of the entry it introduces.
-    let mut starts: Vec<usize> = Vec::new();
     let bytes = s.as_bytes();
-    if bytes.starts_with(b"From ") {
-        starts.push(0);
-    }
-    let mut i = 0;
-    while i + 5 < bytes.len() {
-        if bytes[i] == b'\n' && &bytes[i + 1..i + 6] == b"From " {
-            starts.push(i + 1);
-        }
-        i += 1;
-    }
+    let mut starts: Vec<usize> = bytes
+        .starts_with(b"From ")
+        .then_some(0)
+        .into_iter()
+        .chain(
+            bytes
+                .windows(6)
+                .enumerate()
+                .filter(|(_, w)| w[0] == b'\n' && &w[1..6] == b"From ")
+                .map(|(i, _)| i + 1),
+        )
+        .collect();
     starts.push(bytes.len());
-    for win in starts.windows(2) {
-        let chunk = &s[win[0]..win[1]];
-        if chunk.trim().is_empty() {
-            continue;
-        }
-        entries.push(parse_entry(chunk)?);
-    }
-    Ok(entries)
+    starts
+}
+
+fn parse_mbox(s: &str) -> Result<Vec<Entry>> {
+    mbox_boundaries(s)
+        .windows(2)
+        .map(|win| &s[win[0]..win[1]])
+        .filter(|chunk| !chunk.trim().is_empty())
+        .map(parse_entry)
+        .collect()
 }
 
 /// Consume one `\n`-terminated line; trailing `\r` is stripped.
@@ -343,111 +374,153 @@ fn pop_line<'a>(rest: &mut &'a [u8], eof_msg: &str) -> Result<&'a str> {
     Ok(line)
 }
 
-fn parse_entry(chunk: &str) -> Result<Entry> {
-    let mut lines = chunk.split_inclusive('\n');
-    // First line: "From <oid> Mon Sep 17 ..."
-    let _ = lines.next();
-    let mut author_name = String::new();
-    let mut author_email = String::new();
-    let mut when: Option<Time> = None;
-    let mut subject = String::new();
-    let mut stable = String::new();
-    let mut ns_bind: Option<(String, u32)> = None;
-    // Headers until blank line.
-    for line in lines.by_ref() {
-        let trimmed = line.trim_end_matches(['\n', '\r']);
-        if trimmed.is_empty() {
-            break;
+enum ParsedDate {
+    Missing,
+    Set(Time),
+}
+
+struct HeaderState {
+    author_name: String,
+    author_email: String,
+    when: ParsedDate,
+    subject: String,
+    stable: String,
+    ns_bind: Option<(String, u32)>,
+}
+
+fn parse_from_header(v: &str) -> (String, String) {
+    if let Some((n, rest)) = v.split_once(" <") {
+        (n.to_string(), rest.trim_end_matches('>').to_string())
+    } else {
+        (v.to_string(), String::new())
+    }
+}
+
+fn parse_ns_bind(val: &str) -> Option<(String, u32)> {
+    let (ns, h) = val.rsplit_once('-')?;
+    let human = h.parse::<u32>().ok()?;
+    Some((ns.to_string(), human))
+}
+
+fn apply_header(state: &mut HeaderState, line: &str) -> Result<()> {
+    let Some((key, val)) = line.split_once(": ") else {
+        return Ok(());
+    };
+    match key {
+        "From" => (state.author_name, state.author_email) = parse_from_header(val),
+        "Date" => state.when = ParsedDate::Set(parse_git_time(val)?),
+        "Subject" => state.subject = val.strip_prefix("[PATCH tsk] ").unwrap_or(val).to_string(),
+        "X-Tsk-Stable-Id" => state.stable = val.to_string(),
+        "X-Tsk-Namespace" => state.ns_bind = parse_ns_bind(val),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn split_after_blank_line(s: &str) -> (&str, &str) {
+    let mut pos = 0;
+    for line in s.split_inclusive('\n') {
+        let end = pos + line.len();
+        if line.trim_end_matches(['\n', '\r']).is_empty() {
+            return (&s[..pos], &s[end..]);
         }
-        if let Some(v) = trimmed.strip_prefix("From: ") {
-            // "Name <email>"
-            if let Some((n, rest)) = v.split_once(" <") {
-                author_name = n.to_string();
-                author_email = rest.trim_end_matches('>').to_string();
-            } else {
-                author_name = v.to_string();
-            }
-        } else if let Some(v) = trimmed.strip_prefix("Date: ") {
-            when = Some(parse_git_time(v)?);
-        } else if let Some(v) = trimmed.strip_prefix("Subject: ") {
-            subject = v.strip_prefix("[PATCH tsk] ").unwrap_or(v).to_string();
-        } else if let Some(v) = trimmed.strip_prefix("X-Tsk-Stable-Id: ") {
-            stable = v.to_string();
-        } else if let Some(_v) = trimmed.strip_prefix("X-Tsk-Parent: ") {
-            // Informational only; we use the previous imported commit as parent.
-        } else if let Some(v) = trimmed.strip_prefix("X-Tsk-Namespace: ")
-            && let Some((ns, h)) = v.rsplit_once('-')
-            && let Ok(human) = h.parse::<u32>()
-        {
-            ns_bind = Some((ns.to_string(), human));
+        pos = end;
+    }
+    (s, "")
+}
+
+fn parse_headers(header_text: &str) -> Result<HeaderState> {
+    let mut state = HeaderState {
+        author_name: String::new(),
+        author_email: String::new(),
+        when: ParsedDate::Missing,
+        subject: String::new(),
+        stable: String::new(),
+        ns_bind: None,
+    };
+    for line in header_text.split_inclusive('\n') {
+        apply_header(&mut state, line.trim_end_matches(['\n', '\r']))?;
+    }
+    Ok(state)
+}
+
+fn split_body_and_files(s: &str) -> Result<(&str, &str)> {
+    let mut pos = 0;
+    for line in s.split_inclusive('\n') {
+        let end = pos + line.len();
+        if line.trim_end_matches(['\n', '\r']) == TREE_DELIM {
+            return Ok((&s[..pos], &s[end..]));
         }
+        pos = end;
     }
-    if stable.is_empty() {
-        return Err(Error::Parse("missing X-Tsk-Stable-Id".into()));
-    }
-    let when = when.ok_or_else(|| Error::Parse("missing Date".into()))?;
-    // Body up to TREE_DELIM line.
-    let mut message = String::new();
-    let mut in_tree = false;
-    for line in lines.by_ref() {
-        let trimmed = line.trim_end_matches(['\n', '\r']);
-        if trimmed == TREE_DELIM {
-            in_tree = true;
-            break;
-        }
-        message.push_str(line);
-    }
-    if !in_tree {
-        return Err(Error::Parse("missing tree delimiter".into()));
-    }
-    // Restore commit message: drop the trailing blank line we emitted.
-    while message.ends_with("\n\n") {
-        message.pop();
-    }
+    Err(Error::Parse("missing tree delimiter".into()))
+}
+
+fn decode_message(body: &str, subject: String) -> String {
     // If the message is just the subject line (no body), use subject.
-    let message = if message.trim().is_empty() {
+    if body.trim().is_empty() {
         subject
     } else {
-        unmangle_from(message.trim_end_matches('\n'))
-    };
-    // Parse file blocks until END_DELIM. We need byte-level reads for the
-    // size-prefixed bodies, so switch from `lines` to slice indexing.
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let remaining = lines.collect::<String>();
-    let mut rest = remaining.as_bytes();
-    loop {
-        let line = pop_line(&mut rest, "unexpected eof in tree")?;
-        if line == END_DELIM {
-            break;
-        }
-        let name = line
-            .strip_prefix("file: ")
-            .ok_or_else(|| Error::Parse(format!("expected 'file:' got: {line:?}")))?
-            .to_string();
-        let size_line = pop_line(&mut rest, "unexpected eof reading size")?;
-        let size: usize = size_line
-            .strip_prefix("size: ")
-            .ok_or_else(|| Error::Parse(format!("expected 'size:' got: {size_line:?}")))?
-            .parse()
-            .map_err(|_| Error::Parse(format!("bad size: {size_line}")))?;
-        if rest.len() < size + 1 {
-            return Err(Error::Parse("truncated file body".into()));
-        }
-        let mangled =
-            std::str::from_utf8(&rest[..size]).map_err(|e| Error::Parse(e.to_string()))?;
-        if rest[size] != b'\n' {
-            return Err(Error::Parse("missing newline after file body".into()));
-        }
-        rest = &rest[size + 1..];
-        files.insert(name, unmangle_from(mangled).into_bytes());
+        unmangle_from(body.trim_end_matches('\n'))
     }
+}
+
+fn pop_file_size(rest: &mut &[u8]) -> Result<usize> {
+    let size_line = pop_line(rest, "unexpected eof reading size")?;
+    size_line
+        .strip_prefix("size: ")
+        .ok_or_else(|| Error::Parse(format!("expected 'size:' got: {size_line:?}")))?
+        .parse()
+        .map_err(|_| Error::Parse(format!("bad size: {size_line}")))
+}
+
+fn parse_file_block(rest: &mut &[u8]) -> Result<Option<(String, Vec<u8>)>> {
+    let line = pop_line(rest, "unexpected eof in tree")?;
+    if line == END_DELIM {
+        return Ok(None);
+    }
+    let name = line
+        .strip_prefix("file: ")
+        .ok_or_else(|| Error::Parse(format!("expected 'file:' got: {line:?}")))?
+        .to_string();
+    let size = pop_file_size(rest)?;
+    if rest.len() < size + 1 {
+        return Err(Error::Parse("truncated file body".into()));
+    }
+    let mangled = std::str::from_utf8(&rest[..size]).map_err(|e| Error::Parse(e.to_string()))?;
+    if rest[size] != b'\n' {
+        return Err(Error::Parse("missing newline after file body".into()));
+    }
+    *rest = &rest[size + 1..];
+    Ok(Some((name, unmangle_from(mangled).into_bytes())))
+}
+
+fn parse_files(text: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut rest = text.as_bytes();
+    std::iter::from_fn(|| parse_file_block(&mut rest).transpose()).collect()
+}
+
+fn parse_entry(chunk: &str) -> Result<Entry> {
+    // Skip first line: "From <oid> Mon Sep 17 ..."
+    let after_from = chunk.split_once('\n').map_or("", |(_, rest)| rest);
+    let (header_text, rest) = split_after_blank_line(after_from);
+    let headers = parse_headers(header_text)?;
+    if headers.stable.is_empty() {
+        return Err(Error::Parse("missing X-Tsk-Stable-Id".into()));
+    }
+    let ParsedDate::Set(when) = headers.when else {
+        return Err(Error::Parse("missing Date".into()));
+    };
+    let (body, files_text) = split_body_and_files(rest)?;
+    let message = decode_message(body, headers.subject);
+    let files = parse_files(files_text)?;
     Ok(Entry {
-        author_name,
-        author_email,
+        author_name: headers.author_name,
+        author_email: headers.author_email,
         when,
         message,
-        stable,
-        ns_bind,
+        stable: headers.stable,
+        ns_bind: headers.ns_bind,
         files,
     })
 }
@@ -470,8 +543,10 @@ mod test {
     fn round_trip_preserves_trees() {
         let src_dir = tempfile::tempdir().unwrap();
         let src = init_repo(src_dir.path());
-        let mut task = Task::new("Title\n\nFrom source\n>From quoted\n");
-        task.properties.insert("status".into(), vec!["open".into()]);
+        let task = Task {
+            content: "Title\n\nFrom source\n>From quoted\n".into(),
+            properties: BTreeMap::from([("status".into(), vec!["open".into()])]),
+        };
         let stable = object::create(&src, &task, "create").unwrap();
         let root = src
             .find_reference(&stable.refname())
@@ -507,7 +582,7 @@ mod test {
         let dst = init_repo(dst_dir.path());
         let result = import_mbox(&dst, &mbox).unwrap();
         assert_eq!(result[0].stable, stable);
-        assert_eq!(result[0].commits_imported, 2);
+        assert_eq!(result[0].commits_imported, CommitCount(2));
         let imported = dst
             .find_reference(&stable.refname())
             .unwrap()
@@ -570,15 +645,12 @@ mod test {
     fn import_rejects_invalid_utf8() {
         let dir = tempfile::tempdir().unwrap();
         let repo = init_repo(dir.path());
-        let stable = object::create(&repo, &Task::new("valid"), "create").unwrap();
+        let stable = object::create(&repo, &Task::new("é"), "create").unwrap();
         let mbox = export_task(&repo, &stable, &ExportOpts { bind: None }).unwrap();
-        let mut entries = parse_mbox(&mbox).unwrap();
-        let invalid = vec![0xff];
-        entries[0].stable = repo.blob(&invalid).unwrap().to_string();
-        entries[0].files.insert(CONTENT_FILE.into(), invalid);
+        let corrupted = mbox.replacen("size: 2\n", "size: 1\n", 1);
 
-        let err = import_one_chain(&repo, &entries).unwrap_err();
-        assert!(err.to_string().contains("invalid utf-8"));
+        let err = import_mbox(&repo, &corrupted).unwrap_err();
+        assert!(err.to_string().contains("utf-8"), "{err}");
     }
 
     #[test]
@@ -609,19 +681,15 @@ mod test {
         let src = init_repo(dir.path());
         let t = Task::new("v1");
         let stable = object::create(&src, &t, "create").unwrap();
-        let mut t2 = t.clone();
-        t2.content = "v2".into();
-        object::update(&src, &stable, &t2, "edit-2").unwrap();
-        let mut t3 = t2.clone();
-        t3.content = "v3".into();
-        object::update(&src, &stable, &t3, "edit-3").unwrap();
+        object::update(&src, &stable, &Task::new("v2"), "edit-2").unwrap();
+        object::update(&src, &stable, &Task::new("v3"), "edit-3").unwrap();
 
         let mbox = export_task(&src, &stable, &ExportOpts { bind: None }).unwrap();
 
         let dst_dir = tempfile::tempdir().unwrap();
         let dst = init_repo(dst_dir.path());
         let res = import_task(&dst, &mbox).unwrap();
-        assert_eq!(res.commits_imported, 3);
+        assert_eq!(res.commits_imported, CommitCount(3));
 
         let head = dst
             .find_reference(&res.stable.refname())
@@ -660,13 +728,19 @@ mod test {
     #[test]
     fn from_mangling_round_trip() {
         // Content has both a bare `From ` line and an already-quoted one.
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = init_repo(src_dir.path());
         let s = "preamble\nFrom the desk of...\n>From me\nbody\n";
-        let mangled = mangle_from(s);
-        assert_eq!(
-            mangled, "preamble\n>From the desk of...\n>>From me\nbody\n",
-            "every ^>*From  line gets one extra '>'",
+        let stable = object::create(&src, &Task::new(s), "create").unwrap();
+        let mbox = export_task(&src, &stable, &ExportOpts { bind: None }).unwrap();
+        assert!(
+            mbox.contains("\n>From the desk of...\n>>From me\n"),
+            "every ^>*From  line gets one extra '>': {mbox}"
         );
-        assert_eq!(unmangle_from(&mangled), s);
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst = init_repo(dst_dir.path());
+        let res = import_task(&dst, &mbox).unwrap();
+        assert_eq!(object::read(&dst, &res.stable).unwrap().unwrap().content, s);
     }
 
     #[test]
@@ -803,9 +877,9 @@ mod test {
         let outcomes = import_mbox(&dst, &combined).unwrap();
         assert_eq!(outcomes.len(), 2, "two chains must yield two outcomes");
         assert_eq!(outcomes[0].stable, s1);
-        assert_eq!(outcomes[0].commits_imported, 1);
+        assert_eq!(outcomes[0].commits_imported, CommitCount(1));
         assert_eq!(outcomes[1].stable, s2);
-        assert_eq!(outcomes[1].commits_imported, 2);
+        assert_eq!(outcomes[1].commits_imported, CommitCount(2));
         // Both task refs landed in the destination repo.
         assert!(dst.find_reference(&s1.refname()).is_ok());
         assert!(dst.find_reference(&s2.refname()).is_ok());

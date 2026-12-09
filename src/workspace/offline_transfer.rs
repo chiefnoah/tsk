@@ -41,7 +41,7 @@ impl Workspace {
             };
             out.push(ImportOutcome {
                 stable: res.stable,
-                commits_imported: res.commits_imported,
+                commits_imported: res.commits_imported.0,
                 bound_human,
             });
         }
