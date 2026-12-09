@@ -22,30 +22,52 @@ pub(crate) struct CleanCheckpoint<'repo> {
     _locks: Transaction<'repo>,
 }
 
+fn scan_observed(repo: &Repository) -> Result<BTreeMap<String, Oid>> {
+    let prefix = ref_store::BACKLINK_REPAIR_PREFIX;
+    let mut observed = BTreeMap::new();
+    for entry in repo.references_glob(&format!("{prefix}*"))? {
+        let (source, oid) = read_repair_entry(repo, prefix, entry?)?;
+        observed.insert(source, oid);
+    }
+    Ok(observed)
+}
+
+fn read_repair_entry(
+    repo: &Repository,
+    prefix: &str,
+    entry: git2::Reference<'_>,
+) -> Result<(String, Oid)> {
+    let name = entry.name()?;
+    let source = name.strip_prefix(prefix).unwrap_or("");
+    if !Oid::from_str(source).is_ok_and(|oid| oid.to_string() == source) {
+        return Err(Error::Parse(format!("invalid pending repair ref {name}")));
+    }
+    let oid = entry
+        .target()
+        .ok_or_else(|| Error::Parse(format!("expected direct repair ref {name}")))?;
+    // A rebuild only discharges work described by a format it understands.
+    decode(repo.find_blob(oid)?.content())?;
+    Ok((source.to_owned(), oid))
+}
+
+fn lock_observed<'repo>(
+    repo: &'repo Repository,
+    observed: &BTreeMap<String, Oid>,
+) -> Result<Transaction<'repo>> {
+    let prefix = ref_store::BACKLINK_REPAIR_PREFIX;
+    // An in-flight save can reuse the identical blob OID. Protect the scan as well as retirement.
+    let mut locks = repo.transaction()?;
+    for (source, oid) in observed {
+        lock_source(&mut locks, source)?;
+        check_tip(repo, &format!("{prefix}{source}"), Some(*oid))?;
+    }
+    Ok(locks)
+}
+
 impl<'repo> CleanCheckpoint<'repo> {
     pub(crate) fn capture(repo: &'repo Repository) -> Result<Self> {
-        let prefix = ref_store::BACKLINK_REPAIR_PREFIX;
-        let mut observed = BTreeMap::new();
-        for entry in repo.references_glob(&format!("{prefix}*"))? {
-            let entry = entry?;
-            let name = entry.name()?;
-            let source = name.strip_prefix(prefix).unwrap_or("");
-            if !Oid::from_str(source).is_ok_and(|oid| oid.to_string() == source) {
-                return Err(Error::Parse(format!("invalid pending repair ref {name}")));
-            }
-            let oid = entry
-                .target()
-                .ok_or_else(|| Error::Parse(format!("expected direct repair ref {name}")))?;
-            // A rebuild only discharges work described by a format it understands.
-            decode(repo.find_blob(oid)?.content())?;
-            observed.insert(source.to_owned(), oid);
-        }
-        // An in-flight save can reuse the identical blob OID. Protect the scan as well as retirement.
-        let mut locks = repo.transaction()?;
-        for (source, oid) in &observed {
-            lock_source(&mut locks, source)?;
-            check_tip(repo, &format!("{prefix}{source}"), Some(*oid))?;
-        }
+        let observed = scan_observed(repo)?;
+        let locks = lock_observed(repo, &observed)?;
         Ok(Self {
             observed,
             _locks: locks,
@@ -88,6 +110,102 @@ fn lock_source(tx: &mut Transaction<'_>, source: &str) -> Result<()> {
     Ok(())
 }
 
+fn merge_removed_edges(
+    repo: &Repository,
+    source: &StableId,
+    change: &Refresh,
+    previous: &Edges,
+) -> Result<Edges> {
+    let mut edges = previous.clone();
+    for target in change.old_refs.difference(&change.new_refs) {
+        if let Some(stable) = references::resolve_human_ref(repo, target)?
+            && stable != *source
+        {
+            edges.insert((stable, change.source_ref.clone()));
+        }
+    }
+    Ok(edges)
+}
+
+fn encode_edges(edges: &Edges) -> String {
+    let mut data = format!("{HEADER}\n");
+    for (stable, spelling) in edges {
+        writeln!(data, "{stable}\t{spelling}").expect("write to String");
+    }
+    data
+}
+
+fn resolve_live(repo: &Repository, refs: &BTreeSet<String>) -> Result<BTreeSet<StableId>> {
+    let mut live = BTreeSet::new();
+    for name in refs {
+        if let Some(target) = references::resolve_human_ref(repo, name)? {
+            live.insert(target);
+        }
+    }
+    Ok(live)
+}
+
+fn replay_previous(
+    repo: &Repository,
+    source: &StableId,
+    previous: &Edges,
+    change: &Refresh,
+) -> Result<()> {
+    if previous.is_empty() {
+        return Ok(());
+    }
+    let live = resolve_live(repo, &change.new_refs)?;
+    for (target, spelling) in previous {
+        if target == source || live.contains(target) {
+            continue;
+        }
+        if references::resolve_human_ref(repo, spelling)?.is_some_and(|owner| owner != *source) {
+            return Err(Error::Parse(format!(
+                "pending backlink source {spelling} changed binding"
+            )));
+        }
+        backlinks::apply(repo, target, spelling, Change::ReplayRemoval)?;
+    }
+    Ok(())
+}
+
+fn acquire_lock<'repo>(
+    repo: &'repo Repository,
+    source: &StableId,
+    name: &str,
+    old_tip: Option<Oid>,
+) -> Result<Transaction<'repo>> {
+    let mut lock = repo.transaction()?;
+    lock_source(&mut lock, &source.0)?;
+    check_tip(repo, name, old_tip)?;
+    Ok(lock)
+}
+
+fn load_previous(repo: &Repository, old_tip: Option<Oid>) -> Result<Edges> {
+    match old_tip {
+        Some(oid) => decode(repo.find_blob(oid)?.content()),
+        None => Ok(Edges::new()),
+    }
+}
+
+fn store_edges(
+    repo: &Repository,
+    name: &str,
+    old_tip: Option<Oid>,
+    previous: &Edges,
+    edges: &Edges,
+) -> Result<Oid> {
+    if let Some(tip) = old_tip
+        && previous == edges
+    {
+        return Ok(tip);
+    }
+    // Never forget older unfinished removals when the next save changes the source again.
+    let oid = repo.blob(encode_edges(edges).as_bytes())?;
+    replace(repo, name, old_tip, Some(oid))?;
+    Ok(oid)
+}
+
 impl<'repo> Pending<'repo> {
     pub(crate) fn prepare(
         repo: &'repo Repository,
@@ -96,50 +214,25 @@ impl<'repo> Pending<'repo> {
     ) -> Result<Option<Self>> {
         let name = format!("{}{source}", ref_store::BACKLINK_REPAIR_PREFIX);
         let old_tip = tip(repo, &name)?;
-        let mut removed = change.old_refs.difference(&change.new_refs).peekable();
-        if old_tip.is_none() && removed.peek().is_none() {
+        let has_removed = change
+            .old_refs
+            .difference(&change.new_refs)
+            .next()
+            .is_some();
+        if old_tip.is_none() && !has_removed {
             return Ok(None);
         }
 
-        let mut lock = repo.transaction()?;
-        lock_source(&mut lock, &source.0)?;
-        check_tip(repo, &name, old_tip)?;
-        let previous = match old_tip {
-            Some(oid) => decode(repo.find_blob(oid)?.content())?,
-            None => Edges::new(),
-        };
-        let mut edges = previous.clone();
-        for target in removed {
-            if let Some(stable) = references::resolve_human_ref(repo, target)?
-                && stable != *source
-            {
-                edges.insert((stable, change.source_ref.clone()));
-            }
-        }
+        let lock = acquire_lock(repo, source, &name, old_tip)?;
+        let previous = load_previous(repo, old_tip)?;
+        let edges = merge_removed_edges(repo, source, change, &previous)?;
         if edges.is_empty() {
             return Ok(None);
         }
-        if let Some(tip) = old_tip
-            && previous == edges
-        {
-            return Ok(Some(Self {
-                name,
-                tip,
-                previous,
-                _lock: lock,
-            }));
-        }
-
-        // Never forget older unfinished removals when the next save changes the source again.
-        let mut data = format!("{HEADER}\n");
-        for (stable, spelling) in edges {
-            writeln!(data, "{stable}\t{spelling}").expect("write to String");
-        }
-        let oid = repo.blob(data.as_bytes())?;
-        replace(repo, &name, old_tip, Some(oid))?;
+        let tip = store_edges(repo, &name, old_tip, &previous, &edges)?;
         Ok(Some(Self {
             name,
-            tip: oid,
+            tip,
             previous,
             _lock: lock,
         }))
@@ -153,27 +246,7 @@ impl<'repo> Pending<'repo> {
     ) -> Result<()> {
         // Normal synchronization already attempted this edit's removals. Replay earlier work
         // only after the current source and its indices have been published successfully.
-        if !self.previous.is_empty() {
-            let mut live = BTreeSet::new();
-            for name in &change.new_refs {
-                if let Some(target) = references::resolve_human_ref(repo, name)? {
-                    live.insert(target);
-                }
-            }
-            for (target, spelling) in &self.previous {
-                if target == source || live.contains(target) {
-                    continue;
-                }
-                if references::resolve_human_ref(repo, spelling)?
-                    .is_some_and(|owner| owner != *source)
-                {
-                    return Err(Error::Parse(format!(
-                        "pending backlink source {spelling} changed binding"
-                    )));
-                }
-                backlinks::apply(repo, target, spelling, Change::ReplayRemoval)?;
-            }
-        }
+        replay_previous(repo, source, &self.previous, change)?;
         replace(repo, &self.name, Some(self.tip), None)
     }
 }
@@ -215,22 +288,28 @@ fn check_tip(repo: &Repository, name: &str, expected: Option<Oid>) -> Result<()>
     Ok(())
 }
 
-fn decode(data: &[u8]) -> Result<Edges> {
+fn decode_edge(line: &str) -> Result<(StableId, String)> {
     let invalid = || Error::Parse("invalid pending backlink record".into());
-    let mut lines = std::str::from_utf8(data).map_err(|_| invalid())?.lines();
-    if lines.next() != Some(HEADER) {
+    let (target, spelling) = line.split_once('\t').ok_or_else(invalid)?;
+    let oid = Oid::from_str(target).map_err(|_| invalid())?;
+    let (ns, id) = references::split_human_ref(spelling).ok_or_else(invalid)?;
+    if oid.to_string() != target || references::human_ref(&ns, id) != spelling {
         return Err(invalid());
     }
-    let mut edges = Edges::new();
-    for line in lines {
-        let (target, spelling) = line.split_once('\t').ok_or_else(invalid)?;
-        let oid = Oid::from_str(target).map_err(|_| invalid())?;
-        let (ns, id) = references::split_human_ref(spelling).ok_or_else(invalid)?;
-        if oid.to_string() != target || references::human_ref(&ns, id) != spelling {
-            return Err(invalid());
-        }
-        edges.insert((StableId(target.to_owned()), spelling.to_owned()));
+    Ok((StableId(target.to_owned()), spelling.to_owned()))
+}
+
+fn decode(data: &[u8]) -> Result<Edges> {
+    let invalid = || Error::Parse("invalid pending backlink record".into());
+    let text = std::str::from_utf8(data).map_err(|_| invalid())?;
+    if text.lines().next() != Some(HEADER) {
+        return Err(invalid());
     }
+    let edges: Edges = text
+        .lines()
+        .skip(1)
+        .map(decode_edge)
+        .collect::<Result<_>>()?;
     if edges.is_empty() {
         return Err(invalid());
     }

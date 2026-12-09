@@ -5,11 +5,17 @@ use git2::{ErrorCode, Oid, Repository, Signature, Transaction};
 
 pub(crate) const BACKLINK_REPAIR_PREFIX: &str = "refs/tsk-local/backlink-removals/";
 
+enum Pending {
+    Unchanged,
+    Set(Oid),
+    Delete,
+}
+
 /// Change one blob in the tree at an observed direct ref. Preserve all other entries.
 pub(crate) struct EntryEdit {
     name: String,
     tip: Option<Oid>,
-    next: Option<Oid>,
+    pending: Pending,
 }
 
 pub(crate) enum EmptyTree {
@@ -28,13 +34,83 @@ fn checked_tip(repo: &Repository, name: &str) -> Result<Option<Oid>> {
     }
 }
 
+fn delete_if_present(tip: Option<Oid>) -> Pending {
+    if tip.is_some() {
+        Pending::Delete
+    } else {
+        Pending::Unchanged
+    }
+}
+
+fn set_or_remove(builder: &mut git2::TreeBuilder<'_>, key: &str, blob: Option<Oid>) -> Result<()> {
+    if let Some(oid) = blob {
+        builder.insert(key, oid, 0o100644)?;
+        return Ok(());
+    }
+    builder.remove(key)?;
+    Ok(())
+}
+
+fn empty_result(
+    builder: &git2::TreeBuilder<'_>,
+    empty: EmptyTree,
+    tip: Option<Oid>,
+) -> Option<Pending> {
+    if builder.is_empty() && matches!(empty, EmptyTree::DeleteRef) {
+        Some(delete_if_present(tip))
+    } else {
+        None
+    }
+}
+
+fn prepare_pending(
+    repo: &Repository,
+    tip: Option<Oid>,
+    key: &str,
+    blob: Option<Oid>,
+    message: &str,
+    empty: EmptyTree,
+) -> Result<Pending> {
+    let parent = tip.map(|oid| repo.find_commit(oid)).transpose()?;
+    let tree = parent.as_ref().map(|p| p.tree()).transpose()?;
+    let mut builder = repo.treebuilder(tree.as_ref())?;
+    if builder.get(key)?.map(|entry| entry.id()) == blob {
+        return Ok(empty_result(&builder, empty, tip).unwrap_or(Pending::Unchanged));
+    }
+    set_or_remove(&mut builder, key, blob)?;
+    if let Some(pending) = empty_result(&builder, empty, tip) {
+        return Ok(pending);
+    }
+    let tree_oid = builder.write()?;
+    commit_pending(repo, parent.as_ref(), tree_oid, message)
+}
+
+fn commit_pending(
+    repo: &Repository,
+    parent: Option<&git2::Commit<'_>>,
+    tree_oid: Oid,
+    message: &str,
+) -> Result<Pending> {
+    let sig = signature(repo);
+    let parents: Vec<_> = parent.into_iter().collect();
+    let oid = repo.commit(
+        None,
+        &sig,
+        &sig,
+        message,
+        &repo.find_tree(tree_oid)?,
+        &parents,
+    )?;
+    Ok(Pending::Set(oid))
+}
+
 impl EntryEdit {
     pub(crate) fn observe(repo: &Repository, name: String) -> Result<Self> {
         let tip = checked_tip(repo, &name)?;
         Ok(Self {
             name,
             tip,
-            next: tip,
+            pending: Pending::Unchanged,
         })
     }
 
@@ -58,39 +134,12 @@ impl EntryEdit {
         message: &str,
         empty: EmptyTree,
     ) -> Result<()> {
-        let parent = self.tip.map(|oid| repo.find_commit(oid)).transpose()?;
-        let tree = parent.as_ref().map(|p| p.tree()).transpose()?;
-        let mut builder = repo.treebuilder(tree.as_ref())?;
-        if builder.get(key)?.map(|entry| entry.id()) == blob {
-            if builder.is_empty() && matches!(empty, EmptyTree::DeleteRef) {
-                self.next = None;
-            }
-            return Ok(());
-        }
-        if let Some(blob) = blob {
-            builder.insert(key, blob, 0o100644)?;
-        } else {
-            builder.remove(key)?;
-        }
-        if builder.is_empty() && matches!(empty, EmptyTree::DeleteRef) {
-            self.next = None;
-        } else {
-            let sig = signature(repo);
-            let parents: Vec<_> = parent.iter().collect();
-            self.next = Some(repo.commit(
-                None,
-                &sig,
-                &sig,
-                message,
-                &repo.find_tree(builder.write()?)?,
-                &parents,
-            )?);
-        }
+        self.pending = prepare_pending(repo, self.tip, key, blob, message, empty)?;
         Ok(())
     }
 
     pub(crate) fn changed(&self) -> bool {
-        self.tip != self.next
+        !matches!(self.pending, Pending::Unchanged)
     }
 
     pub(crate) fn lock(&self, repo: &Repository, tx: &mut Transaction<'_>) -> Result<()> {
@@ -114,11 +163,10 @@ impl EntryEdit {
     }
 
     pub(crate) fn stage(&self, tx: &mut Transaction<'_>, message: &str) -> Result<()> {
-        if self.changed() {
-            match self.next {
-                Some(oid) => tx.set_target(&self.name, oid, None, message)?,
-                None => tx.remove(&self.name)?,
-            }
+        match self.pending {
+            Pending::Unchanged => {}
+            Pending::Set(oid) => tx.set_target(&self.name, oid, None, message)?,
+            Pending::Delete => tx.remove(&self.name)?,
         }
         Ok(())
     }

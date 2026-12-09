@@ -23,6 +23,38 @@ struct Plan {
     index_message: &'static str,
 }
 
+fn next_values(values: Vec<String>, source: &str, change: &Change) -> (Vec<String>, &'static str) {
+    if matches!(change, Change::ReplayRemoval) {
+        let kept = values.into_iter().filter(|v| v != source).collect();
+        return (kept, "repair-backlink-index");
+    }
+    let mut set: BTreeSet<_> = values.into_iter().collect();
+    if matches!(change, Change::Add) {
+        set.insert(source.to_owned());
+    } else {
+        set.remove(source);
+    }
+    let updated: Vec<_> = set.into_iter().collect();
+    let message = if updated.is_empty() {
+        "reindex-remove"
+    } else {
+        "reindex"
+    };
+    (updated, message)
+}
+
+fn prepare_edit(
+    mut edit: EntryEdit,
+    repo: &Repository,
+    key: &str,
+    blob: Option<git2::Oid>,
+    message: &str,
+    empty: EmptyTree,
+) -> Result<EntryEdit> {
+    edit.prepare(repo, key, blob, message, empty)?;
+    Ok(edit)
+}
+
 impl Plan {
     fn prepare(
         repo: &Repository,
@@ -30,7 +62,7 @@ impl Plan {
         source: &str,
         change: &Change,
     ) -> Result<Option<Self>> {
-        let mut target = EntryEdit::observe(repo, stable.refname())?;
+        let target = EntryEdit::observe(repo, stable.refname())?;
         if target.tip().is_none() {
             if matches!(change, Change::Add) {
                 return Ok(None);
@@ -39,31 +71,25 @@ impl Plan {
                 "pending backlink target {stable} is missing"
             )));
         }
-        let mut index = EntryEdit::observe(repo, properties::refname(REFERENCED_BY_KEY))?;
-        let mut values = properties::observed_values(repo, &target, REFERENCED_BY_KEY)?;
-        let message = match change {
-            Change::ReplayRemoval => {
-                values.retain(|v| v != source);
-                "repair-backlink-index"
-            }
-            Change::Add | Change::Remove => {
-                let mut set: BTreeSet<_> = values.into_iter().collect();
-                if matches!(change, Change::Add) {
-                    set.insert(source.to_owned());
-                } else {
-                    set.remove(source);
-                }
-                values = set.into_iter().collect();
-                if values.is_empty() {
-                    "reindex-remove"
-                } else {
-                    "reindex"
-                }
-            }
-        };
+        let observed = properties::observed_values(repo, &target, REFERENCED_BY_KEY)?;
+        let (values, message) = next_values(observed, source, change);
         let blob = properties::values_blob(repo, &values)?;
-        target.prepare(repo, REFERENCED_BY_KEY, blob, UPDATE, EmptyTree::Keep)?;
-        index.prepare(repo, &stable.0, blob, message, EmptyTree::DeleteRef)?;
+        let target = prepare_edit(
+            target,
+            repo,
+            REFERENCED_BY_KEY,
+            blob,
+            UPDATE,
+            EmptyTree::Keep,
+        )?;
+        let index = prepare_edit(
+            EntryEdit::observe(repo, properties::refname(REFERENCED_BY_KEY))?,
+            repo,
+            &stable.0,
+            blob,
+            message,
+            EmptyTree::DeleteRef,
+        )?;
         Ok(Some(Self {
             target,
             index,
