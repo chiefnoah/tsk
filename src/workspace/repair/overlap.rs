@@ -1,7 +1,7 @@
 use crate::id::Id;
 use crate::properties::{self, REFERENCED_BY_KEY};
 use crate::ref_store::BACKLINK_REPAIR_PREFIX;
-use crate::workspace::{Access, Workspace};
+use crate::workspace::{Access, Task, Workspace};
 use git2::{Oid, Repository};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,16 +16,6 @@ pub(super) fn after_scan() {
     }
 }
 
-fn tips(repo: &Repository) -> BTreeMap<String, Oid> {
-    repo.references()
-        .unwrap()
-        .map(|r| {
-            let r = r.unwrap();
-            (r.name().unwrap().to_owned(), r.target().unwrap())
-        })
-        .collect()
-}
-
 #[test]
 fn save_during_clean() {
     let dir = tempfile::tempdir().unwrap();
@@ -33,25 +23,39 @@ fn save_during_clean() {
     let repo = Repository::init(path).unwrap();
     let ws = Workspace::from_path(path.into(), Access::Write).unwrap();
     let target = ws.new_task("target".into(), "".into()).unwrap();
-    let mut a = ws.new_task("A".into(), "[[tsk-1]]".into()).unwrap();
+    let a = ws.new_task("A".into(), "[[tsk-1]]".into()).unwrap();
     let b = ws.new_task("B".into(), "".into()).unwrap();
     let record = format!("{BACKLINK_REPAIR_PREFIX}{}", a.stable);
+    let tips = || -> BTreeMap<String, Oid> {
+        repo.references()
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|r| (r.name().unwrap().to_owned(), r.target().unwrap()))
+            .collect()
+    };
 
-    let mut lock = repo.transaction().unwrap();
-    lock.lock_ref(&target.stable.refname()).unwrap();
-    a.body.clear();
-    assert!(ws.save_task(&a).is_err());
-    drop(lock);
+    {
+        let mut lock = repo.transaction().unwrap();
+        lock.lock_ref(&target.stable.refname()).unwrap();
+        let cleared = Task {
+            body: String::new(),
+            ..a
+        };
+        assert!(ws.save_task(&cleared).is_err());
+    }
     drop(ws);
-    let before = tips(&repo);
+    let before = tips();
     assert!(before.contains_key(&record));
 
     let writer_path = path.to_owned();
     let save = move || -> crate::errors::Result<()> {
         let ws = Workspace::from_path(writer_path.clone(), Access::Write)?;
-        let mut task = ws.task(Id(3).into())?;
-        task.body = "[[tsk-1]]".into();
-        ws.save_task(&task)?;
+        let task = ws.task(Id(3).into())?;
+        let linked = Task {
+            body: "[[tsk-1]]".into(),
+            ..task
+        };
+        ws.save_task(&linked)?;
         Ok(())
     };
     let retry = save.clone();
@@ -73,7 +77,7 @@ fn save_during_clean() {
     })));
     let cleaner = Workspace::from_path(path.into(), Access::Read).unwrap();
     Workspace::clean_at(path.into()).unwrap();
-    let after = tips(&repo);
+    let after = tips();
     assert!(
         attempted
             .take()
@@ -115,7 +119,7 @@ fn save_during_clean() {
         properties::read(&repo, REFERENCED_BY_KEY).unwrap()[&target.stable],
         ["[[tsk-3]]"]
     );
-    let saved = tips(&repo);
+    let saved = tips();
     Workspace::clean_at(path.into()).unwrap();
-    assert_eq!(tips(&repo), saved);
+    assert_eq!(tips(), saved);
 }

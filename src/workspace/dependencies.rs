@@ -25,15 +25,18 @@ pub(super) fn expand(
 
 pub(super) fn execute(ws: &Workspace, id: Id, plan: Plan<'_>) -> Result<Expansion> {
     let source_ref = references::human_ref(&ws.namespace()?, id);
+    let parts = plan
+        .children
+        .into_iter()
+        .map(|(literal, title)| Ok((literal, create_child(ws, title, &source_ref)?)))
+        .collect::<Result<Vec<_>>>()?;
     let mut content = String::new();
-    let mut created = Vec::with_capacity(plan.children.len());
-    for (literal, title) in plan.children {
+    for (literal, child) in &parts {
         content.push_str(literal);
-        let child = create_child(ws, title, &source_ref)?;
         content.push_str(&child.task_ref);
-        created.push(child);
     }
     content.push_str(plan.tail);
+    let created = parts.into_iter().map(|(_, child)| child).collect();
     Ok(Expansion { content, created })
 }
 
@@ -52,15 +55,15 @@ impl Expansion {
     ) -> Result<Vec<CreatedDependency>> {
         // Children can change incoming links and dependencies. The persisted references also
         // identify targets whose backlinks the final parent write must remove.
-        let mut latest = Workspace::read_task_obj(repo, stable)?.properties;
+        let latest = Workspace::read_task_obj(repo, stable)?.properties;
         for key in [
             properties::BLOCKS_KEY,
             properties::REFERENCED_BY_KEY,
             properties::DEPENDS_ON_KEY,
             properties::REFERENCES_KEY,
         ] {
-            if let Some(values) = latest.remove(key) {
-                task.properties.insert(key.to_owned(), values);
+            if let Some(values) = latest.get(key) {
+                task.properties.insert(key.to_owned(), values.clone());
             } else {
                 task.properties.remove(key);
             }
@@ -95,11 +98,12 @@ fn add_links(
     key: &str,
     links: impl IntoIterator<Item = String>,
 ) {
-    let mut values: BTreeSet<_> = properties
-        .remove(key)
-        .unwrap_or_default()
+    let values: BTreeSet<_> = properties
+        .get(key)
         .into_iter()
+        .flatten()
+        .cloned()
+        .chain(links)
         .collect();
-    values.extend(links);
     properties.insert(key.to_owned(), values.into_iter().collect());
 }

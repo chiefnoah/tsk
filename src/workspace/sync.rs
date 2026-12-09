@@ -173,7 +173,12 @@ impl Workspace {
         strategy: merge::Strategy,
     ) -> Result<merge::PullOutcome> {
         let repo = self.repo()?;
-        let old_shadow_queues = queue_shadow_names(&repo, remote)?;
+        let deleted_queues = self.fetch_shadow_refs(&repo, remote)?;
+        self.reconcile_fetched(&repo, remote, strategy, &deleted_queues)
+    }
+
+    fn fetch_shadow_refs(&self, repo: &Repository, remote: &str) -> Result<BTreeSet<String>> {
+        let old_shadow_queues = queue_shadow_names(repo, remote)?;
         // `--refmap=` disables the remote's configured fetch refspec so our
         // explicit refspec is the *only* one applied; otherwise git also
         // performs the configured `+refs/tsk/*:refs/tsk/*` mapping and
@@ -188,26 +193,40 @@ impl Workspace {
         {
             return Err(Error::Parse("git fetch failed".into()));
         }
-        let new_shadow_queues = queue_shadow_names(&repo, remote)?;
-        let deleted_queues = old_shadow_queues
+        let new_shadow_queues = queue_shadow_names(repo, remote)?;
+        Ok(old_shadow_queues
             .difference(&new_shadow_queues)
             .cloned()
-            .collect::<BTreeSet<_>>();
+            .collect())
+    }
+
+    fn reconcile_fetched(
+        &self,
+        repo: &Repository,
+        remote: &str,
+        strategy: merge::Strategy,
+        deleted_queues: &BTreeSet<String>,
+    ) -> Result<merge::PullOutcome> {
         let tasks =
-            merge::reconcile_task_refs_in_namespace(&repo, remote, &self.namespace()?, strategy)?;
-        let namespaces = merge::reconcile_namespace_refs(&repo, remote)?;
-        let queues = merge::reconcile_queue_refs_with_deletions(&repo, remote, &deleted_queues)?;
-        merge::fast_forward_non_task_refs(&repo, remote)?;
-        let active = self.queue()?;
-        if active != queue::DEFAULT_QUEUE && repo.find_reference(&queue::refname(&active)).is_err()
-        {
-            self.switch_queue(queue::DEFAULT_QUEUE)?;
-        }
+            merge::reconcile_task_refs_in_namespace(repo, remote, &self.namespace()?, strategy)?;
+        let namespaces = merge::reconcile_namespace_refs(repo, remote)?;
+        let queues = merge::reconcile_queue_refs_with_deletions(repo, remote, deleted_queues)?;
+        merge::fast_forward_non_task_refs(repo, remote)?;
+        self.reset_deleted_active_queue(repo)?;
         Ok(merge::PullOutcome {
             tasks,
             namespaces,
             queues,
         })
+    }
+
+    fn reset_deleted_active_queue(&self, repo: &Repository) -> Result<()> {
+        let active = self.queue()?;
+        if active != queue::DEFAULT_QUEUE && repo.find_reference(&queue::refname(&active)).is_err()
+        {
+            self.switch_queue(queue::DEFAULT_QUEUE)?;
+        }
+        Ok(())
     }
 }
 

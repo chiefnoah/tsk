@@ -30,12 +30,11 @@ impl Workspace {
         apply: impl Fn(&mut BTreeMap<String, Vec<String>>),
     ) -> Result<()> {
         Self::ensure_user_property_mutable(key)?;
-        let mut initial = self.task(identifier)?;
+        let initial = self.task(identifier)?;
         let id = initial.id;
-        let stable = initial.stable.clone();
+        let stable = initial.stable;
         let old_values = initial.attributes.get(key).cloned().unwrap_or_default();
-        apply(&mut initial.attributes);
-        let new_values = initial.attributes.get(key).cloned().unwrap_or_default();
+        let new_values = proposed_values(initial.attributes, key, &apply);
         let context = |phase, new_values| -> Result<PropContext> {
             Ok(PropContext {
                 phase,
@@ -111,4 +110,13 @@ impl Workspace {
             }
         })
     }
+}
+
+fn proposed_values(
+    mut attributes: BTreeMap<String, Vec<String>>,
+    key: &str,
+    apply: impl Fn(&mut BTreeMap<String, Vec<String>>),
+) -> Vec<String> {
+    apply(&mut attributes);
+    attributes.remove(key).unwrap_or_default()
 }

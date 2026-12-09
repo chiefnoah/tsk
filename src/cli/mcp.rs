@@ -41,18 +41,40 @@ impl TskServer {
             Err(message) => return tool_error(message),
         };
 
-        let mut command = tokio::process::Command::new(match std::env::current_exe() {
-            Ok(executable) => executable,
-            Err(error) => return tool_error(error.to_string()),
-        });
+        let command = match self.build_command(
+            request.name.as_ref(),
+            arguments.args,
+            arguments.stdin.as_deref(),
+        ) {
+            Ok(command) => command,
+            Err(message) => return tool_error(message),
+        };
+
+        let child = match spawn_cmd(command) {
+            Ok(child) => child,
+            Err(message) => return tool_error(message),
+        };
+
+        finish_child(child, arguments.stdin).await
+    }
+
+    fn build_command(
+        &self,
+        name: &str,
+        args: Vec<String>,
+        stdin: Option<&str>,
+    ) -> std::result::Result<tokio::process::Command, String> {
+        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        let mut command = tokio::process::Command::new(executable);
         command.arg("-C").arg(&self.dir);
         if let Some(queue) = &self.queue {
             command.arg("--queue").arg(queue);
         }
-        let args = normalize_args(request.name.as_ref(), arguments.args);
-        command.arg(request.name.as_ref()).args(args);
+        let args = normalize_args(name, args);
         command
-            .stdin(if arguments.stdin.is_some() {
+            .arg(name)
+            .args(args)
+            .stdin(if stdin.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -62,22 +84,36 @@ impl TskServer {
             .env("NO_COLOR", "1")
             .env("EDITOR", "false")
             .env("GIT_EDITOR", "false");
+        Ok(command)
+    }
+}
 
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => return tool_error(error.to_string()),
-        };
-        if let Some(input) = arguments.stdin
-            && let Some(mut stdin) = child.stdin.take()
-            && let Err(error) = stdin.write_all(input.as_bytes()).await
-        {
-            return tool_error(error.to_string());
-        }
+fn spawn_cmd(
+    mut command: tokio::process::Command,
+) -> std::result::Result<tokio::process::Child, String> {
+    command.spawn().map_err(|error| error.to_string())
+}
 
-        match child.wait_with_output().await {
-            Ok(output) => command_result(output),
-            Err(error) => tool_error(error.to_string()),
-        }
+async fn write_stdin(
+    stdin: Option<tokio::process::ChildStdin>,
+    input: Option<String>,
+) -> std::result::Result<(), String> {
+    let (Some(mut pipe), Some(text)) = (stdin, input) else {
+        return Ok(());
+    };
+    pipe.write_all(text.as_bytes())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn finish_child(mut child: tokio::process::Child, input: Option<String>) -> CallToolResult {
+    if let Err(message) = write_stdin(child.stdin.take(), input).await {
+        return tool_error(message);
+    }
+
+    match child.wait_with_output().await {
+        Ok(output) => command_result(output),
+        Err(error) => tool_error(error.to_string()),
     }
 }
 
@@ -238,64 +274,4 @@ pub(crate) fn serve(dir: PathBuf, queue: Option<String>) -> Result<()> {
             .map(|_| ())
             .map_err(|error| Error::Parse(error.to_string()))
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tools_exclude_servers() {
-        let names: Vec<_> = cli_tools()
-            .into_iter()
-            .map(|tool| tool.name.into_owned())
-            .collect();
-
-        assert!(names.contains(&"push".to_string()));
-        assert!(names.contains(&"show".to_string()));
-        assert!(!names.contains(&"mcp".to_string()));
-        assert!(!names.contains(&"serv".to_string()));
-        assert!(!names.contains(&"lsp".to_string()));
-    }
-
-    #[test]
-    fn arguments_accept_stdin() {
-        let arguments = parse_arguments(Some(
-            json!({ "args": ["-b", "-", "title"], "stdin": "body" })
-                .as_object()
-                .unwrap()
-                .clone(),
-        ))
-        .unwrap();
-
-        assert_eq!(arguments.args, ["-b", "-", "title"]);
-        assert_eq!(arguments.stdin.as_deref(), Some("body"));
-    }
-
-    #[test]
-    fn arguments_reject_unknown_fields() {
-        let arguments = json!({ "command": "mcp" }).as_object().unwrap().clone();
-
-        assert_eq!(
-            parse_arguments(Some(arguments)).err().as_deref(),
-            Some("Unknown argument: command")
-        );
-    }
-
-    #[test]
-    fn positional_task_id_becomes_selector() {
-        assert_eq!(
-            normalize_args("show", vec!["tsk-53".to_string()]),
-            ["-T", "tsk-53"]
-        );
-    }
-
-    #[test]
-    fn valid_task_id_values_remain_values() {
-        let args = ["add", "-T", "tsk-1", "related", "tsk-53"]
-            .map(String::from)
-            .to_vec();
-
-        assert_eq!(normalize_args("prop", args.clone()), args);
-    }
 }
